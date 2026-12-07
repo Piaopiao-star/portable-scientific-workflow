@@ -1,10 +1,10 @@
 # 可移植科学工作流
 
-这个候选用一个可信控制器把数据和计划冻结、任务实现、Harbor 验收、独立求解、官方评分及科学审核连接起来。默认配置采用固定 Terminal-Bench Science 规范。空间皮层示例可用于工程复现，其公开标签恢复实证阻断了联网任务的科学准入。Mac arm64 是首个端到端复现目标。Linux x86_64 仅验证源码控制器和原站数据准备，Intel Mac 及其他平台尚无端到端证据。
+这个候选用一个可信控制器把数据和计划冻结、任务实现、Harbor 验收、独立求解、官方评分及科学审核连接起来。默认配置采用固定 Terminal-Bench Science 规范。空间皮层示例可用于工程复现，其公开标签恢复实证阻断了联网任务的科学准入。Mac arm64 是首个端到端复现目标。Linux x86_64 可验证源码控制器、官方静态结构及独立的数据来源完整性，Intel Mac 及其他平台尚无端到端证据。
 
 ## 最短复现
 
-Mac arm64 需要 Git、Bash 或兼容 shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码、官方静态检查及数据准备，依赖 Docker 的阶段在运行边界前返回 exit 3。
+Mac arm64 需要 Git、Bash 或兼容 shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码和官方静态检查。新版两条端到端流程从 Mac 实机 bootstrap preflight 开始，Linux 在 Docker 运行边界前返回 exit 3。
 
 ```sh
 set -e

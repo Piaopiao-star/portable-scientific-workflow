@@ -120,8 +120,15 @@ def phase(root, name, *, binding, remaining=()):
     try:
         yield record
     except BaseException as error:
-        record.update(status="blocked" if isinstance(error,Blocked) else "failed",
-                      exit=3 if isinstance(error,Blocked) else 1,error_type=type(error).__name__,reason=str(error)[:500])
+        if isinstance(error,KeyboardInterrupt):
+            status,exit_code="cancelled",130
+        elif isinstance(error,Blocked):
+            status,exit_code="blocked",3
+        elif isinstance(error,SystemExit) and type(error.code) is int:
+            status,exit_code="failed",error.code
+        else:
+            status,exit_code="failed",1
+        record.update(status=status,exit=exit_code,error_type=type(error).__name__,reason=str(error)[:500])
         raise
     else:
         record.update(status="completed",exit=record.get("exit") if record.get("exit") is not None else 0)

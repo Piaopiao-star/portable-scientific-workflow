@@ -263,6 +263,7 @@ class NarrowApplicability(unittest.TestCase):
                 with (patch.object(live,"frozen",return_value=(run,seal,{})),
                       patch.object(live,"docker_ready",return_value="engine"),
                       patch.object(live,"verified_build",return_value=build),
+                      patch.object(preflight,"require_target"),
                       patch("portable.judge.local_judge.run",side_effect=controller)):
                     if terminal=="infrastructure_failed":
                         with self.assertRaisesRegex(Invalid,"incomplete"):

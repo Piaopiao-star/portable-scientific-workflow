@@ -196,11 +196,11 @@ def judge(run, state, runtime, auth_file):
             raise Invalid("public fixture attempt must be local to this run")
         authorized = verify_public_fixture(run / "public-boundary-fixture" / step, seal, state["id"],
                                            gate["sha256"], build, helper_image=helper["image"]["id"])
+    from .preflight import require_target
+    require_target(run,runtime,task,seal,state["id"])
     if official:
         require_live(authorized.origin)
-        from .preflight import require_target
         from .role_controls import require_scientific_controls
-        require_target(run,runtime,task,seal,state["id"])
         require_scientific_controls(run,state,seal)
     args = SimpleNamespace(public_dir=run / "public/input-tree", instruction=run / "public/instruction.md",
                            destination=run / "judge", codex_bin=component_codex(runtime),
