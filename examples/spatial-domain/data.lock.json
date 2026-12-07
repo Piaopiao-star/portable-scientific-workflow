@@ -1,0 +1,180 @@
+{
+  "source_provenance_sha256": "84b536e05ac81316670a7179792211855aba866fe2ce4f7b5fa38b4f02937f0c",
+  "humanpilot_commit": "044446d6bd8fc154aa74f7be62ec67effb1ec376",
+  "objects": [
+    {
+      "path": "151507.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151507_filtered_feature_bc_matrix.h5",
+      "bytes": 10239582,
+      "sha256": "686521ab02a68dfdd810c3cde26daea2257d016c8047859877ffb8c7ac5bdd01"
+    },
+    {
+      "path": "151507.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151507/tissue_positions_list.txt",
+      "bytes": 186265,
+      "sha256": "5c5be4dcd51c914bad02634f1ed2d96bd0c200ae487e236f644d94ded983efd0"
+    },
+    {
+      "path": "151508.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151508_filtered_feature_bc_matrix.h5",
+      "bytes": 9253574,
+      "sha256": "48ab74b340c79f19070e433b8b7db67932a6e889d421a691f70293587fff0621"
+    },
+    {
+      "path": "151508.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151508/tissue_positions_list.txt",
+      "bytes": 186319,
+      "sha256": "cf10de46b124381a2cd28dbe3e8bdcfa469ceb5659f26de1039c9a5b9da1a257"
+    },
+    {
+      "path": "151509.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151509_filtered_feature_bc_matrix.h5",
+      "bytes": 11518800,
+      "sha256": "35a4850aebdfdccb9fdf2f79cebeebc037684a79c03adb4bcdffa7c7c68486fc"
+    },
+    {
+      "path": "151509.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151509/tissue_positions_list.txt",
+      "bytes": 186375,
+      "sha256": "badca077b07d5268bb222e7bfdd0b31d179fa97f51870e28f562ef4f961e8d6a"
+    },
+    {
+      "path": "151510.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151510_filtered_feature_bc_matrix.h5",
+      "bytes": 10794504,
+      "sha256": "421a77bad2e08326a627d91a8994e1f47afb61b75aba815204b2b37c2aed26e9"
+    },
+    {
+      "path": "151510.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151510/tissue_positions_list.txt",
+      "bytes": 186399,
+      "sha256": "1152698bac69bbdc1eaa5e83ef0565492b4709ccf64abe113f7ef266b735edb4"
+    },
+    {
+      "path": "151669.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151669_filtered_feature_bc_matrix.h5",
+      "bytes": 11041430,
+      "sha256": "4c92c56291f22c31abdc76eb4d7e638ffc5b72e3c08de1142cd76ca731cbea14"
+    },
+    {
+      "path": "151669.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151669/tissue_positions_list.txt",
+      "bytes": 186818,
+      "sha256": "00147e492d41a3724c413934ef777c94f72f15636933346783fcd3e7903bddb4"
+    },
+    {
+      "path": "151670.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151670_filtered_feature_bc_matrix.h5",
+      "bytes": 10043925,
+      "sha256": "931f50b5de5aaa6a9e9c9d795f072a1f1f7f42a1602c849c61540b7f2258a5b1"
+    },
+    {
+      "path": "151670.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151670/tissue_positions_list.txt",
+      "bytes": 186856,
+      "sha256": "cf1cf68a6efe052f10b86b32c0b7f142d6d4bfcfa107aafa92c56234b08ec25a"
+    },
+    {
+      "path": "151671.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151671_filtered_feature_bc_matrix.h5",
+      "bytes": 12476058,
+      "sha256": "6b6b86696b377fb44fd367e80c3820209f8977cb62af4b4715c37c6faf80baa5"
+    },
+    {
+      "path": "151671.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151671/tissue_positions_list.txt",
+      "bytes": 186921,
+      "sha256": "fbf0e0b41bb6d10b0e87accc62fa1e17d5b5e0a7bd9f193173499c6c3f7d46b2"
+    },
+    {
+      "path": "151672.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151672_filtered_feature_bc_matrix.h5",
+      "bytes": 11704470,
+      "sha256": "a28ad2b88314d16b1bbde612fb80d12460ce84981cf4c00902ca046cafae4009"
+    },
+    {
+      "path": "151672.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151672/tissue_positions_list.txt",
+      "bytes": 186985,
+      "sha256": "45e98bc3304158b3ab5a71e6851ccc95cdf723ce7b4e593ba5af9259cb3b66f1"
+    },
+    {
+      "path": "151673.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151673_filtered_feature_bc_matrix.h5",
+      "bytes": 12887164,
+      "sha256": "216e8010e1c313925afa0f174207da7c8947497c960e81b07edbd16176460413"
+    },
+    {
+      "path": "151673.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151673/tissue_positions_list.txt",
+      "bytes": 186583,
+      "sha256": "c1ce0eafc855982bb2a9773f147ce6c5aef68dfd06600caa8a7e7a0e6f7cc5e8"
+    },
+    {
+      "path": "151674.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151674_filtered_feature_bc_matrix.h5",
+      "bytes": 15416986,
+      "sha256": "0ecbabdb0ea98893f41bf7b557d8de50f1e9833eb2e55b69740b85b985c01880"
+    },
+    {
+      "path": "151674.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151674/tissue_positions_list.txt",
+      "bytes": 186575,
+      "sha256": "bc8738299011382ad81a35d81c5bcb1546b17b5c10a5a6411baf9bc1f58acca7"
+    },
+    {
+      "path": "151675.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151675_filtered_feature_bc_matrix.h5",
+      "bytes": 10881953,
+      "sha256": "eba1f479b85df34dd6b58144c1fcdfbf2ad8fb01fe80caabb9bf64a2ce36394a"
+    },
+    {
+      "path": "151675.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151675/tissue_positions_list.txt",
+      "bytes": 186612,
+      "sha256": "2c857eeddd96898d5d17bd066ee9f55fb8f0c7c7758cb8c26f71dc95d60024ff"
+    },
+    {
+      "path": "151676.h5",
+      "url": "https://spatial-dlpfc.s3.us-east-2.amazonaws.com/h5/151676_filtered_feature_bc_matrix.h5",
+      "bytes": 11127959,
+      "sha256": "f436605010a0133c96d1135f22fdd789317779287af58ba5af764fc1b28ea041"
+    },
+    {
+      "path": "151676.positions",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/151676/tissue_positions_list.txt",
+      "bytes": 186592,
+      "sha256": "2b655c9ead1fa5686ef9a49ab8452d56cd849dc1d15779b215e4f9726ebe55c0"
+    },
+    {
+      "path": "first.csv",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/Analysis/Layer_Guesses/First_Round/spatialLIBD_layerGuesses_2019-12-19%2019_49_57_Merged.csv",
+      "bytes": 870795,
+      "sha256": "ed148c042f8e1618de7059d51eae382e62b59b27daf705928ee51e20b709e790"
+    },
+    {
+      "path": "second.csv",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/Analysis/Layer_Guesses/Second_Round/spatialLIBD_layerGuesses_2019-12-30%2017_35_40_Combined2.csv",
+      "bytes": 920823,
+      "sha256": "942ed6e970a3ae68e4c97c891e7564762d5bfe5efbc8826a80a17126bccb64e5"
+    },
+    {
+      "path": "barcode_map.tsv",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/10X/barcode_level_layer_map.tsv",
+      "bytes": 1372541,
+      "sha256": "b5d81f0e61810bb74d8a02495eda8f84e0eb9335211dcdd03513d747036e5ca9"
+    },
+    {
+      "path": "donor_sample_metadata.csv",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/Analysis/image_index_10xID.csv",
+      "bytes": 934,
+      "sha256": "5a1898adf570974c7bfdf169e4db9a18f385ec1064880a7bcd274700deda89d7"
+    },
+    {
+      "path": "sample_metrics.tsv",
+      "url": "https://raw.githubusercontent.com/LieberInstitute/HumanPilot/044446d6bd8fc154aa74f7be62ec67effb1ec376/Analysis/visium_dlpfc_pilot_sample_metrics.tsv",
+      "bytes": 3355,
+      "sha256": "950dd0c64da4faeeee1d0899be3b1ab3e73ce6202423db48c9194327991edffa"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "base_image": {
+    "repository": "docker.io/library/python",
+    "tag": "3.12-slim-bookworm",
+    "index_digest": "sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64",
+    "linux_arm64_manifest_digest": "sha256:209c477b2d5268b578d813ae5a4668682b55252a5b32ad1148dd49e937119101",
+    "config_digest": "sha256:4eee15a53627d0220cd72cc3e8f7ddb6470faa49caac1cfcaba4902b88fb617f",
+    "source": "https://registry-1.docker.io/v2/library/python/manifests/sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64"
+  },
+  "codex": {
+    "macos-arm64": {
+      "source": "https://api.github.com/repos/openai/codex/releases/tags/rust-v0.174.0",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-aarch64-apple-darwin.tar.gz",
+      "sha256": "129aec211a2fcaffc7292fca4b7d9a413daa87b1cb562b83b31ed3058bb222d0",
+      "bytes": 111757402,
+      "version": "0.174.0",
+      "binary_sha256": "5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7"
+    }
+  },
+  "python": {
+    "macos-arm64": {
+      "source": "https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/20261201",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65",
+      "bytes": 25272624,
+      "version": "3.12.16"
+    },
+    "linux-x86_64-source": {
+      "source": "https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/20261201",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "9c494efad4224aa6f6ed2e0083ff26abd2a743c6698451fd99758974b453a617",
+      "bytes": 34760539,
+      "version": "3.12.16"
+    }
+  },
+  "harbor": {
+    "source": "https://pypi.org/pypi/harbor/0.28.0/json",
+    "url": "https://files.pythonhosted.org/packages/6a/fe/ceb7f9df8b3a1594585f5dd0c8dd5ae783a58993c5df4947cc491b1aa5f4/harbor-0.28.0-py3-none-any.whl",
+    "version": "0.28.0",
+    "sha256": "5b31e27e83a6cb793b3c38bd30f5e159bc9abc3c547e96fe7d65b66fa2432512",
+    "bytes": 2885230
+  },
+  "uv": {
+    "source": "https://pypi.org/pypi/uv/0.13.13/json",
+    "url": "https://files.pythonhosted.org/packages/03/31/eaf2a50ef5d8a1f82ba4f3563735f38f080ff3fdf34760e27a1df5d8a409/uv-0.13.13-py3-none-macosx_11_0_arm64.whl",
+    "version": "0.13.13",
+    "sha256": "c2fb77e3002ee32e993f964a0f5edb2df289bf4e20ca0cc4f0b82e0668910c02",
+    "bytes": 14883579
+  },
+  "verified_at_utc": "2026-12-07T06:44:31.842324+00:00"
+}

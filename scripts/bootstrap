@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/launcher.sh"
+select_runtime "$@"
+if select_python; then
+    PYTHONPATH="$project_root" exec "$controller_python" -B -m portable.cli bootstrap "$@"
+fi
+boot_profile=
+boot_runtime=$portable_root
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            printf '%s\n' 'Usage: ./scripts/bootstrap --profile {macos-arm64|linux-x86_64-source} [--runtime-root PATH]'
+            exit 0 ;;
+        --profile|--runtime-root)
+            if [ "$#" -lt 2 ]; then printf '%s\n' "Missing value for $1" >&2; exit 2; fi
+            if [ "$1" = --profile ]; then boot_profile=$2; fi
+            shift 2 ;;
+        --profile=*) boot_profile=${1#--profile=}; shift ;;
+        --runtime-root=*) shift ;;
+        *) printf '%s\n' "Unrecognized argument: $1" >&2; exit 2 ;;
+    esac
+done
+case "$(uname -s)/$(uname -m)/$boot_profile" in
+    Darwin/arm64/macos-arm64|Linux/x86_64/linux-x86_64-source) ;;
+    *) printf '%s\n' '{"status":"blocked","error":"Bootstrap profile does not match native OS/architecture"}' >&2; exit 3 ;;
+esac
+umask 077
+mkdir -p "$boot_runtime"
+boot_runtime=$(CDPATH= cd -- "$boot_runtime" && pwd)
+boot_row=$(awk -F '\t' -v selected="$boot_profile" '$1 == selected {print $2, $3, $4}' "$project_root/locks/bootstrap.tsv")
+read -r boot_digest boot_bytes boot_url <<ROW
+$boot_row
+ROW
+case "$boot_url" in
+    https://github.com/astral-sh/python-build-standalone/releases/download/*) ;;
+    *) printf '%s\n' 'Invalid locked Python download URL' >&2; exit 1 ;;
+esac
+mkdir -p "$boot_runtime/downloads"
+boot_asset="$boot_runtime/downloads/$boot_digest"
+boot_temp=$(mktemp -d "$boot_runtime/.bootstrap.XXXXXXXX")
+trap 'rm -r -- "$boot_temp"' EXIT HUP INT TERM
+boot_download="$boot_asset"
+if [ ! -f "$boot_download" ]; then
+    boot_download="$boot_temp/python.tar.gz"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 900 --output "$boot_download" "$boot_url"
+fi
+boot_observed=$(shasum -a 256 "$boot_download")
+if [ "${boot_observed%% *}" != "$boot_digest" ] || [ "$(wc -c < "$boot_download" | tr -d ' ')" != "$boot_bytes" ]; then
+    printf '%s\n' 'Locked Python asset hash or length mismatch' >&2
+    exit 1
+fi
+if [ "$boot_download" != "$boot_asset" ]; then mv -- "$boot_download" "$boot_asset"; fi
+if [ ! -x "$boot_runtime/python/bin/python3.12" ]; then
+    tar -xzf "$boot_asset" -C "$boot_temp"
+    mv -- "$boot_temp/python" "$boot_runtime/python"
+fi
+PYTHONPATH="$project_root" "$boot_runtime/python/bin/python3.12" -B -m portable.cli bootstrap \
+    --profile "$boot_profile" --runtime-root "$boot_runtime"

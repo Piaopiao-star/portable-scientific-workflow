@@ -1,0 +1,2 @@
+linux-x86_64-source	9c494efad4224aa6f6ed2e0083ff26abd2a743c6698451fd99758974b453a617	34760539	https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+macos-arm64	36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65	25272624	https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz

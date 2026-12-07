@@ -1,0 +1,13 @@
+{
+  "source": "https://registry-1.docker.io/v2/library/python/blobs/sha256:4eee15a53627d0220cd72cc3e8f7ddb6470faa49caac1cfcaba4902b88fb617f",
+  "verified_at_utc": "2026-12-07T06:55:22.417899+00:00",
+  "config_digest": "sha256:4eee15a53627d0220cd72cc3e8f7ddb6470faa49caac1cfcaba4902b88fb617f",
+  "diff_ids": [
+    "sha256:dffde27e47b1a49c13d02cea2eb7f917ba25136c4d2f25dd4c09c0f74e182322",
+    "sha256:4886bdefe90d5259dd6651994c594a0dfae22fc47cc40f2f277cec3aa83f31c7",
+    "sha256:8e212f0d17a78b1a9a0c06231c16301fc47d0d9b42864f676080f45e43ba3b68",
+    "sha256:8effca8f2ccbe0ad25c2315ed0839be1fc3a188357a1c3a319d16d94b0578b4e"
+  ],
+  "platform": "linux/arm64",
+  "python_version": "3.12.16"
+}

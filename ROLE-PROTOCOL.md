@@ -1,0 +1,10 @@
+# 可信角色交接协议
+
+Lead、Builder、Reviewer 与 run 控制器共享可信交接边界。Reviewer 收到含私有真值的科学证据包，只交给获授权的执行者。如通过远端模型或另一个工作区处理，须由操作者确保数据可使用。Judge 只接收 `public/` 与本次已审计的镜像，通过专门入口启动。
+
+- Lead 写出检索问题、来源粒度、科学假设、验证与失败条件。每个 `sources.json` 条目至少含 HTTPS `url`、`retrieved_at`、`bytes`、`sha256`，对应实际取回内容。 `plan.md` 固定划分、防泄漏、语义、指标、门槛、公认等价解、错误示例、可行性与资源。
+- Builder 先核对当前角色包。生成 `draft/task`、`private` 和手动核验记录时保留计划约束。 `handoff.md` 记录真值来源、许可证、构建上下文、测试路径和发现。 `scientific-controls.json` 含 `"status": "passed"` 以及足以复查的错误/合法等价控制结果。
+- Reviewer 核验冻结计划、donor 或其他实验单位划分、数据权限、标签含义和缺失处理、科学控制、官方独立验证器、有效 Judge 失败模式、已知泄漏和结果局限。 `review.md` 写出逐项核查证据与理由。 `decision.json` 仅含 `task_identity` 和 `decision`，决议是 `approve`、`reject` 或 `rework`。
+- 各角色在完成 turn 中写产物，再调用 `./scripts/workflow role-attest --request <request.json> --artifacts <产物目录>`，将命令打印的单行 JSON 作为该 turn 的最终回复。交回真实 rollout 和对应完成的 `turn_id`。可选 Orca launch 记录独立提供。凭据和原始运行日志不得包含于产物协议。导入器信任本机提供的原始证据来源，JSON 字段核验不是远程签名或反伪造证明。
+- Reviewer 从新的 Codex 0.174.0 根线程开始，只用一轮完成评审。导入器从完整原始 rollout 的 `SessionMeta` 核验 root session ID、继承/附着字段和唯一开始/完成的 turn，并与本 run 中 Judge、Lead、Builder 及已使用 Reviewer 的线程比较。0.174.0 会省略为空的 fork 字段，无法识别的版本或缺少 root 证据会被拒绝。原始 rollout 和可选 launch 回执保留在可信主机，直到归档复核。归档重读原件，核对证据摘要、请求、决议、冻结任务和已接受的评分，然后去掉本机证据路径再写入归档。 [Codex 0.174.0 协议](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/protocol/src/protocol.rs)
+- Judge 输出冻结来自容器回收后的控制器。 `score` 另开 Harbor trial 用 byte-only ingest 上传输出，收集官方结果和独立验证器报表。角色手动导入没有途径代替独立评分或正式 Judge。

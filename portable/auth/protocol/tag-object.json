@@ -1,0 +1,12 @@
+{
+  "tag": "rust-v0.174.0",
+  "object": {
+    "sha": "2d42293d1d32079068f1e4ed8aa70fdbf146ec01",
+    "type": "commit",
+    "url": "https://api.github.com/repos/openai/codex/git/commits/2d42293d1d32079068f1e4ed8aa70fdbf146ec01"
+  },
+  "verification": {
+    "verified": false,
+    "reason": "unsigned"
+  }
+}

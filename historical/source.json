@@ -1,0 +1,214 @@
+{
+  "version": "spatial-domain-001-r2-wallclock-easy-20261207",
+  "source_project_commit": null,
+  "source_snapshot_files_verified": 2255,
+  "originals": {
+    "REPORT.md": "492d4c52108160e5e1857a6c7b6780c70d27ca583009063e87d593c2980236cd",
+    "evidence/final-acceptance/DELIVERY.json": "71170afca024f85a858f2a9f04aeff29e4b2f8e3659acd4f4d90f622ab05d820",
+    "evidence/final-acceptance/SOURCE-SNAPSHOT.json": "c5ce8ee64254a82b973b1de09b6b0b7cbde8d83f9abef55d40e4f2f453dd23d1",
+    "evidence/mac-docker-transition/judge-attempt-r2-local-20261207-run1/attempt/receipt/receipt.json": "c6ca96b22e2ef871e20394107858eeb51aa7a69c936c87a366724e9b4e668c7e",
+    "evidence/mac-docker-transition/judge-attempt-r2-local-20261207-run1/attempt/receipt/trajectory.jsonl": "6c96895aae6906747076e518ca5176cbfdca741b21f062674491b4a2f54db7b5",
+    "evidence/mac-docker-transition/submission-ingest-20261207T060038Z-task_36851c338f52/evidence/official-ingest/jobs/submission/spatial-domain__exvEshb/result.json": "fad02d52db846b6657e34e80bb7f27597c4e4ca4c07bfd6bc7a6e4adde4c3cd3",
+    "evidence/mac-docker-transition/judge-attempt-r2-local-20261207-run1/ledger/turn-context.json": "1c31c7b13532f95017ce7907e15c4ebe2987c71874aeb5e8a9fc048f55103292",
+    "evidence/final-acceptance/usage-summary.json": "728aec2c824df99f326882cd3ee2758b2afa52d39933a1cff22692f36aaa23e5",
+    "evidence/mac-docker-transition/submission-ingest-20261207T060038Z-task_36851c338f52/evidence/official-ingest/jobs/submission/spatial-domain__exvEshb/verifier/metrics.json": "afca0c5ebadc4a6a19e8064fd9ef036a27b444828d126ecebfd39358bb6345b7"
+  },
+  "source_mapping": {
+    "portable/judge/local_judge.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/local_judge.py",
+      "sha256": "2b7fc4119ebe99b6c01a4fa6a44294da3e4c4c95303655d5221db6d47e090f7f"
+    },
+    "portable/judge/docker_backend.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/docker_backend.py",
+      "sha256": "dad2c0e50816f793a2c44c564e4cb57282265e28f2b8032029e134be82946e53"
+    },
+    "portable/judge/probe.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/probe.py",
+      "sha256": "f2bceec1aa4303b009a38416ee0535dc02af1e8a8574f086e5a0d73642d9d7a0"
+    },
+    "portable/judge/fixture.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/fixture.py",
+      "sha256": "c8294df60e3cde6f003114c92432da5fe84767e5ac57bdc1e0868e0fcd972c7b"
+    },
+    "portable/judge/r2/judge_run.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/r2/judge_run.py",
+      "sha256": "b832efd96128ad6ab9bd6e30279df0fe92175a0ee0b3e2591aedda225d8e9f6c"
+    },
+    "portable/judge/r2/judge_resources.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/r2/judge_resources.py",
+      "sha256": "676d71f7a72983ebc5a12910412b787fe99f18827f2bf47e9fdfb091968bef0f"
+    },
+    "portable/judge/r2/judge_smoke.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/r2/judge_smoke.py",
+      "sha256": "4dbe79508f67aba16481f41ff8f5f041de6eec9c63edab7b141a85053e426dea"
+    },
+    "portable/judge/scripts/judge_model_catalog.json": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/scripts/judge_model_catalog.json",
+      "sha256": "70bde7ac17a973c82e79f31ba5311aa23a8effc5d66506acfaa0440cc3f0de35"
+    },
+    "portable/images.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/frozen-evidence/image_audit.py",
+      "sha256": "b6a7e4bee24bdda5f33268b7280741d46ff13b51b1b70b231c098e2185c41dc7"
+    },
+    "portable/auth/auth_preflight.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/auth_preflight.py",
+      "sha256": "cc77c8fcfca579939907dd9919853998fd57b08e1e8c8345039380591757e956"
+    },
+    "portable/auth/test_auth_preflight.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/test_auth_preflight.py",
+      "sha256": "9237a385e0d00e411c434157f60f352698d5dc1ea92defdd80e1b5d6d74d8247"
+    },
+    "portable/auth/protocol/method-directory.json": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/protocol/method-directory.json",
+      "sha256": "2dede944f6ceacfcae9a6f2fe74d6672839f8a9aa7931c82e47a3ca73eac7d93"
+    },
+    "portable/auth/protocol/PROTOCOL.md": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/protocol/PROTOCOL.md",
+      "sha256": "2aebd7190b5aaf76acc042a551b624e5bbadb47e8274eadaff729c96d2fba93f"
+    },
+    "portable/auth/protocol/official-source-sha256.tsv": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/protocol/official-source-sha256.tsv",
+      "sha256": "e1bfcc9f2da0528bba64f8a6ee3602d6ccd8e6de058a4e71621508ce79a9ff27"
+    },
+    "portable/auth/protocol/release-tag.json": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/protocol/release-tag.json",
+      "sha256": "fc7087f38d74023af0dfa002357f63225882bce6af0de069ff7c41e2160df9ed"
+    },
+    "portable/auth/protocol/tag-object.json": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/protocol/tag-object.json",
+      "sha256": "6c2c13d693ebb30274a92f7cf6c332f20113c304811595ac904589fd324e4e18"
+    },
+    "portable/auth/protocol/build_method_directory.py": {
+      "path": "evidence/mac-docker-transition/review-20261207T044219Z-task_1bd4d5eeeef1/auth-bundles/auth-only-preflight-r3/protocol/build_method_directory.py",
+      "sha256": "0b35b68f79a34813fd42a2a4d7bc8e96c8ab008b01b301fac68854a1b510e2ec"
+    },
+    "examples/spatial-domain/task/instruction.md": {
+      "path": "delivery/spatial-domain/instruction.md",
+      "sha256": "77c9182072c312775ecd02eb4976d3be5c0e5a48685743522105e83c1828b8b0"
+    },
+    "examples/spatial-domain/task/task.toml": {
+      "path": "delivery/spatial-domain/task.toml",
+      "sha256": "d1e0e56a87c410b0da5653b52666ee4350084f9e9aa2a612b57d876c4add742b"
+    },
+    "examples/spatial-domain/task/solution/run.py": {
+      "path": "delivery/spatial-domain/solution/run.py",
+      "sha256": "ece559736fd5564ec1909fa68fdca878626f0f68b7504939c9d2952965403bd0"
+    },
+    "examples/spatial-domain/task/solution/solve.sh": {
+      "path": "delivery/spatial-domain/solution/solve.sh",
+      "sha256": "7b35c380207f041dace1740a5471a59c7c86c430380baf8b180c6e646dc91e4f"
+    },
+    "examples/spatial-domain/task/solution/selection.json": {
+      "path": "delivery/spatial-domain/solution/selection.json",
+      "sha256": "59116d3f9e80462ad318a89382533b7be46145dd9cbde303a87c16a647d65300"
+    },
+    "examples/spatial-domain/task/tests/verify.py": {
+      "path": "delivery/spatial-domain/tests/verify.py",
+      "sha256": "d7ec619d99651e8403d42048cf9057c5076b998ce8ae04af919e8519a4209883"
+    },
+    "examples/spatial-domain/task/tests/test.sh": {
+      "path": "delivery/spatial-domain/tests/test.sh",
+      "sha256": "f59727d8dd98df1aea14b8cd380633739f404b124f539b47d9373f572103f00f"
+    },
+    "examples/spatial-domain/task/tests/test_outputs.py": {
+      "path": "delivery/spatial-domain/tests/test_outputs.py",
+      "sha256": "b470f093e1855a59fb093a06eb3f4505c10a9c171421b20adf5fe2fe7d5785bb"
+    },
+    "examples/spatial-domain/task/tests/public_score.py": {
+      "path": "delivery/spatial-domain/tests/public_score.py",
+      "sha256": "a86ac2d7671ca5d997da7874d8bf92ec0530257a103b9e83e82baa46e3b6de5d"
+    },
+    "examples/spatial-domain/task/tests/.dockerignore": {
+      "path": "delivery/spatial-domain/tests/.dockerignore",
+      "sha256": "b6f0b6078eea25cde01a41735dfcfb1434b3c178e3d16cc12228aeeb35cd4931"
+    },
+    "examples/spatial-domain/task/environment/public/public_score.py": {
+      "path": "delivery/spatial-domain/environment/public/public_score.py",
+      "sha256": "a86ac2d7671ca5d997da7874d8bf92ec0530257a103b9e83e82baa46e3b6de5d"
+    },
+    "examples/spatial-domain/task/environment/Dockerfile": {
+      "path": "delivery/spatial-domain/environment/Dockerfile",
+      "sha256": "5c9eb5d1c7a261dbc20442045b37a13a773276d608cf9966bfc7f0dbd4f53966"
+    },
+    "examples/spatial-domain/task/environment/requirements.txt": {
+      "path": "delivery/spatial-domain/environment/requirements.txt",
+      "sha256": "66c3b9d44040c73d785d69cfd021325eaf96550479a4853fa3dd6101909ee733"
+    },
+    "examples/spatial-domain/task/tests/Dockerfile": {
+      "path": "delivery/spatial-domain/tests/Dockerfile",
+      "sha256": "ba23bf72610bc332da6a62d29a22a8d5da3e4dfcfc2ba758fdf4971bac87745d"
+    },
+    "examples/spatial-domain/task/tests/requirements.txt": {
+      "path": "delivery/spatial-domain/tests/requirements.txt",
+      "sha256": "8b9c0c4d447e461f3ea6f036e39a82097c0cf6c0aca864e613bbd46fde9f5f29"
+    },
+    "portable/harbor_ingest.py": {
+      "path": "scripts/harbor_ingest.py",
+      "sha256": "593bc64ccfc472e85655ce81aee5d8a4e9df4774215db556e05a0c0a69b07ea9"
+    },
+    "examples/spatial-domain/prepare_inputs.py": {
+      "path": "scripts/prepare-spatial-inputs.py",
+      "sha256": "7168248879968e0964537a0395bb079f20a0d0753782218e5617802193ba7b29"
+    },
+    "examples/spatial-domain/scientific_controls.py": {
+      "path": "scripts/check-spatial-controls.py",
+      "sha256": "aa50ce796eb8012db78a6b46922e58a5c39eae2626ff0c3e77a82e58be1e64f4"
+    },
+    "examples/spatial-domain/data.lock.json": {
+      "path": "evidence/data-provenance.json",
+      "sha256": "84b536e05ac81316670a7179792211855aba866fe2ce4f7b5fa38b4f02937f0c"
+    }
+  },
+  "result": {
+    "reward": 1.0,
+    "classification": "easy",
+    "valid_scientific_attempts": 1,
+    "hard_review_triggered": false,
+    "bench_output_admitted": false,
+    "unresolved_blockers": []
+  },
+  "judge": {
+    "requested_model": "gpt-6.2-sol",
+    "requested_reasoning_effort": "high",
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "high",
+    "model_provider": "openai",
+    "run_status": "completed",
+    "turn_status": "completed",
+    "reported_usage": {
+      "cacheWriteInputTokens": 0,
+      "cachedInputTokens": 1795200,
+      "inputTokens": 1887039,
+      "outputTokens": 35640,
+      "reasoningOutputTokens": 10113,
+      "totalTokens": 1922679
+    },
+    "submission_output_bytes": 579239
+  },
+  "judge_role_usage_summary": {
+    "role": "formal_judge_run1",
+    "receipt_status": "verified",
+    "reported_usage": {
+      "cacheWriteInputTokens": 0,
+      "cachedInputTokens": 1795200,
+      "inputTokens": 1887039,
+      "outputTokens": 35640,
+      "reasoningOutputTokens": 10113,
+      "totalTokens": 1922679
+    }
+  },
+  "wall_seconds": 3386.5591017920524,
+  "tool_calls": 33,
+  "score": {
+    "rewards": {
+      "reward": 1.0
+    },
+    "exception_info": null,
+    "aggregate": {
+      "A": 0.6372379543577699,
+      "F": 0.7532758501340082,
+      "F_min": 0.7286049408806405,
+      "Q": 0.695256902245889
+    }
+  }
+}

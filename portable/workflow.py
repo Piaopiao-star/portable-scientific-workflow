@@ -1,0 +1,516 @@
+"""Trusted workflow state and model-evidence exchange."""
+from contextlib import contextmanager
+import hashlib
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import tomllib
+from uuid import UUID, uuid4
+
+from .integrity import (HASH, OUTPUT_CAP, PUBLIC_CAP, Invalid, identity, inventory, parse,
+                        path_key, private_fingerprints, read, real_directory, regular, sha,
+                        subtree, validate, verify, write)
+
+ROLES = {"Lead": ("gpt-6-astra", "ultra"), "Builder": ("gpt-6.2-sol", "high"),
+         "Judge": ("gpt-6.2-sol", "high"), "Reviewer": ("gpt-6-astra", "ultra")}
+RESOURCES = {
+    "learner_seconds": 7200, "learner_cpus": 4, "learner_memory_bytes": 8 * 1024**3,
+    "learner_swap_bytes": 0, "learner_gpus": 0, "submission_bytes": OUTPUT_CAP,
+    "public_bytes": PUBLIC_CAP, "verifier_seconds": 120, "verifier_cpus": 2,
+    "verifier_memory_bytes": 2 * 1024**3,
+}
+ROLE_FILES = {
+    "Lead": {"research.md", "sources.json", "plan.md"},
+    "Builder": {"handoff.md", "scientific-controls.json"},
+    "Reviewer": {"review.md", "decision.json"},
+}
+
+
+def init(run, config):
+    record = read(config)
+    if not isinstance(record, dict) or set(record) != {"name", "domain", "question"} or not all(
+            isinstance(value, str) and value.strip() for value in record.values()):
+        raise Invalid("config requires nonempty name, domain, question")
+    root = real_directory(run.parent)
+    run = root / run.name
+    run.mkdir(mode=0o700)
+    for folder in ("role-exports", "roles", "draft", "private"):
+        (run / folder).mkdir(mode=0o700)
+    write(run / "config.json", record)
+    write(run / "state.json", {"schema": 1, "state": "initialized", "revision": 1,
+                              "config_sha256": sha(run / "config.json"), "history": []})
+
+
+@contextmanager
+def locked(run):
+    run = real_directory(run)
+    lock = os.open(run / ".controller.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock, "wb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        state = read(run / "state.json")
+        if state["config_sha256"] != sha(run / "config.json"):
+            raise Invalid("run config changed")
+        yield run, state
+
+
+def require(state, *allowed):
+    if state["state"] not in allowed:
+        raise Invalid(f"state {state['state']} cannot perform this action; expected {', '.join(allowed)}")
+
+
+def move(run, state, target, **details):
+    state.update(details)
+    state["state"] = target
+    state["history"].append({"revision": state["revision"], "state": target})
+    write(run / "state.json", state)
+    return state
+
+
+def reviewer_lineage(session, turn_id, starts, completions, observed, first_record):
+    # SessionMeta in Codex 0.174.0 omits None lineage fields and false attached_thread.
+    version, thread = session.get("cli_version"), session.get("id")
+    try:
+        root_thread = str(UUID(thread)) == thread and session.get("session_id") == thread
+    except (AttributeError, TypeError, ValueError):
+        root_thread = False
+    if version != "0.174.0" or not root_thread or not first_record:
+        raise Invalid("unknown Reviewer lineage: require a full Codex 0.174.0 root-thread rollout")
+    for field in ("forked_from_id", "forked_from_ordinal_exclusive", "parent_thread_id", "history_base",
+                  "subagent_history_start_ordinal"):
+        if session.get(field) is not None:
+            raise Invalid(f"Reviewer has inherited thread history ({field})")
+    if session.get("attached_thread", False) is not False:
+        raise Invalid("Reviewer thread is attached to another thread")
+    if observed != {turn_id} or starts != [turn_id] or completions != [turn_id]:
+        raise Invalid("Reviewer must use the only completed turn in a new thread")
+    return {"status": "verified", "source": "Codex 0.174.0 SessionMeta and full rollout",
+            "session_id": thread, "forked_from_id": None, "prior_turns": 0}
+
+
+def turn_evidence(role, rollout, *, turn_id, launch=None, expected_claim=None):
+    regular(rollout)
+    session = selected = completion = None
+    starts, completions, observed = [], [], set()
+    record_hashes = {}
+    raw_digest = hashlib.sha256()
+    failed = first_record = False
+    with rollout.open("rb") as stream:
+        for line_number, line in enumerate(stream, 1):
+            raw_digest.update(line)
+            row = parse(line)
+            payload = row.get("payload", {})
+            record_kind = row.get("type")
+            if record_kind == "session_meta":
+                if session is not None:
+                    raise Invalid("repeated session_meta in rollout")
+                session, first_record = payload, line_number == 1
+                record_hashes["session_meta"] = hashlib.sha256(line).hexdigest()
+            if record_kind == "turn_context":
+                observed.add(payload.get("turn_id"))
+                if payload.get("turn_id") == turn_id:
+                    if selected is not None:
+                        raise Invalid("repeated turn_context")
+                    selected = payload
+                    record_hashes["turn_context"] = hashlib.sha256(line).hexdigest()
+            if record_kind != "event_msg":
+                continue
+            event, event_id = payload.get("type"), payload.get("turn_id")
+            if event in ("task_started", "turn_started"):
+                starts.append(event_id)
+                if event_id == turn_id and payload.get("root_turn_id", turn_id) != turn_id:
+                    failed = True
+            if event in ("task_complete", "turn_completed"):
+                completions.append(event_id)
+                if event_id == turn_id:
+                    if completion is not None:
+                        raise Invalid("repeated turn completion")
+                    completion = payload
+                    record_hashes["completion"] = hashlib.sha256(line).hexdigest()
+            if event_id == turn_id:
+                failed |= event in {"turn_aborted", "task_failed", "model_rerouted"}
+    model, effort = ROLES[role]
+    actual = {"model": (selected or {}).get("model", "unknown"),
+              "effort": (selected or {}).get("effort", "unknown"),
+              "provider": (session or {}).get("model_provider", "unknown")}
+    expected = {"model": model, "effort": effort}
+    if (not session or not session.get("id") or completion is None or completion.get("error") is not None
+            or failed or actual != {**expected, "provider": "openai"}):
+        raise Invalid(f"missing successful completion or actual turn model mismatch: {actual}")
+    if expected_claim is not None:
+        completion_text = completion.get("last_agent_message")
+        if not isinstance(completion_text, str) or parse(completion_text.strip()) != expected_claim:
+            raise Invalid("completed role turn did not attest this exact request and artifact manifest")
+    lineage = reviewer_lineage(session, turn_id, starts, completions, observed, first_record) if role == "Reviewer" else "not_checked"
+    layers = {"requested": {**expected, "source": "workflow policy"}, "effective": "unknown"}
+    if launch:
+        info = read(launch).get("result", {}).get("worker", {}).get("startOptions", {}).get("launch", {})
+        for item in ("requested", "effective"):
+            observed_config = {key: info.get(item, {}).get(key) or "unknown" for key in expected}
+            if any(value not in ("unknown", expected[key]) for key, value in observed_config.items()):
+                raise Invalid(f"Orca {item} model mismatch: {observed_config}")
+            layers[item] = {**observed_config, "source": "Orca worker-show"}
+        layers["launch_sha256"] = sha(launch)
+    return {**layers, "actual_turn_context": actual, "thread_id": session["id"], "turn_id": turn_id,
+            "raw_rollout_sha256": raw_digest.hexdigest(), "record_sha256": record_hashes,
+            "lineage": lineage, "artifact_attestation": expected_claim, "status": "completed"}
+
+
+def check_role_thread(run, state, evidence, *, current_role_dir=None):
+    thread = evidence["thread_id"]
+    for role_name, expected in state.get("role_import_sha256", {}).items():
+        path_key(role_name)
+        if "/" in role_name:
+            raise Invalid("malformed stored role identity")
+        role_dir = run / "roles" / role_name
+        if role_dir == current_role_dir:
+            continue
+        if identity(inventory(role_dir)) != expected:
+            raise Invalid("previous role evidence changed")
+        if read(role_dir / "model.json")["thread_id"] == thread:
+            raise Invalid("role thread has already been used by this run")
+    judges = [run / "judge/receipt/receipt.json", *(run / "revisions").glob("*/judge/receipt/receipt.json")]
+    for judge in judges:
+        if not judge.is_file():
+            if judge == judges[0]:
+                raise Invalid("current Judge identity evidence is missing")
+            continue
+        judge_thread = read(judge).get("thread_id")
+        if judge == judges[0] and not judge_thread:
+            raise Invalid("current Judge thread identity is unknown")
+        if judge_thread == thread:
+            raise Invalid("Reviewer cannot reuse a Judge thread")
+
+
+def score_directory(run, state):
+    number = state.get("accepted_score_attempt")
+    if type(number) is not int or number < 1:
+        raise Invalid("no accepted official scoring attempt")
+    return run / "score-attempts" / f"{number:04d}" / "harbor"
+
+
+def reviewer_subject(run, state, seal, proof):
+    judge_path = run / "judge/receipt/receipt.json"
+    score_path = score_directory(run, state) / "receipt.json"
+    judge, score = read(judge_path), read(score_path)
+    output_identity = identity(proof["judge_output"])
+    if (classify(judge, score) != "hard" or judge.get("task_identity") != seal["task_identity"]
+            or score.get("task_identity") != seal["task_identity"] or score["output_identity"] != output_identity):
+        raise Invalid("Reviewer requires a valid hard score for the same frozen Judge and output")
+    return {"judge_receipt": sha(judge_path), "judge_thread": judge["thread_id"],
+            "score_receipt": sha(score_path), "output_identity": output_identity}
+
+
+def reviewer_request(run, state, header):
+    _, seal, proof = frozen(run, state)
+    expected = reviewer_subject(run, state, seal, proof)
+    if (header.get("role"), header.get("revision"), header.get("task_identity"), header.get("review_subject")) != (
+            "Reviewer", state["revision"], seal["task_identity"], expected):
+        raise Invalid("Reviewer request does not match the frozen Judge and accepted score")
+    return expected
+
+
+def verify_request(run, state, role, request):
+    saved = state["role_requests"][role]
+    exported = run / saved["path"]
+    if request != exported / "request.json" or sha(request) != saved["sha256"]:
+        raise Invalid("role request differs from the controller's export")
+    header = read(request)
+    current = inventory(exported)
+    del current["request.json"]
+    if current != validate(header["inputs"]):
+        raise Invalid("role input bundle changed")
+    return saved, header
+
+
+def export_role(run, state, role):
+    allowed = {"Lead": "initialized", "Builder": "plan_frozen", "Reviewer": "hard_pending_review"}
+    require(state, allowed[role])
+    destination = run / "role-exports" / (role + "-" + uuid4().hex)
+    destination.mkdir(mode=0o700)
+    if role == "Builder":
+        verify(run / "plan", state["plan_manifest"])
+        shutil.copytree(run / "plan", destination / "plan")
+    if role == "Reviewer":
+        task, seal, proof = frozen(run, state)
+        verify(run / "judge/submission/output", proof["judge_output"], cap=OUTPUT_CAP)
+        score = score_directory(run, state)
+        verify(score, proof["score"])
+        shutil.copytree(task, destination / "task")
+        shutil.copytree(run / "plan", destination / "plan")
+        shutil.copytree(run / "judge/submission/output", destination / "judge-output")
+        shutil.copytree(score, destination / "score")
+        verify(run / "plan", state["plan_manifest"])
+        shutil.copytree(run / "acceptance", destination / "acceptance")
+        shutil.copytree(run / "build", destination / "build")
+        shutil.copytree(run / "judge/receipt", destination / "judge-evidence")
+        for name in ("data-provenance.json", "manifest.json"):
+            if (run / "private" / name).is_file():
+                shutil.copyfile(run / "private" / name, destination / f"private-{name}")
+        shutil.copyfile(run / "frozen/seal.json", destination / "seal.json")
+    model, effort = ROLES[role]
+    request = {"role": role, "model": model, "effort": effort, "revision": state["revision"],
+               "run_config": read(run / "config.json"), "required_files": sorted(ROLE_FILES[role]),
+               "inputs": inventory(destination), "task_identity": state.get("task_identity")}
+    if role == "Reviewer":
+        request["review_subject"] = reviewer_subject(run, state, seal, proof)
+    write(destination / "request.json", request)
+    state.setdefault("role_requests", {})[role] = {"path": destination.relative_to(run).as_posix(),
+                                                     "sha256": sha(destination / "request.json")}
+    write(run / "state.json", state)
+    return destination
+
+
+def role_claim(request, artifacts):
+    header = read(request)
+    role = header["role"]
+    files = inventory(artifacts)
+    if set(files) != ROLE_FILES[role] or any(x["type"] != "file" or not x["bytes"] for x in files.values()):
+        raise Invalid("role artifacts differ from the declared protocol")
+    claim = {"role": role, "request_sha256": sha(request), "artifacts_sha256": identity(files)}
+    if role == "Reviewer":
+        decision = read(artifacts / "decision.json")
+        if set(decision) != {"task_identity", "decision"}:
+            raise Invalid("invalid Reviewer decision schema")
+        claim["decision"] = decision
+    return claim
+
+
+def import_role(run, state, role, request, artifacts, rollout, turn_id, launch=None):
+    requirements = {"Lead": "initialized", "Builder": "plan_frozen", "Reviewer": "hard_pending_review"}
+    require(state, requirements[role])
+    saved, header = verify_request(run, state, role, request)
+    if role == "Reviewer":
+        reviewer_request(run, state, header)
+    files = inventory(artifacts)
+    if set(files) != ROLE_FILES[role] or any(x["type"] != "file" or not x["bytes"] for x in files.values()):
+        raise Invalid("role artifacts differ from the declared protocol")
+    claim = role_claim(request, artifacts)
+    evidence = turn_evidence(role, rollout, turn_id=turn_id, launch=launch, expected_claim=claim)
+    if role == "Reviewer":
+        check_role_thread(run, state, evidence)
+    elif any(evidence["thread_id"] == read(p)["thread_id"] for p in (run / "roles").glob("*/model.json")):
+        raise Invalid("role thread has already been used by this run")
+    details = {"role_import_sha256": {**state.get("role_import_sha256", {})}}
+    if role == "Lead":
+        sources = read(artifacts / "sources.json")
+        if (not isinstance(sources, list) or not sources or not all(
+                isinstance(row, dict) and isinstance(row.get("url"), str)
+                and row["url"].startswith("https://") and row.get("retrieved_at")
+                and isinstance(row.get("sha256"), str) and HASH.fullmatch(row["sha256"])
+                and type(row.get("bytes")) is int and row["bytes"] > 0 for row in sources)):
+            raise Invalid("Lead must supply real-source URL, retrieval time, size and SHA256")
+    if role == "Builder":
+        if read(artifacts / "scientific-controls.json").get("status") != "passed":
+            raise Invalid("Builder must submit passing scientific controls")
+        draft = inventory(run / "draft", cap=4 * PUBLIC_CAP)
+        details["builder_draft"] = draft
+    if role == "Reviewer":
+        decision = read(artifacts / "decision.json")
+        if (decision.get("task_identity") != state["task_identity"]
+                or decision.get("decision") not in {"approve", "reject", "rework"}):
+            raise Invalid("Reviewer decision must match this frozen task")
+        details["review_decision"] = decision["decision"]
+    destination = run / "roles" / f"{state['revision']}-{role}"
+    shutil.copytree(artifacts, destination)
+    verify(destination, files)
+    write(destination / "model.json", evidence)
+    imported = {"request_sha256": saved["sha256"], "artifacts": files}
+    if role == "Reviewer":
+        # Keep only local locators. Re-read these exact originals at archive time.
+        imported["review_subject"] = header["review_subject"]
+        imported["rollout_source"] = str(rollout.resolve())
+        imported["launch_source"] = str(launch.resolve()) if launch else None
+    write(destination / "import.json", imported)
+    details["role_import_sha256"][f"{state['revision']}-{role}"] = identity(inventory(destination))
+    target = {"Lead": "researched", "Builder": "built",
+              "Reviewer": {"approve": "hard_approved", "reject": "review_rejected",
+                           "rework": "rework_required"}.get(details.get("review_decision"))}[role]
+    return move(run, state, target, **details)
+
+
+def freeze_plan(run, state):
+    require(state, "researched")
+    role = run / "roles" / f"{state['revision']}-Lead"
+    if identity(inventory(role)) != state["role_import_sha256"][role.name]:
+        raise Invalid("Lead import changed after the completed turn")
+    dst = run / "plan"
+    shutil.copytree(role, dst)
+    return move(run, state, "plan_frozen", plan_manifest=inventory(dst))
+
+
+def task_contract(task):
+    entries = inventory(task, cap=4 * PUBLIC_CAP)
+    if any(entries.get(name, {}).get("type") != "file"
+           for name in ("task.toml", "instruction.md", "tests/test.sh", "solution/solve.sh",
+                        "environment/Dockerfile")):
+        raise Invalid("task is missing required Harbor components")
+    public = subtree(entries, "environment/public")
+    if not public:
+        raise Invalid("task has no public input")
+    inventory(task / "environment/public", cap=PUBLIC_CAP)
+    with (task / "task.toml").open("rb") as stream:
+        config = tomllib.load(stream)
+    agent, environment, verifier = (config[k] for k in ("agent", "environment", "verifier"))
+    sidecar = verifier["environment"]
+    if (agent.get("timeout_sec") != 7200 or agent.get("user") in {None,"root","0"}
+            or verifier.get("environment_mode") != "separate" or verifier.get("timeout_sec") != 120
+            or (environment.get("cpus"), environment.get("memory_mb"), environment.get("network_mode")) != (4,8192,"no-network")
+            or (sidecar.get("cpus"), sidecar.get("memory_mb"), sidecar.get("network_mode")) != (2,2048,"no-network")
+            or config.get("artifacts") != [{"source":"/submission/output","destination":"output"}]):
+        raise Invalid("task.toml disagrees with the resource and output contract")
+    for name in public:
+        if any(p in {"auth.json", ".env", ".codex", ".ssh", "solution", "truth", "private"}
+               for p in name.split("/")):
+            raise Invalid(f"forbidden public path: {name}")
+    return entries
+
+
+def seal_task(run, state=None, *, example=None):
+    if state is not None:
+        require(state, "built")
+        verify(run / "draft", state["builder_draft"])
+        builder = run / "roles" / f"{state['revision']}-Builder"
+        if identity(inventory(builder)) != state["role_import_sha256"][builder.name]:
+            raise Invalid("Builder import changed after the completed turn")
+        verify(run / "plan", state["plan_manifest"])
+    task = run / "draft/task"
+    private = run / "private"
+    entries = task_contract(task)
+    private_entries = inventory(private)
+    frozen_root = run / "frozen"
+    frozen_root.mkdir(mode=0o700)
+    shutil.copytree(task, frozen_root / "task")
+    verify(frozen_root / "task", entries)
+    groups = {"task": entries["task.toml"]["sha256"], "instruction": entries["instruction.md"]["sha256"],
+              "public": identity(subtree(entries, "environment/public")), "scorer": identity(subtree(entries, "tests")),
+              "reference": identity(subtree(entries, "solution")), "resources": identity(RESOURCES),
+              "config": state["config_sha256"] if state else identity(example)}
+    record = {"schema": 1, "revision": state["revision"] if state else 1, "hashes": groups,
+              "task": entries, "private": private_entries, "resources": RESOURCES, "example": example,
+              "role_backed": state is not None}
+    record["task_identity"] = identity(record)
+    write(frozen_root / "seal.json", record)
+    if state is not None:
+        move(run, state, "task_frozen", task_identity=record["task_identity"],
+             seal_sha256=sha(frozen_root / "seal.json"))
+    return record
+
+
+def check_seal(run):
+    path = run / "frozen/seal.json"
+    real_directory(path.parent)
+    seal = read(path)
+    fields = {key: value for key, value in seal.items() if key != "task_identity"}
+    if seal["task_identity"] != identity(fields) or seal["resources"] != RESOURCES:
+        raise Invalid("seal identity or resource contract changed")
+    task = run / "frozen/task"
+    verify(task, seal["task"], cap=4 * PUBLIC_CAP)
+    verify(run / "private", seal["private"])
+    return task, seal
+
+
+def frozen(run, state):
+    task, seal = check_seal(run)
+    if (seal["task_identity"] != state["task_identity"]
+            or sha(run / "frozen/seal.json") != state["seal_sha256"]):
+        raise Invalid("run seal no longer agrees with trusted state")
+    locations = {"build": "build", "acceptance": "acceptance", "public": "public",
+                 "judge_output": "judge/submission/output", "judge_receipt": "judge/receipt"}
+    for path, manifest in state.get("proof", {}).items():
+        directory = score_directory(run, state) if path == "score" else run / locations[path]
+        verify(directory, manifest, cap=OUTPUT_CAP if path == "judge_output" else None)
+    return task, seal, state.get("proof", {})
+
+
+def require_completed_judge(judge):
+    if (judge.get("run_kind") != "judge" or judge.get("run_status") != "completed"
+            or judge.get("turn_status") != "completed" or judge.get("model") != "gpt-6.2-sol"
+            or judge.get("reasoning_effort") != "high" or judge.get("model_provider") != "openai"
+            or judge.get("requested_model") != "gpt-6.2-sol"
+            or judge.get("requested_reasoning_effort") != "high"
+            or judge.get("tool_interface", {}).get("confirmed_no_native_environment") is not True
+            or judge.get("allow_provider_model_fallback") is not False
+            or judge.get("docker", {}).get("removed") is not True
+            or not all(isinstance(judge.get(key), str) and judge[key] for key in ("thread_id", "turn_id"))):
+        raise Invalid("incomplete, resource-limited, mismatched or non-Judge attempt")
+
+
+def classify(judge, scoring):
+    from .acceptance import INGEST_SELECTOR, official_validity
+
+    require_completed_judge(judge)
+    official_validity(scoring, "submission-ingest")
+    if (scoring.get("run_kind") != "independent_judge_score" or scoring.get("harbor") != "0.28.0"
+            or scoring.get("agent_selector") != INGEST_SELECTOR or scoring.get("status") != "passed"
+            or not all(isinstance(scoring.get(key), str) and HASH.fullmatch(scoring[key])
+                       for key in ("output_identity", "trial_result_sha256"))):
+        raise Invalid("independent official score missing or invalid")
+    return "easy" if scoring["reward"] == 1 else "hard"
+
+
+def revise(run, state, reason):
+    require(state, "review_rejected", "rework_required", "task_frozen", "image_audited", "accepted", "public_exported",
+            "judge_invalid", "score_invalid")
+    if not reason.strip():
+        raise Invalid("revision requires a recorded reason")
+    verify(run / "plan", state["plan_manifest"])
+    history = run / "revisions"
+    history.mkdir(exist_ok=True)
+    prior = history / str(state["revision"])
+    prior.mkdir()
+    write(prior / "state.json", state)
+    for name in ("draft", "private", "frozen", "build", "acceptance", "public", "judge", "score", "score-attempts"):
+        path = run / name
+        if path.exists():
+            path.rename(prior / name)
+    shutil.copytree(prior / "draft", run / "draft")
+    shutil.copytree(prior / "private", run / "private")
+    for key in ("task_identity", "seal_sha256", "proof", "builder_draft", "review_decision",
+                "accepted_score_attempt", "score_attempt"):
+        state.pop(key, None)
+    return move(run, state, "plan_frozen", revision=state["revision"] + 1,
+                revision_reason=reason, role_requests={})
+
+
+def archive(run, state):
+    require(state, "easy", "hard_approved")
+    task, seal, _ = frozen(run, state)
+    if state["state"] == "hard_approved":
+        role = run / "roles" / f"{state['revision']}-Reviewer"
+        imported = read(role / "import.json")
+        files = imported["artifacts"]
+        current = inventory(role)
+        if identity(current) != state["role_import_sha256"][role.name]:
+            raise Invalid("Reviewer import changed after the completed turn")
+        current.pop("import.json")
+        model = read(role / "model.json")
+        current.pop("model.json")
+        decision = read(role / "decision.json")
+        request = run / state["role_requests"]["Reviewer"]["path"] / "request.json"
+        saved, header = verify_request(run, state, "Reviewer", request)
+        subject = reviewer_request(run, state, header)
+        claim = {"role": "Reviewer", "request_sha256": saved["sha256"],
+                 "artifacts_sha256": identity(files), "decision": decision}
+        if (current != files or decision != {"task_identity": seal["task_identity"], "decision": "approve"}
+                or imported["request_sha256"] != saved["sha256"] or imported["review_subject"] != subject):
+            raise Invalid("hard archive requires the frozen independent Reviewer approval")
+        launch = Path(imported["launch_source"]) if imported["launch_source"] else None
+        rechecked = turn_evidence("Reviewer", Path(imported["rollout_source"]),
+                                  turn_id=model["turn_id"], launch=launch, expected_claim=claim)
+        if rechecked != model:
+            raise Invalid("original Reviewer model evidence changed after import")
+        check_role_thread(run, state, rechecked, current_role_dir=role)
+    target = run / ("easy" if state["state"] == "easy" else "bench_output")
+    target.mkdir(mode=0o700)
+    shutil.copytree(task, target / "task")
+    verify(target / "task", seal["task"])
+    shutil.copyfile(run / "frozen/seal.json", target / "seal.json")
+    shutil.copyfile(score_directory(run, state) / "receipt.json", target / "score.json")
+    shutil.copyfile(run / "judge/receipt/receipt.json", target / "judge.json")
+    if state["state"] == "hard_approved":
+        shutil.copytree(role, target / "review", ignore=shutil.ignore_patterns("import.json"))
+        write(target / "review/import.json", {key: imported[key] for key in
+              ("request_sha256", "artifacts", "review_subject")})
+    write(target / "archive.json", {"task_identity": seal["task_identity"], "classification": state["state"]})
+    return move(run, state, "archived", archive=target.name)

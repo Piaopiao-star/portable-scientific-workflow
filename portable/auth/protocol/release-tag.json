@@ -1,0 +1,10 @@
+{
+  "ref": "refs/tags/rust-v0.174.0",
+  "node_id": "REF_kwDOOYsS4bdyZWZzL3RhZ3MvcnVzdC12MC4xNzQuMA",
+  "url": "https://api.github.com/repos/openai/codex/git/refs/tags/rust-v0.174.0",
+  "object": {
+    "sha": "1aa9d8b4d3737552402b954ea6cd8a83e8307605",
+    "type": "tag",
+    "url": "https://api.github.com/repos/openai/codex/git/tags/1aa9d8b4d3737552402b954ea6cd8a83e8307605"
+  }
+}
