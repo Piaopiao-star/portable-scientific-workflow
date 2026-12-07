@@ -66,9 +66,41 @@ def route_fixture():
     return samples(.25), samples(4.5)
 
 
+def scoped_route_fixture():
+    raw = (
+        "en7: flags=43<UP,BROADCAST,RUNNING>\n"
+        " inet 192.168.7.2 netmask 0xffffff00 broadcast 192.168.7.255\n"
+        " inet 104.18.9.32 netmask 0xffffffff\n"
+        " status: active\n"
+        "ppp9: flags=51<UP,POINTOPOINT,RUNNING>\n"
+        " inet 104.31.7.3 --> 104.31.7.4 netmask 0xffffff00\n"
+        "bridge7: flags=43<UP,BROADCAST,RUNNING>\n"
+        " inet 172.18.8.1 netmask 0xffffff00\n"
+        " member: en8 flags=3<LEARNING,DISCOVER>\n"
+        "en8: flags=43<UP,BROADCAST,RUNNING>\n"
+        " inet 192.168.8.2 netmask 0xffffff00\n"
+        "stf7: flags=0<>\n"
+    )
+    routes = (
+        "Internet:\nDestination Gateway Flags Netif Expire\n"
+        "default link#12 UCSg ppp9\n"
+        "default 192.168.7.1 UGScIg en7\n"
+        "1 link#12 UCS ppp9\n2/7 link#12 UCS ppp9\n4/6 link#12 UCS ppp9\n8/5 link#12 UCS ppp9\n"
+        "16/4 link#12 UCS ppp9\n32/3 link#12 UCS ppp9\n64/2 link#12 UCS ppp9\n128.0/1 link#12 UCS ppp9\n"
+        "104.20.19.8 link#12 UHWIi ppp9\n"
+        "192.168.7 link#7 UCS en7 !\n"
+        "172.18.8 link#14 UCS bridge7\n"
+        "224/4 link#7 UmCS en7 !\n224/4 link#12 UmCSI ppp9\n"
+    )
+    return tuple([{**sample, "ifconfig": raw, "netstat": routes,
+                   "ifindices": {"en7":7,"ppp9":12,"bridge7":14,"en8":15,"stf7":16}}
+                  for sample in round] for round in route_fixture())
+
+
 class RouteObservationTests(unittest.TestCase):
-    def kernel(self, case="complete"):
-        sample=route_fixture()[0][0]
+    def kernel(self, case="complete", sample=None):
+        if sample is None:
+            sample=route_fixture()[0][0]
         calls=[]
         def run(argv,*,stdout,stderr,env,cwd,timeout):
             self.assertEqual(env,boundary.ROUTE_ENV)
@@ -105,7 +137,7 @@ class RouteObservationTests(unittest.TestCase):
                 return [(4,"en0"),(5,"en0")]
             if case=="ifindex_missing":
                 return []
-            return [(4,"en0")]
+            return [(index,name) for name,index in sample["ifindices"].items()]
         return run,ifindex,calls
 
     def scope(self):
@@ -144,7 +176,7 @@ class RouteObservationTests(unittest.TestCase):
                     with self.assertRaises(error_type) as raised:
                         preflight.bootstrap(boot,runtime,PROFILES[OFFICIAL],dependency_sha256=sha(original))
                     if case=="unsupported":
-                        self.assertEqual(str(raised.exception),"Expected one stable physical IPv4 default route")
+                        self.assertIn("Expected one stable physical IPv4 default route",str(raised.exception))
                     canary.assert_not_called()
                     helper.assert_not_called()
                     build.assert_not_called()
@@ -274,8 +306,8 @@ class RouteObservationTests(unittest.TestCase):
                "ifindices":{**sample["ifindices"],"stf0":3}} for sample in original]
         route=boundary.parse_route_samples(rows)
         self.assertEqual(route.protected,boundary.parse_route_samples(original).protected)
-        self.assertEqual(route.default,boundary.parse_route_samples(original).default)
-        self.assertIn(("stf0",(),(),3),route.interfaces)
+        self.assertEqual(route.roles,boundary.parse_route_samples(original).roles)
+        self.assertIn(boundary.InterfaceEvidence("stf0",(),(),3,0,None,False,()),route.interfaces)
         cases=(
             ("ifconfig",lambda raw: raw.replace("flags=0<>","flags=1<>"),Blocked,"Nonzero"),
             ("ifconfig",lambda raw: raw.replace("flags=0<>","flags=0<UP>"),Blocked,"Zero"),
@@ -453,7 +485,154 @@ class RouteObservationTests(unittest.TestCase):
             self.assertEqual(inventory(evidence/pending.observation["snapshot_id"]),raw)
             boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
 
+    def test_scoped_candidate_envelope_and_structural_refusals(self):
+        initial,_=scoped_route_fixture()
+        routes=initial[0]["netstat"]
+        interfaces=initial[0]["ifconfig"]
+        indices=initial[0]["ifindices"]
+
+        def classify(**changes):
+            return boundary.parse_route_samples([{**row,**changes} for row in initial])
+
+        captured=classify()
+        view=boundary.route_view(captured,"104.50.0.0/16")
+        self.assertEqual(view["branch"],boundary.SCOPED_CARRIER)
+        self.assertEqual(view["roles"]["p2p_primary"]["interface"],"ppp9")
+        self.assertEqual(view["roles"]["scoped_carrier"]["scope"],7)
+
+        def partition(address):
+            return next((row for row in view["partitions"]
+                         if boundary.IP(row["first"])<=boundary.IP(address)<=boundary.IP(row["last"])),None)
+
+        actual=partition("104.20.19.8")
+        self.assertEqual(actual["candidate_roles"],["p2p_primary","scoped_carrier"])
+        self.assertEqual({view["routes"][i]["prefix"] for i in actual["matching_rows"]},
+                         {"0.0.0.0/0","64.0.0.0/2","104.20.19.8/32"})
+        for address in ("104.18.9.32","104.31.7.3","104.31.7.4","192.168.7.1","172.18.8.19",
+                        "104.50.0.19","198.18.0.1","169.254.169.254","0.1.2.3"):
+            self.assertIsNone(partition(address),address)
+        self.assertIsNotNone(partition("104.31.7.5"))  # P2P /24 is not a LAN.
+        for positive in ("9.9.9.9 link#12 UHIS ppp9\n","192.168.7 link#7 UCSI en7\n"):
+            self.assertEqual(classify(netstat=routes+positive).branch,boundary.SCOPED_CARRIER)
+
+        for label,changes in (
+            ("third-interface",{"netstat":routes+"9.9.9.9 link#15 UHWIi en8\n"}),
+            ("different-next-hop",{"netstat":routes.replace("104.20.19.8 link#12","104.20.19.8 104.31.7.4")}),
+            ("same-scope-conflict",{"netstat":routes+"104.20.19.8 104.31.7.4 UHWIi ppp9\n"}),
+            ("unknown-action",{"netstat":routes+"9.9.9.9 link#12 UB ppp9\n"}),
+            ("protected-unknown-action",{"netstat":routes+"192.168.7.8 link#7 UR en7\n"}),
+            ("scoped-proxy",{"netstat":routes+"192.168.7.8 link#7 UHIY en7\n"}),
+            ("carrier-public-host",{"netstat":routes+"9.9.9.9 192.168.7.1 UGHI en7\n"}),
+            ("third-default",{"netstat":routes+"default 192.168.8.1 UGI en8\n"}),
+            ("competing-default",{"netstat":routes.replace("UGScIg","UGScg",1)}),
+            ("wrong-gateway",{"netstat":routes.replace("192.168.7.1","192.168.8.1",1)}),
+            ("own-address-as-gateway",{"netstat":routes.replace("192.168.7.1","192.168.7.2",1)}),
+            ("bridged-carrier",{"ifconfig":interfaces.replace("member: en8","member: en7")}),
+            ("inactive-carrier",{"ifconfig":interfaces.replace("status: active","status: inactive")}),
+            ("missing-peer",{"ifconfig":interfaces.replace(" --> 104.31.7.4","")}),
+            ("contradictory-mask",{"ifconfig":interfaces.replace("flags=51","flags=41")}),
+            ("unknown-interface-flag",{"ifconfig":interfaces.replace("BROADCAST","UNKNOWN",1)}),
+            ("wrong-link",{"netstat":routes.replace("link#12","link#99",1)}),
+            ("wrong-index",{"ifindices":{**indices,"ppp9":13}}),
+            ("duplicate-index",{"ifindices":{**indices,"ppp9":7}}),
+            ("zero-flag-device",{"netstat":routes+"192.168.7.8 link#16 U stf7\n"}),
+            ("bad-protected-next-hop",{"netstat":routes+"192.168.7.8 garbage U en7\n"}),
+            ("non-aligned",{"netstat":routes.replace("64/2","65/2")}),
+            ("non-canonical-mask",{"netstat":routes.replace("64/2","64/02")}),
+            ("missing-aggregate",{"netstat":routes.replace("1 link#12 UCS ppp9\n","",1)}),
+            ("extra-aggregate",{"netstat":routes+"96/3 link#12 UCS ppp9\n"}),
+            ("duplicate-aggregate",{"netstat":routes+"64/2 link#12 UCS ppp9\n"}),
+            ("duplicate-unprotected-host",{"netstat":routes+"104.20.19.8 link#12 UHI ppp9\n"}),
+            ("partial-protection",{"netstat":routes+"104.18.9.32/31 link#15 U en8\n"}),
+        ):
+            with self.subTest(label=label), self.assertRaises(Blocked):
+                classify(**changes)
+
+    def test_scoped_live_and_historical_observation_do_not_share_stale_identity(self):
+        initial,_=scoped_route_fixture()
+        scope={**self.scope(),"stage":None,"engine":"offline","attempt":"a"*32}
+        with tempfile.TemporaryDirectory() as tmp, offline_io():
+            root=Path(tmp).resolve()
+            evidence=root/"observations"
+            docker=lambda *args,**kwargs: SimpleNamespace(stdout="net:[42]" if args[0]=="exec" else "offline")
+            holder=boundary.PublicBoundary(docker,root,"a"*32,route_evidence=evidence,route_binding=scope)
+            holder.engine_id,holder.netns,holder.ruleset="offline","net:[42]",[]
+            owner,network="b"*64,"c"*64
+            bridge_net=boundary.NET("104.50.0.0/16")
+            bridge={"Id":network,"Name":"portable-egress-"+holder.token,"Driver":"bridge","Scope":"local",
+                    "EnableIPv6":False,"Internal":False,"Options":{"com.docker.network.bridge.enable_icc":"false"},
+                    "IPAM":{"Config":[{"Subnet":str(bridge_net),"Gateway":"104.50.0.1"}]},
+                    "Containers":{owner:{"IPv4Address":"104.50.0.2/16"}},
+                    "Labels":{boundary.EGRESS_LABEL:holder.token}}
+            holder.initial_bridge=bridge
+            attempt=SimpleNamespace(remaining=lambda _:4)
+            run,ifindex,_=self.kernel(sample=initial[0])
+            with (patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex),
+                  patch.object(holder,"inspect_network",return_value=bridge),
+                  patch.object(holder,"inspect_rules",return_value=[])):
+                holder.routes=holder.observe_routes("public-start")
+                before=boundary.clock_sample()
+                holder.check_live(stage="public-audit")
+                after=boundary.clock_sample()
+                audited=holder.last_routes
+                holder.check_live(attempt)
+            protected=boundary.restricted_ranges(holder.routes.protected,[bridge_net])
+            proof={"execution_origin":OFFLINE,"route_initial":holder.routes.samples,"route_final":audited.samples,
+                   "route_receipts":{"initial":holder.routes.observation,"final":audited.observation},
+                   "route_observation":boundary.route_view(holder.routes,bridge_net),
+                   "attempt_token":holder.token,"namespace_owner_id":owner,"network_id":network,"engine_id":holder.engine_id,
+                   "namespace_before":holder.netns,"namespace_after":holder.netns,"netns":holder.netns,
+                   "bridge_initial":bridge,"bridge_final":bridge,"excluded_routes":protected,
+                   "kernel_rules":fixture_nft_rows(protected)}
+            container={"attempt_token":holder.token,"host_config":{"NetworkMode":"container:"+owner}}
+            window={"clock_before":before,"clock_after":after}
+            probe={"net_namespace":holder.netns}
+            with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
+                self.assertEqual(boundary.verify_protected_routes(
+                    proof,container,holder.engine_id,window,probe,evidence=evidence,scope=scope),protected)
+                rule_change={**proof,"excluded_routes":[net for net in protected if net!=str(bridge_net)]}
+                with self.assertRaisesRegex(boundary.PolicyMismatch,"deny set"):
+                    boundary.verify_protected_routes(
+                        rule_change,container,holder.engine_id,window,probe,evidence=evidence,scope=scope)
+                boundary.verify_route_history(evidence,holder.route_history.receipt(),scope,OFFLINE,holder.routes)
+                for key in ("run_id","engine","source","attempt"):
+                    with self.subTest(key=key), self.assertRaisesRegex(Invalid,"another source"):
+                        boundary.verify_public_route_receipts(proof,evidence,{**scope,key:"foreign"},bridge_net)
+                incorrect=deepcopy(proof)
+                incorrect["route_observation"]["partitions"].pop()
+                with self.assertRaisesRegex(Invalid,"classified route observations"):
+                    boundary.verify_public_route_receipts(incorrect,evidence,scope,bridge_net)
+                with self.assertRaisesRegex(Invalid,"classified route observations"):
+                    boundary.verify_public_route_receipts(proof,evidence,scope,boundary.NET("104.51.0.0/16"))
+                wrong_stage={**proof,"route_receipts":{"initial":audited.observation,"final":holder.routes.observation}}
+                with self.assertRaisesRegex(Invalid,"another source"):
+                    boundary.verify_public_route_receipts(wrong_stage,evidence,scope,bridge_net)
+                with self.assertRaisesRegex(Invalid,"mixes offline"):
+                    boundary.verify_public_route_receipts({**proof,"execution_origin":CONTROLLER},evidence,scope,bridge_net)
+
+            # Both rounds agree on each new table. The live consumer must
+            # still reject a change from the already installed deny policy.
+            for changes in (
+                {"netstat":initial[0]["netstat"]+"9.9.9.9 link#12 UHWIi ppp9\n"},
+                {"ifconfig":initial[0]["ifconfig"].replace("104.18.9.32","104.18.9.33")},
+                {"ifindices":{**initial[0]["ifindices"],"stf7":19}},
+            ):
+                run,ifindex,_=self.kernel(sample={**initial[0],**changes})
+                with (patch.object(boundary.subprocess,"run",side_effect=run),
+                      patch.object(boundary.socket,"if_nameindex",side_effect=ifindex),
+                      patch.object(holder,"inspect_network",return_value=bridge),
+                      patch.object(holder,"inspect_rules",return_value=[]),
+                      self.assertRaisesRegex(Blocked,"routes, Engine, namespace")):
+                    holder.check_live(attempt)
+
     def test_bootstrap_reuse_binds_distinct_new_samples_to_caller_and_archive(self):
+        self.check_bootstrap_reuse(route_fixture())
+
+    def test_scoped_routes_follow_bootstrap_reuse_and_archive(self):
+        self.check_bootstrap_reuse(scoped_route_fixture())
+
+    def check_bootstrap_reuse(self, samples):
         with tempfile.TemporaryDirectory() as scratch, offline_io():
             root=Path(scratch).resolve()
             boot=root/"original"
@@ -472,9 +651,9 @@ class RouteObservationTests(unittest.TestCase):
                 "kind":preflight.BOOTSTRAP_KIND,"execution_origin":OFFLINE,"profile":profile.receipt(),
                 "backend":preflight.backend_contract(profile),"started":preflight.clock(),"ended":preflight.clock(),
                 "run_id":"old","task_identity":"marker","artifacts":{},"runtime":facts,"baseline_sha256":"test",
-                "helper_image":"offline","routes":identity(boundary.route_view(boundary.parse_route_samples(route_fixture()[0])))})
+                "helper_image":"offline","routes":identity(boundary.route_view(boundary.parse_route_samples(samples[0])))})
             digest=sha(boot/"bootstrap-preflight.json")
-            consume,ifindex,calls=self.kernel()
+            consume,ifindex,calls=self.kernel(sample=samples[0][0])
             with (patch.object(preflight,"CONTROLLER",OFFLINE),
                   patch.object(preflight,"replay_approval"),patch.object(preflight,"verify_bootstrap_routes"),
                   patch.object(preflight,"closure",return_value=facts),patch.object(preflight,"verify_loaded_materials"),
@@ -703,7 +882,7 @@ class PublicEntryTests(unittest.TestCase):
                 holder.netns, holder.denied, holder.gateway = "net:[42]", ["192.168.0.0/16"], "172.19.0.1"
                 holder.network, holder.owner, holder.image_id = "c"*64, "b"*64, "sha256:"+"d"*64
                 holder.rules, holder.ruleset = "synthetic", []
-                holder.routes = holder.last_routes = boundary.RouteSnapshot(frozenset(), ("192.168.0.1","en0"), (), ())
+                holder.routes = holder.last_routes = boundary.parse_route_samples(route_fixture()[0])
                 holder.token, holder.engine_id, holder.last_namespace = "f"*32, "fixture-engine", "net:[42]"
                 holder.initial_bridge = holder.last_bridge = {}
                 holder.execution_origin = OFFLINE
