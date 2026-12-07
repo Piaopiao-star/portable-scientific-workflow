@@ -64,7 +64,7 @@ def import_prepared_engineering(run, source, *, expected_receipt, expected_seal)
     run = real_directory(run.parent) / run.name
     if run.exists() or run.is_symlink() or run.is_relative_to(source) or source.is_relative_to(run):
         raise Invalid("Engineering import needs a new independent run root")
-    allowed = {"draft", "frozen", "private", "prepare.json", "prepare.log", "scientific-controls",
+    allowed = {"draft", "frozen", "private", "prepare.json", "prepare.log", "bootstrap-rechecks", "scientific-controls",
                "scientific-controls.log", "scientific-equivalence", "phase-status"}
     original = prepared_inventory(source, allowed)
     task, seal = check_seal(source)
@@ -75,6 +75,16 @@ def import_prepared_engineering(run, source, *, expected_receipt, expected_seal)
         raise Invalid("The externally fixed preparation receipt or seal does not match")
     built = read(prepare)
     require_origin(current(), built)
+    if current()=="live_controller":
+        from .preflight import verify_bootstrap_recheck
+
+        reference=built["bootstrap"]
+        verify_bootstrap_recheck(source,reference,profile,phase="prepare-inputs",run_id=None,
+                                task_identity=None,origin=current())
+        if set((source/"bootstrap-rechecks").iterdir())!={source/"bootstrap-rechecks"/reference["recheck"]["id"]}:
+            raise Invalid("Prepared engineering inputs must contain only their own bootstrap reuse")
+    elif any(name.startswith("bootstrap-rechecks") for name in original):
+        raise Invalid("Offline prepared inputs cannot carry production bootstrap reuse evidence")
     inputs_only=built.get("run_kind")=="example_preparation_inputs_v2"
     controls={"prepare.json":expected_receipt,"prepare.log":built.get("prepare_log_sha256")}
     if inputs_only:

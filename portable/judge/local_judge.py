@@ -179,6 +179,8 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
     shell = None
     attempt=None
     primary=None
+    if getattr(args,"bootstrap_recheck",None) is not None:
+        receipt["bootstrap_recheck"]=args.bootstrap_recheck
     try:
         with tempfile.TemporaryDirectory(dir=destination, prefix="trusted-") as tmp:
             stage = Path(tmp)

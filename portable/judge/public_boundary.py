@@ -131,6 +131,8 @@ def interface_values(raw):
             flags = header[3].split(",") if header[3] else []
             if not flags and int(header[2],16)!=0:
                 raise Blocked("Nonzero macOS interface flags have no decoded names")
+            if flags and int(header[2],16)==0:
+                raise Blocked("Zero macOS interface flags have decoded names")
             current = {"name": header[1], "flags": sorted(flags), "addresses": []}
             if current["name"] in interfaces:
                 raise Blocked("Duplicate macOS interface identity")
@@ -580,6 +582,8 @@ class RouteHistory:
         self.evidence=evidence
         self.count=0
         self.digest=hashlib.sha256()
+        self.prefix=hashlib.sha256()
+        self.raw_bytes=0
         self.size=0
         self.node=None
 
@@ -594,8 +598,10 @@ class RouteHistory:
         files={name:base64.b64encode(route_artifact(folder,name)).decode("ascii") for name in entries}
         if entries!=history_inventory(files) or entries["RESULT.json"]["sha256"]!=reference["sha256"]:
             raise Invalid("Route history observation changed before retention")
-        raw=json.dumps({"reference":reference,"files":files},separators=(",",":")).encode()+b"\n"
-        frame=gzip.compress(raw,mtime=0)
+        raw=json.dumps({"reference":reference,"files":files},separators=(",",":")).encode()
+        header={"sequence":self.count+1,"offset":self.raw_bytes,"length":len(raw),
+                "sha256":hashlib.sha256(raw).hexdigest(),"prefix_sha256":self.prefix.hexdigest()}
+        frame=gzip.compress(json.dumps(header,separators=(",",":")).encode()+b"\t"+raw+b"\n",mtime=0)
         mode="ab" if self.count else "xb"
         path=self.evidence/ROUTE_HISTORY_NAME
         if self.count:
@@ -612,13 +618,16 @@ class RouteHistory:
             os.fsync(journal.fileno())
         self.node=key
         self.digest.update(frame)
+        self.prefix.update(raw)
+        self.raw_bytes+=len(raw)
         self.count+=1
         self.size+=len(frame)
         # The original files remain recoverable byte for byte in the synced frame.
         shutil.rmtree(folder)
 
     def receipt(self):
-        return {"count":self.count,"sha256":self.digest.hexdigest(),"bytes":self.size}
+        return {"count":self.count,"sha256":self.digest.hexdigest(),"bytes":self.size,
+                "committed_raw_bytes":self.raw_bytes,"committed_raw_sha256":self.prefix.hexdigest()}
 
 
 def history_inventory(files):
@@ -636,8 +645,8 @@ ROUTE_HISTORY_FILES={"plan.json","RESULT.json"} | {
 
 def verify_route_history(evidence, summary, scope, origin, initial):
     path=real_directory(evidence)/ROUTE_HISTORY_NAME
-    if (not isinstance(summary,dict) or set(summary)!={"bytes","count","sha256"}
-            or any(type(summary[k]) is not int or summary[k]<0 for k in ("bytes","count"))):
+    if (not isinstance(summary,dict) or set(summary)!=set(RouteHistory(evidence).receipt())
+            or any(type(summary[k]) is not int or summary[k]<0 for k in ("bytes","count","committed_raw_bytes"))):
         raise Invalid("Invalid route history receipt")
     if not summary["count"]:
         if path.exists() or path.is_symlink() or summary!=RouteHistory(evidence).receipt():
@@ -646,15 +655,23 @@ def verify_route_history(evidence, summary, scope, origin, initial):
     if regular(path).st_size!=summary["bytes"] or sha(path)!=summary["sha256"]:
         raise Invalid("Route history bytes differ from the receipt")
     source_sha=sha(Path(__file__))
-    count=0
+    count,offset=0,0
+    prefix=hashlib.sha256()
+    seen=set()
     previous=initial.samples[-1]["end"]
     with gzip.open(path,"rb") as journal:
         for line in journal:
             if count>=summary["count"] or not line.endswith(b"\n"):
                 raise Invalid("Incomplete route history record")
-            row=parse(line.decode())
-            if not re.fullmatch(r"[0-9a-f]{32}",row["reference"]["snapshot_id"]):
+            header,separator,body=line[:-1].partition(b"\t")
+            if not separator or parse(header.decode())!={"sequence":count+1,"offset":offset,"length":len(body),
+                    "sha256":hashlib.sha256(body).hexdigest(),"prefix_sha256":prefix.hexdigest()}:
+                raise Invalid("Route history frame sequence, offset or digest differs")
+            row=parse(body.decode())
+            snapshot_id=row["reference"]["snapshot_id"]
+            if not re.fullmatch(r"[0-9a-f]{32}",snapshot_id) or snapshot_id in seen:
                 raise Invalid("Invalid retained route observation identity")
+            seen.add(snapshot_id)
             files=row["files"]
             entries=history_inventory(files)
             if set(entries)!=ROUTE_HISTORY_FILES:
@@ -670,7 +687,10 @@ def verify_route_history(evidence, summary, scope, origin, initial):
                 raise Invalid("Route history changed or is out of observation order")
             previous=snapshot.samples[-1]["end"]
             count+=1
-    if count!=summary["count"] or sha(path)!=summary["sha256"]:
+            offset+=len(body)
+            prefix.update(body)
+    if (count!=summary["count"] or sha(path)!=summary["sha256"] or offset!=summary["committed_raw_bytes"]
+            or prefix.hexdigest()!=summary["committed_raw_sha256"]):
         raise Invalid("Route history count or bytes changed during replay")
 
 

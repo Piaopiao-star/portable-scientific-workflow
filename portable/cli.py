@@ -261,7 +261,9 @@ def workflow_operation(opts):
             from .evidence_origin import CONTROLLER,current
             if current()==CONTROLLER:
                 source,expected=bootstrap_parameters(opts)
-                state["bootstrap_preflight"]=preflight.bootstrap_reference(run,source,expected,opts.runtime_root.resolve(),from_seal(seal))
+                state["bootstrap_preflight"]=preflight.bootstrap_reference(
+                    run,source,expected,opts.runtime_root.resolve(),from_seal(seal),phase="prepare-helper",
+                    run_id=state["id"],task_identity=seal["task_identity"])
                 write(run/"state.json",state)
             return prepare_helper(run, seal, state["id"], docker_ready())
         if command in {"build", "accept", "public-export"}:

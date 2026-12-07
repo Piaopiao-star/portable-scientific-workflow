@@ -502,7 +502,8 @@ class PublicBootstrapIntegration(unittest.TestCase):
                 for agent in stages:
                     self.assertEqual(read(baseline/(agent+"-command-result.json"))["execution_origin"],OFFLINE)
                 with self.assertRaisesRegex(Invalid,"mixes offline"):
-                    preflight.verify_bootstrap(boot,outcome["manifest_sha256"],runtime,PROFILES[OFFICIAL],caller=boot)
+                    preflight.verify_bootstrap(boot,outcome["manifest_sha256"],runtime,PROFILES[OFFICIAL],
+                                               caller={},recheck_folder=boot)
 
     def test_published_prepare_comparison_uses_read_only_python(self):
         from portable.release import MAC_VALIDATION

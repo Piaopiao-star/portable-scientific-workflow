@@ -703,8 +703,10 @@ def baseline_trials(run, runtime, destination, *, engine_id, run_id, progress):
     from .preflight import dependency_record, require_target
     runtime_facts = None
     if current()!="offline_synthetic":
-        approval=require_target(run,runtime,task,seal,run_id)["runtime"]
-        runtime_facts=dependency_record(destination,runtime,engine_id,approved=approval)
+        approval=require_target(run,runtime,task,seal,run_id,phase="baselines")
+        if "bootstrap_recheck" in approval:
+            progress["bootstrap_recheck"]=approval["bootstrap_recheck"]
+        runtime_facts=dependency_record(destination,runtime,engine_id,approved=approval["runtime"])
     progress.update(subject=subject(seal, run_id),task_identity=seal["task_identity"])
     with verifier_serial(runtime):
         require_clean((run, runtime / "cleanup-index"))
@@ -779,15 +781,16 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     task_source = task_receipt(executable, task)
     from .preflight import dependency_record, require_target
     live=current()!="offline_synthetic"
+    target_gate={}
     if live:
-        approval=require_target(run,runtime,task,seal,run_id or run.name)["runtime"]
+        target_gate=require_target(run,runtime,task,seal,run_id or run.name,phase="ingest")
     entries = inventory(output, cap=OUTPUT_CAP)
     destination.mkdir(mode=0o700)
     stage = destination / "frozen-output"
     shutil.copytree(output, stage)
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
-    runtime_facts=dependency_record(destination,runtime,engine_id,approved=approval) if live else None
+    runtime_facts=dependency_record(destination,runtime,engine_id,approved=target_gate["runtime"]) if live else None
     attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind, runtime_closure=runtime_facts,
                               output=identity(entries), output_files=entries, engine_id=engine_id, task=task)
     with verifier_serial(runtime):
@@ -809,6 +812,8 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
                   source=seal.get("source"), profile=from_seal(seal).receipt())
     if origin is not None:
         result["origin"] = origin
+    if "bootstrap_recheck" in target_gate:
+        result["bootstrap_recheck"]=target_gate["bootstrap_recheck"]
     gate = check_trial_engineering(destination, "submission", observation, attempt, result["trial"], from_seal(seal))
     result.update(status=gate["status"], engineering=gate, subject=attempt, producer="harbor_output_ingest_v2",
                   execution_origin=current())

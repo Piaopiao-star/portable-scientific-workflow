@@ -26,6 +26,11 @@ def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL, bootstrap=No
     run.parent.mkdir(parents=True, exist_ok=True)
     real_directory(run.parent)
     run.mkdir(mode=0o700)
+    if bootstrap is not None:
+        from .preflight import bootstrap_reference
+
+        source,expected=bootstrap
+        bootstrap=bootstrap_reference(run,source,expected,runtime,PROFILES[profile_name],phase="prepare-inputs")
     private = run / "private"
     private.mkdir(mode=0o700)
     task = run / "draft/task"
@@ -65,7 +70,7 @@ def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL, bootstrap=No
 
 def science_controls(run, runtime, task, seal, run_id):
     from .preflight import require_target
-    require_target(run,runtime,task,seal,run_id)
+    require_target(run,runtime,task,seal,run_id,phase="science-controls")
     if (seal.get("example") or {}).get("name")!="spatial-domain":
         raise Invalid("Published engineering controls apply only to the spatial example")
     interpreter=component_python(runtime)
@@ -132,7 +137,7 @@ def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_ru
     from .evidence_origin import CONTROLLER
 
     if phase in {"prepare","prepare-inputs"}:
-        reference=preflight.bootstrap_reference(run,bootstrap_run,bootstrap_sha,runtime,PROFILES[profile_name]) if current()==CONTROLLER else None
+        reference=(bootstrap_run,bootstrap_sha) if current()==CONTROLLER else None
         return prepare(run,runtime,seed_file,profile_name=profile_name,bootstrap=reference)
     task, seal = check_seal(run)
     profile = from_seal(seal, profile_name)
@@ -150,9 +155,10 @@ def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_ru
     if current()==CONTROLLER:
         if phase in {"helper","build"}:
             source=preparation["bootstrap"]
-            preflight.bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,profile)
+            preflight.bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,profile,
+                                          phase=phase,run_id=run.name,task_identity=seal["task_identity"])
         else:
-            preflight.require_target(run,runtime,task,seal,run.name)
+            preflight.require_target(run,runtime,task,seal,run.name,phase=phase)
     if phase == "comparator":
         if profile.name != OFFICIAL:
             raise Invalid("comparator belongs to the official profile")

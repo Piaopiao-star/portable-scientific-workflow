@@ -102,7 +102,8 @@ def build_accept_export(run, state, command, runtime):
             source=state.get("bootstrap_preflight")
             if not source:
                 raise Blocked("Prepare helper with an independent bootstrap preflight anchor first")
-            bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,from_seal(seal))
+            bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,from_seal(seal),
+                                phase="build",run_id=state["id"],task_identity=seal["task_identity"])
         if from_seal(seal).name == OFFICIAL:
             from .judge.public_boundary import verify_helper
 
@@ -197,7 +198,7 @@ def judge(run, state, runtime, auth_file):
         authorized = verify_public_fixture(run / "public-boundary-fixture" / step, seal, state["id"],
                                            gate["sha256"], build, helper_image=helper["image"]["id"])
     from .preflight import require_target
-    require_target(run,runtime,task,seal,state["id"])
+    preflight=require_target(run,runtime,task,seal,state["id"],phase="judge")
     if official:
         require_live(authorized.origin)
         from .role_controls import require_scientific_controls
@@ -205,7 +206,7 @@ def judge(run, state, runtime, auth_file):
     args = SimpleNamespace(public_dir=run / "public/input-tree", instruction=run / "public/instruction.md",
                            destination=run / "judge", codex_bin=component_codex(runtime),
                            auth_file=auth_file, build=build, seal=seal, effort="high", public_authorization=authorized,
-                           run_id=state.get("id"))
+                           run_id=state.get("id"),bootstrap_recheck=preflight.get("bootstrap_recheck"))
     from .judge.local_judge import run as controller_run
 
     def interrupted(_signum, _frame):

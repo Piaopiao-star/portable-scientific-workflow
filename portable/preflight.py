@@ -16,6 +16,7 @@ TARGET_AGE = 32400
 BOOTSTRAP_RUN_LIMIT=3600
 TARGET_RUN_LIMIT=900
 BOOTSTRAP_KIND="real_no_science_bootstrap_v2"
+TARGET_KIND="real_target_admission_v2"
 _CANARY = ContextVar("controller_owned_preflight_canary", default=None)
 _CANARY_MARKER = "portable-engineering-canary-v1"
 STAGING_PHRASE = b"portable preflight marker\n"
@@ -149,7 +150,13 @@ def _fixed_record(root, path, expected):
     return read(root/path)
 
 
-def verify_bootstrap(root,expected,runtime,profile,*,caller,engine=None):
+def recheck_scope(profile,bootstrap,caller,anchor):
+    return {**bootstrap_route_scope(profile,bootstrap["runtime"],caller["run_id"],"bootstrap-recheck",
+                                    task_identity=caller["task_identity"]),
+            "caller":caller,"bootstrap_sha256":anchor,"bootstrap_run_id":bootstrap["run_id"]}
+
+
+def verify_bootstrap(root,expected,runtime,profile,*,caller,recheck_folder,engine=None):
     from .acceptance import verify_baselines_receipt
     from .images import docker_ready,verified_build
     from .judge.public_boundary import verify_helper
@@ -169,8 +176,9 @@ def verify_bootstrap(root,expected,runtime,profile,*,caller,engine=None):
     if (seal.get("example")!={"kind":_CANARY_MARKER} or row["task_identity"]!=seal["task_identity"]
             or facts["project_source"]!=seal["source"] or facts!=closure(runtime,engine)):
         raise Blocked("Bootstrap inputs, runtime, Engine or supported routing changed")
-    scope=bootstrap_route_scope(profile,facts,str(caller.absolute()),"bootstrap-recheck",task_identity=seal["task_identity"])
-    if row["routes"]!=route_identity(profile,evidence=runtime/"route-rechecks",scope=scope)[0]:
+    scope=recheck_scope(profile,row,caller,expected)
+    routes,observation=route_identity(profile,evidence=recheck_folder/"route-observations",scope=scope)
+    if row["routes"]!=routes:
         raise Blocked("Bootstrap supported routing changed")
     ev=root/"evidence"
     build=verified_build(task,seal,ev/"build")
@@ -181,7 +189,7 @@ def verify_bootstrap(root,expected,runtime,profile,*,caller,engine=None):
     verify_loaded_materials(ev/"native", facts["system_programs"])
     verify_target_probes(ev/"boundary",ev/"modes",seal,build,row["run_id"],row["helper_image"])
     require_clean((ev,runtime/"cleanup-index"))
-    return row
+    return row,observation
 
 
 def verify_target_probes(network,modes,seal,build,run_id,helper):
@@ -337,9 +345,122 @@ def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None
             "run_id":run_id}
 
 
-def bootstrap_reference(run,root,expected,runtime,profile):
-    record=verify_bootstrap(root,expected,runtime,profile,caller=run)
-    return {"root":str(real_directory(root)),"sha256":expected,"run_id":record["run_id"]}
+def bootstrap_reference(run,root,expected,runtime,profile,*,phase,run_id=None,task_identity=None,engine=None):
+    from .stage_ledger import phase as phase_ledger
+
+    run=real_directory(run)
+    if root is None:
+        raise Blocked("Missing independently anchored bootstrap preflight path")
+    root=real_directory(root)
+    if run.is_relative_to(root) or root.is_relative_to(run):
+        raise Invalid("Bootstrap reuse requires an independent caller directory")
+    folder=run/"bootstrap-rechecks"
+    folder.mkdir(mode=0o700,exist_ok=True)
+    call_id=uuid4().hex
+    folder=real_directory(folder)/call_id
+    folder.mkdir(mode=0o700)
+    caller={"kind":"run-phase" if run_id is not None else "preparation-call","id":call_id,
+            "run_id":run_id,"phase":phase,"task_identity":task_identity}
+    start=clock()
+    write(folder/"caller.json",{"caller":caller,"bootstrap_sha256":expected,"started":start,"execution_origin":current()})
+    with phase_ledger(folder/"phase-ledger","bootstrap-recheck",binding=caller):
+        record,observation=verify_bootstrap(root,expected,runtime,profile,caller=caller,recheck_folder=folder,engine=engine)
+        shutil.copy2(root/"bootstrap-preflight.json",folder/"bootstrap-preflight.json")
+        if sha(folder/"bootstrap-preflight.json")!=expected:
+            raise Invalid("Bootstrap trust anchor changed during reuse")
+        receipt={"caller":caller,"bootstrap_sha256":expected,"bootstrap_run_id":record["run_id"],
+                 "observation":observation,"ended":clock(),"execution_origin":current()}
+        write(folder/"RESULT.json",receipt)
+        reference={"root":str(real_directory(root)),"sha256":expected,"run_id":record["run_id"],
+                   "recheck":{"id":call_id,"sha256":sha(folder/"RESULT.json")}}
+        verify_bootstrap_recheck(run,reference,profile,phase=phase,run_id=run_id,task_identity=task_identity,origin=current())
+    return reference
+
+
+def verify_bootstrap_recheck(run,reference,profile,*,phase,run_id,task_identity,origin):
+    from .judge.public_boundary import route_view,verify_route_observation
+    from .network_controls import HOST_CLOCK,time_span
+
+    bound=reference.get("recheck") if isinstance(reference,dict) else None
+    if not isinstance(bound,dict) or set(bound)!={"id","sha256"}:
+        raise Invalid("Missing new bootstrap reuse reference")
+    call_id=bound["id"]
+    if not isinstance(call_id,str) or len(call_id)!=32 or not all(c in "0123456789abcdef" for c in call_id):
+        raise Invalid("Invalid bootstrap reuse call identity")
+    folder=real_directory(run/"bootstrap-rechecks"/call_id)
+    result=folder/"RESULT.json"
+    if sha(result)!=bound["sha256"] or sha(folder/"bootstrap-preflight.json")!=reference["sha256"]:
+        raise Invalid("Bootstrap reuse receipt or approved basis changed")
+    row,started,bootstrap=map(read,(result,folder/"caller.json",folder/"bootstrap-preflight.json"))
+    require_origin(origin,row,started,bootstrap)
+    caller={"kind":"run-phase" if run_id is not None else "preparation-call","id":call_id,
+            "run_id":run_id,"phase":phase,"task_identity":task_identity}
+    if (row["caller"]!=caller or started["caller"]!=caller
+            or row["bootstrap_sha256"]!=reference["sha256"] or started["bootstrap_sha256"]!=reference["sha256"]
+            or row["bootstrap_run_id"]!=reference["run_id"] or bootstrap["run_id"]!=reference["run_id"]
+            or bootstrap["kind"]!=BOOTSTRAP_KIND or bootstrap["profile"]!=profile.receipt()
+            or bootstrap["backend"]!=backend_contract(profile)
+            or not 0<=elapsed(bootstrap["ended"],started["started"])<BOOTSTRAP_AGE
+            or not 0<=elapsed(started["started"],row["ended"])<BOOTSTRAP_AGE):
+        raise Invalid("Bootstrap reuse belongs to a different caller or trust anchor")
+    if profile.name==OFFICIAL:
+        scope=recheck_scope(profile,bootstrap,caller,reference["sha256"])
+        if not row["observation"]:
+            raise Invalid("Bootstrap reuse lacks its new route observation")
+        snapshot=verify_route_observation(folder/"route-observations",row["observation"],scope=scope,origin=origin)
+        start={**started["started"],"domain":HOST_CLOCK}
+        end={**row["ended"],"domain":HOST_CLOCK}
+        if (identity(route_view(snapshot))!=bootstrap["routes"]
+                or not time_span(start,snapshot.samples[0]["start"],HOST_CLOCK)
+                or not time_span(snapshot.samples[-1]["end"],end,HOST_CLOCK)):
+            raise Invalid("Bootstrap reuse routes differ from the approved view")
+    elif row["observation"] is not None:
+        raise Invalid("Legacy bootstrap reuse has unexpected route evidence")
+    return bootstrap
+
+
+def verify_archived_rechecks(run,seal,run_id,*,origin):
+    profile=from_seal(seal)
+    base=run/"bootstrap-rechecks"
+    preparation=run/"prepare.json"
+    if preparation.is_file() and not (run/"engineering-import.json").is_file():
+        reference=read(preparation).get("bootstrap")
+        if reference is not None:
+            verify_bootstrap_recheck(run,reference,profile,phase="prepare-inputs",run_id=None,
+                                     task_identity=None,origin=origin)
+    cases=(("state.json","bootstrap_preflight","prepare-helper"),("acceptance/receipt.json","bootstrap_recheck","baselines"),
+           ("oracle-replay/receipt.json","bootstrap_recheck","ingest"),
+           ("comparator-harbor/receipt.json","bootstrap_recheck","ingest"),("judge/receipt/receipt.json","bootstrap_recheck","judge"))
+    for name,key,stage in cases:
+        path=run/name
+        if path.is_file() and (reference:=read(path).get(key)) is not None:
+            verify_bootstrap_recheck(run,reference,profile,phase=stage,run_id=run_id,
+                                     task_identity=seal["task_identity"],origin=origin)
+    if not base.exists() and not base.is_symlink():
+        return
+    for folder in sorted(real_directory(base).iterdir()):
+        real_directory(folder)
+        started=read(folder/"caller.json")
+        require_origin(origin,started)
+        caller=started["caller"]
+        if (caller["id"]!=folder.name or caller["run_id"] not in (None,run_id)
+                or caller["task_identity"]!=(seal["task_identity"] if caller["run_id"] is not None else None)
+                or caller["run_id"] is None and caller["phase"]!="prepare-inputs"):
+            raise Invalid("Archived bootstrap reuse belongs to another caller")
+        terminal=folder/"RESULT.json"
+        ledger,=real_directory(folder/"phase-ledger").glob("bootstrap-recheck-*.json")
+        state=read(ledger)
+        require_origin(origin,state)
+        if state["binding"]!=caller:
+            raise Invalid("Archived bootstrap reuse ledger has another caller")
+        if state["status"]=="completed":
+            row=read(terminal)
+            reference={"sha256":started["bootstrap_sha256"],"run_id":row["bootstrap_run_id"],
+                       "recheck":{"id":folder.name,"sha256":sha(terminal)}}
+            bootstrap=verify_bootstrap_recheck(run,reference,profile,phase=caller["phase"],run_id=caller["run_id"],
+                                               task_identity=caller["task_identity"],origin=origin)
+            if bootstrap["runtime"]["project_source"]!=seal["source"]:
+                raise Invalid("Archived bootstrap reuse has a different source")
 
 
 def target(run,runtime,task,seal,run_id,root,expected):
@@ -363,7 +484,8 @@ def target(run,runtime,task,seal,run_id,root,expected):
                 raise Blocked("Target preflight needs this instance's frozen official checks")
             verify_official_receipt(run/"official-validation/0001/checks",seal,task,run_id,
                                     recorded["proofs"]["technical_structure"])
-    reference=bootstrap_reference(run,root,expected,runtime,profile)
+    reference=bootstrap_reference(run,root,expected,runtime,profile,phase="target-preflight",
+                                  run_id=run_id,task_identity=seal["task_identity"])
     build=verified_build(task,seal,run/"build")
     engine=docker_ready()
     if engine!=build["docker_engine_id"]:
@@ -387,7 +509,7 @@ def target(run,runtime,task,seal,run_id,root,expected):
         probe_views(probes,task,seal,build,run_id,helper)
         if facts!=closure(runtime,engine):
             raise Blocked("Target runtime changed during no-model preflight")
-        result={"kind":"real_target_admission_v1","execution_origin":current(),"run_id":run_id,
+        result={"kind":TARGET_KIND,"execution_origin":current(),"run_id":run_id,
                 "bootstrap":reference,"started":start,"ended":clock(),"runtime":facts,"helper_image":helper,
                 "task_identity":seal["task_identity"],"build_sha256":sha(run/"build/receipt.json"),
                 "image_id":build["image_id"],"artifacts":inventory(probes)}
@@ -398,7 +520,7 @@ def target(run,runtime,task,seal,run_id,root,expected):
     return {**result,"status":"passed","receipt_sha256":sha(folder/"RESULT.json")}
 
 
-def require_target(run,runtime,task,seal,run_id):
+def require_target(run,runtime,task,seal,run_id,*,phase="target-reuse"):
     if canary_allowed(run,seal):
         return {"runtime":_CANARY.get()[2]}
     from .images import docker_ready, verified_build
@@ -415,13 +537,14 @@ def require_target(run,runtime,task,seal,run_id):
     require_clean((run,runtime/"cleanup-index"))
     _time_valid(row["started"],row["ended"],TARGET_AGE)
     engine=docker_ready()
-    if (row["kind"]!="real_target_admission_v1" or row["run_id"]!=run_id
+    if (row["kind"]!=TARGET_KIND or row["run_id"]!=run_id
             or row["task_identity"]!=seal["task_identity"] or row["runtime"]!=closure(runtime,engine)
             or row["build_sha256"]!=sha(run/"build/receipt.json")):
         raise Blocked("Target preflight is not valid for this run and audited runtime")
     bootstrap_ref=row["bootstrap"]
-    if verify_bootstrap(Path(bootstrap_ref["root"]),bootstrap_ref["sha256"],runtime,from_seal(seal),
-                        caller=run,engine=engine)["run_id"]!=bootstrap_ref["run_id"]:
+    reuse=bootstrap_reference(run,Path(bootstrap_ref["root"]),bootstrap_ref["sha256"],runtime,from_seal(seal),
+                             phase=phase,run_id=run_id,task_identity=seal["task_identity"],engine=engine)
+    if reuse["run_id"]!=bootstrap_ref["run_id"]:
         raise Invalid("Bootstrap preflight owner identity changed")
     build=verified_build(task,seal,run/"build")
     if row["image_id"]!=build["image_id"]:
@@ -430,7 +553,7 @@ def require_target(run,runtime,task,seal,run_id):
         raise Invalid("Target preflight helper changed")
     verify(folder/"probes",row["artifacts"])
     verify_target_probes(folder/"probes/boundary",folder/"probes/modes",seal,build,run_id,row["helper_image"])
-    return row
+    return {**row,"bootstrap_recheck":reuse}
 
 
 def verify_archived_target(run,task,seal,run_id):
@@ -445,7 +568,7 @@ def verify_archived_target(run,task,seal,run_id):
     anchor=read(folder/"frozen-receipt.json")
     require_origin(CONTROLLER,row,anchor)
     if (anchor!={"execution_origin":CONTROLLER,"run_id":run_id,"task_identity":seal["task_identity"],
-                "result_sha256":sha(path)} or row["kind"]!="real_target_admission_v1"
+                "result_sha256":sha(path)} or row["kind"]!=TARGET_KIND
             or elapsed(row["started"],row["ended"])>=TARGET_RUN_LIMIT or row["run_id"]!=run_id
             or row["task_identity"]!=seal["task_identity"] or row["build_sha256"]!=sha(run/"build/receipt.json")):
         raise Invalid("Archived target preflight differs from the controller freeze")
@@ -454,6 +577,9 @@ def verify_archived_target(run,task,seal,run_id):
     original=folder/"bootstrap-basis"
     basis=row["bootstrap"]
     bootstrap_row=_fixed_record(original,"bootstrap-preflight.json",basis["sha256"])
+    if verify_bootstrap_recheck(run,basis,profile,phase="target-preflight",run_id=run_id,
+                              task_identity=seal["task_identity"],origin=CONTROLLER)!=bootstrap_row:
+        raise Invalid("Archived target and caller disagree about their approved bootstrap")
     require_origin(CONTROLLER,bootstrap_row)
     replay_approval(original,bootstrap_row)
     if (bootstrap_row["run_id"]!=basis["run_id"] or bootstrap_row["runtime"]!=row["runtime"]

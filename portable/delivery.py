@@ -18,7 +18,7 @@ TASK_MODE_POLICY = {"ordinary_file": "0644", "entrypoint": "0755", "directory": 
 ARCHIVE = "archive-manifest.json"
 CAP = 24 * 1024**3
 MAX_MEMBERS = 30000
-RAW_COMPONENTS = ("prepare.json", "prepare.log", "scientific-controls", "scientific-controls.log",
+RAW_COMPONENTS = ("prepare.json", "prepare.log", "bootstrap-rechecks", "scientific-controls", "scientific-controls.log",
                   "scientific-equivalence", "science-controls.json", "risk-review", "target-risk-review", "role-controls", "target-preflight", "phase-ledger", "historical-authority", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
                   "acceptance", "oracle-replay", "public", "judge", "score", "score-attempts",
                   "roles", "plan", "phase-status", "state.json", "config.json", "archive.json",
@@ -419,6 +419,9 @@ def verify_archive(root, expected):
             from .judge.public_boundary import verify_archived_judge_routes
 
             verify_archived_judge_routes(judge_path.parent,judge,seal=seal,run_id=run_id,build=read(raw/"build/receipt.json"))
+    from .preflight import verify_archived_rechecks
+
+    verify_archived_rechecks(raw,seal,run_id,origin=archive_origin(raw))
     require_origin(archive_origin(raw), record)
     validate_readiness(record["readiness"], expected=archive_readiness(raw, task_path, seal, run_id))
     readiness = archive_readiness(raw, task_path, seal, run_id, verified_archive=expected)

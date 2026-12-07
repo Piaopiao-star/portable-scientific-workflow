@@ -278,6 +278,7 @@ class RouteObservationTests(unittest.TestCase):
         self.assertIn(("stf0",(),(),3),route.interfaces)
         cases=(
             ("ifconfig",lambda raw: raw.replace("flags=0<>","flags=1<>"),Blocked,"Nonzero"),
+            ("ifconfig",lambda raw: raw.replace("flags=0<>","flags=0<UP>"),Blocked,"Zero"),
             ("ifconfig",lambda raw: raw+" inet 192.168.2.1 netmask 0xffffff00\n",Blocked,"Incomplete"),
             ("netstat", lambda raw: raw+"192.168.2 link#3 U stf0\n",boundary.UnsupportedTopology,"Unclassified"),
             ("netstat", lambda raw: raw+"default link#3 UCS stf0\n",boundary.UnsupportedTopology,"Unclassified"),
@@ -311,10 +312,11 @@ class RouteObservationTests(unittest.TestCase):
             summary=holder.route_history.receipt()
             self.assertEqual(set(delivery.manifest_inventory(root))-baseline,
                              {f"observations/{boundary.ROUTE_HISTORY_NAME}"})
-            self.assertEqual(summary,{"sha256":sha(path),"count":2,"bytes":path.stat().st_size})
+            self.assertEqual({k:summary[k] for k in ("sha256","count","bytes")},
+                             {"sha256":sha(path),"count":2,"bytes":path.stat().st_size})
             self.assertFalse((evidence/one.observation["snapshot_id"]).exists())
             with gzip.open(path,"rb") as stream:
-                first=json.loads(next(stream))
+                first=json.loads(next(stream).split(b"\t",1)[1])
             self.assertEqual(first["reference"],one.observation)
             self.assertEqual(base64.b64decode(first["files"]["1-ifconfig.stdout"]),
                              route_fixture()[0][0]["ifconfig"].encode())
@@ -336,9 +338,81 @@ class RouteObservationTests(unittest.TestCase):
             self.assertEqual((failed/"2-netstat.stdout").read_bytes(),b"partial route output\xff")
             self.assertEqual(read(failed/"RESULT.json")["status"],"evidence_incomplete")
             self.assertEqual(holder.route_history.receipt(),summary)
-            path.write_bytes(path.read_bytes()[:-1])
+            original=path.read_bytes()
+            path.write_bytes(original[:-1])
             with self.assertRaisesRegex(Invalid,"bytes differ"):
                 boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
+            decoded=gzip.decompress(original)
+            first,*rest=decoded.splitlines(keepends=True)
+            header,body=first.split(b"\t",1)
+            bad=json.loads(header)
+            bad["offset"]=1
+            reversed_frame=gzip.compress(json.dumps(bad).encode()+b"\t"+body+b"".join(rest))
+            path.write_bytes(reversed_frame)
+            with self.assertRaisesRegex(Invalid,"frame sequence, offset or digest"):
+                boundary.verify_route_history(evidence,{**summary,"sha256":sha(path),"bytes":len(reversed_frame)},
+                                              scope,OFFLINE,initial)
+
+    def test_bootstrap_reuse_binds_distinct_new_samples_to_caller_and_archive(self):
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            boot=root/"original"
+            (boot/"evidence").mkdir(parents=True)
+            write(boot/"dependency-baseline.json",{"execution_origin":OFFLINE})
+            run=root/"caller"
+            run.mkdir()
+            runtime=root/"runtime"
+            runtime.mkdir()
+            profile=PROFILES[OFFICIAL]
+            facts={"project_source":{"commit":"offline"},"engine":"offline","system_programs":{}}
+            seal={"profile":profile.receipt(),"source":facts["project_source"],"task_identity":"caller-task"}
+            canary={**seal,"example":{"kind":preflight._CANARY_MARKER},"task_identity":"marker"}
+            write(boot/"bootstrap-preflight.json",{
+                "kind":preflight.BOOTSTRAP_KIND,"execution_origin":OFFLINE,"profile":profile.receipt(),
+                "backend":preflight.backend_contract(profile),"started":preflight.clock(),"ended":preflight.clock(),
+                "run_id":"old","task_identity":"marker","artifacts":{},"runtime":facts,"baseline_sha256":"test",
+                "helper_image":"offline","routes":identity(boundary.route_view(boundary.parse_route_samples(route_fixture()[0])))})
+            digest=sha(boot/"bootstrap-preflight.json")
+            consume,ifindex,calls=self.kernel()
+            with (patch.object(preflight,"CONTROLLER",OFFLINE),
+                  patch.object(preflight,"replay_approval"),patch.object(preflight,"verify_bootstrap_routes"),
+                  patch.object(preflight,"closure",return_value=facts),patch.object(preflight,"verify_loaded_materials"),
+                  patch.object(preflight,"verify_target_probes"),patch("portable.images.docker_ready",return_value="offline"),
+                  patch("portable.workflow.check_seal",return_value=(root,canary)),
+                  patch("portable.images.verified_build",return_value={"docker_engine_id":"offline","image_id":"fixture-image"}),
+                  patch("portable.judge.public_boundary.verify_helper",return_value={"image":{"id":"offline"}}),
+                  patch("portable.acceptance.verify_baselines_receipt"),
+                  patch.object(boundary.subprocess,"run",side_effect=consume),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                write(run/"state.json",{})
+                write(run/"build/receipt.json",{"execution_origin":OFFLINE})
+                with patch("portable.live.require_official"),patch.object(preflight,"probe_views"):
+                    targeted=preflight.target(run,runtime,root,seal,"caller-run",boot,digest)
+                first=targeted["bootstrap"]
+                self.assertEqual(preflight.verify_archived_target(run,root,seal,"caller-run")["bootstrap"],first)
+                second=preflight.bootstrap_reference(run,boot,digest,runtime,profile,phase="judge",
+                                                      run_id="caller-run",task_identity="caller-task")
+            self.assertEqual(len(calls),8)
+            self.assertNotEqual(first["recheck"],second["recheck"])
+            self.assertEqual(sha(boot/"bootstrap-preflight.json"),digest)
+            with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
+                preflight.verify_archived_rechecks(run,seal,"caller-run",origin=OFFLINE)
+            verify=lambda ref, **changes: preflight.verify_bootstrap_recheck(run,ref,profile,origin=OFFLINE,
+                   **{"phase":"target-preflight","run_id":"caller-run","task_identity":"caller-task",**changes})
+            with self.assertRaisesRegex(Invalid,"different caller"):
+                verify(second)
+            with self.assertRaisesRegex(Invalid,"different caller"):
+                verify(first,run_id="foreign-run")
+            with self.assertRaisesRegex(Invalid,"approved basis"):
+                verify({**first,"sha256":"0"*64})
+            with self.assertRaisesRegex(Invalid,"Missing new bootstrap reuse reference"):
+                verify({k:v for k,v in first.items() if k!="recheck"})
+            folder=run/"bootstrap-rechecks"/first["recheck"]["id"]
+            observation=read(folder/"RESULT.json")["observation"]
+            captured=folder/"route-observations"/observation["snapshot_id"]
+            (captured/"2-netstat.stdout").unlink()
+            with self.assertRaisesRegex(Invalid,"incomplete or changed"):
+                verify(first)
 
 
 
