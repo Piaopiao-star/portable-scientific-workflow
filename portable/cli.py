@@ -40,7 +40,7 @@ def workflow_cli(args):
     attest.add_argument("--request", required=True, type=Path)
     attest.add_argument("--artifacts", required=True, type=Path)
     for command in ("init", "status", "role-export", "role-import", "orca-dispatch", "freeze-plan",
-                    "freeze-task", "build", "accept", "public-export", "export-task", "judge", "score", "revision", "archive"):
+                    "freeze-task", "validate-official", "build", "accept", "public-export", "export-task", "fixture-public", "judge", "score", "revision", "archive"):
         op = commands.add_parser(command)
         config_run(op)
         if command == "init":
@@ -111,10 +111,14 @@ def workflow_cli(args):
             return workflow.freeze_plan(run, state)
         if command == "freeze-task":
             return workflow.seal_task(run, state)
+        if command == "validate-official":
+            return live.validate_official(run, state, opts.runtime_root.resolve())
         if command in {"build", "accept", "public-export"}:
             return live.build_accept_export(run, state, command, opts.runtime_root.resolve())
         if command == "export-task":
             return delivery.export_task(run, opts.output, state)
+        if command == "fixture-public":
+            return live.public_fixture(run, state)
         if command == "judge":
             return live.judge(run, state, opts.runtime_root.resolve(), opts.auth_file)
         if command == "score":
@@ -143,7 +147,7 @@ def run_cli(entry, args):
     if entry == "reproduce":
         parser.add_argument("--example", choices=("spatial-domain",), required=True)
         parser.add_argument("--profile", choices=PROFILES, default=OFFICIAL)
-        parser.add_argument("--phase", choices=("prepare", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"), required=True)
+        parser.add_argument("--phase", choices=("prepare", "build", "fixture", "public-boundary-fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"), required=True)
         config_run(parser, "--run-root")
         config_runtime(parser)
         parser.add_argument("--seed-file", type=Path, help="Local seed file for prepare only")
@@ -189,9 +193,14 @@ def run_cli(entry, args):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--evidence-root", type=Path, help="directory with source and release check receipts")
     parser.add_argument("--repro-run-root", type=Path, help="directory supplying reproduction phase receipts")
+    parser.add_argument("--official-receipt-sha256", help="Independent digest of official/RESULT.json for this frozen reproduction run")
+    parser.add_argument("--delivery-archive-root", type=Path, help="Optional private archive used only to derive status")
+    parser.add_argument("--delivery-manifest-sha256", help="Independent external SHA256 for the optional archive")
     opts = parser.parse_args(args)
     return release.package(opts.version, opts.output, evidence_root=opts.evidence_root,
-                           repro_run_root=opts.repro_run_root)
+                           repro_run_root=opts.repro_run_root, official_receipt_sha256=opts.official_receipt_sha256,
+                           delivery_archive_root=opts.delivery_archive_root,
+                           delivery_manifest_sha256=opts.delivery_manifest_sha256)
 
 
 def main():

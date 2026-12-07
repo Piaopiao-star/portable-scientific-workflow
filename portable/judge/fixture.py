@@ -306,7 +306,7 @@ def main():
                 if args.task_root is None:
                     cli.error("official fixture needs the frozen task root")
                 from .mode_fixture import root_stage
-                cases.append(("root-stage-nonroot-task-modes", lambda: root_stage(
+                cases.insert(0, ("root-stage-nonroot-task-modes", lambda: root_stage(
                     args.task_root, target / "mode-fixture", build)))
             for name, case in cases:
                 print(f"START {name}", flush=True)

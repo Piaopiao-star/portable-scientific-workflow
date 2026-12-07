@@ -17,6 +17,7 @@ export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
   --official-root vendor/terminal-bench-science --evidence evidence-local/official
 ./scripts/reproduce --example spatial-domain --phase build --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase fixture --run-root runs/repro
+./scripts/reproduce --example spatial-domain --phase public-boundary-fixture --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase baselines --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase frozen-output-ingest --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase comparator --run-root runs/repro
@@ -26,7 +27,7 @@ export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 ./scripts/package-release --version v0.2.0 --output dist/candidate --repro-run-root runs/repro
 ```
 
-默认题目 profile 是 `official-tbs-62f1ce92`。旧离线题用 `--profile legacy-r2-7200-offline` 从全新 run 开始。已经封存的 run 拒绝不同 profile。Bootstrap 的参数选择宿主平台。官方草稿检查预期 exit 1，须核验 `RESULT.json` 显示 `user_author_draft`、`official_static_pass=false` 与 `technical_structure=passed_with_author_draft` 后才继续验收静态结构。其余失败留存原样输出并阻断。当前官方仓库、作者和发布状态在 [VALIDATION.md](VALIDATION.md)。
+默认题目 profile 是 `official-tbs-62f1ce92`。旧离线题用 `--profile legacy-r2-7200-offline` 从全新 run 开始。已经封存的 run 拒绝不同 profile。Bootstrap 的参数选择宿主平台。官方草稿检查和通用流程的 `validate-official` 预期 exit 1，须核验 `RESULT.json` 显示 `user_author_draft`、`official_static_pass=false` 与 `technical_structure=passed_with_author_draft` 后才继续验收静态结构。其余失败留存原样输出并阻断。当前官方仓库、作者和发布状态在 [VALIDATION.md](VALIDATION.md)。
 
 `prepare` 下载并核验 29 个固定原站对象，生成公开输入、独立私有真值及可信任务封存，同时运行科学错误和合法等价控制。重复运行用新的 `--run-root`。可从私有路径传 `--seed-file` 固定 128 位十六进制种子。在同一锁和数值环境内，同一原站输入、种子重复生成相同内容。默认生成新种子并记录 commitment。新任务使用独立的 task identity，历史任务有自己的冻结摘要。
 
@@ -95,9 +96,11 @@ Builder 在自己的可信工作区编写标准 Harbor 任务。任务放在 `dr
 
 ```sh
 ./scripts/workflow freeze-task --run runs/new-domain
+./scripts/workflow validate-official --run runs/new-domain
 ./scripts/workflow build --run runs/new-domain
 ./scripts/workflow accept --run runs/new-domain --runtime-root .runtime
 ./scripts/workflow public-export --run runs/new-domain
+./scripts/workflow fixture-public --run runs/new-domain
 
 # 正式 Judge 入口。当前 public 隔离 gate 在传输前返回 blocked。
 ./scripts/workflow judge --run runs/new-domain --runtime-root .runtime --auth-file '<现有本机账号文件>'
@@ -130,7 +133,7 @@ hard 需要实际运行一个新 Reviewer 并附有效 approve。使用可核验
 
 官方 learner 配置为 28,800 秒完整墙钟及公开网络。旧 profile 为 7,200 秒及 offline。一次截止时间覆盖初始化 RPC、API 等待、模型思考、全部动态工具调用和封存校验。分配 4 CPU、聚合内存 8 GiB、swap 0、无 GPU，提交总量 1 GiB、公开输入至多 2 GiB。项目独立 runner 使用非 root、只读 rootfs 和公开挂载、capabilities 全丢弃；只挂载本次提交、输出别名和 scratch 可写。每次按唯一标签和精确容器 ID 回收，记录残留。验证器独立 120 秒、2 CPU、2 GiB。同一个 runtime 的 Oracle、Nop 和 ingest 通过锁串行执行。
 
-Engine fixture 在 public bridge 做短 HTTPS 测试，旧 offline 用 Docker `network=none`。公开网络的私网和宿主边界未验证，正式 public Judge 阻断。项目 Judge 原轨迹是 Codex JSON-RPC JSONL，Harbor 原生轨迹和 job 按原格式保存。可用 `workflow native-analysis-input` 对真正的 Harbor 模型 trial 和 ATIF 文件核对外部摘要并生成本地 analyze argv，该命令不启动模型。模型 trial 与官方 LLM 质量/轨迹分析仍待实跑，认证原位使用。
+Engine fixture 使用本 run 专用的 IPv4 HTTPS 命名空间。旧 offline 用 Docker `network=none`。公网模型入口需要同 run 无模型证据及新建正式命名空间的实时验证。本候选尚未在 Mac 完成动态验收。项目 Judge 原轨迹是 Codex JSON-RPC JSONL，Harbor 原生轨迹和 job 按原格式保存。可用 `workflow native-analysis-input` 对真正的 Harbor 模型 trial 和 ATIF 文件核对外部摘要并生成本地 analyze argv，该命令不启动模型。模型 trial 与官方 LLM 质量/轨迹分析仍待实跑，认证原位使用。
 
 Harbor 0.28.0 的原生 no-network 保留 DNS、ICMP 和本地 TCP 透明代理语义；sidecar 的 NET_ADMIN/NET_RAW 和缺少独立资源上限属于 Harbor 边界。主容器资源限制不涵盖宿主/控制器和 sidecar。Harbor 的内存上限和 MemorySwap 分别报告 RAM 与 RAM+swap 合计，实际使用未知时写 unknown。独立 runner 的 swap=0 与 Harbor 默认原生基线分开。每项 Harbor trial 使用 run-owned 临时目录并捕获存活期 Docker 事件，证据不足时保留 unknown。Docker Desktop 下配置的 storage_mb 以及提交字节门槛不构成实时磁盘 quota。镜像审计覆盖这次导出的可解码 tar 层、固定摘要和合并文件系统，并比对已知完整文件指纹。没有证明改写内容、片段、编码到其它文件的数据、第三方基础层信任与一切外部信息渠道均安全。
 

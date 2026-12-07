@@ -481,6 +481,9 @@
         },
         "resources": {
           "type": "object"
+        },
+        "scientific_policy": {
+          "$ref": "#/$defs/scientific_exclusion"
         }
       }
     },
@@ -660,7 +663,7 @@
       ],
       "properties": {
         "schema": {
-          "const": 1
+          "const": 2
         },
         "axes": {
           "type": "object",
@@ -737,16 +740,16 @@
           "type": "boolean"
         },
         "example_science_ready": {
-          "type": "boolean"
+          "const": false
         },
         "benchmark_admission": {
-          "type": "boolean"
+          "const": false
         },
         "submission_ready": {
-          "type": "boolean"
+          "const": false
         },
         "official_release_ready": {
-          "type": "boolean"
+          "const": false
         }
       }
     },
@@ -1068,6 +1071,106 @@
           "items": {
             "const": "0.28.0"
           }
+        }
+      }
+    },
+    "scientific_exclusion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "reason",
+        "evidence"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "blocked",
+            "pending",
+            "legacy_scope"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "receipt_subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "task_identity",
+        "source",
+        "profile",
+        "seal_identity",
+        "public_identity"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^[^/\\\\]+$"
+        },
+        "task_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "seal_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "public_identity": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "official_export_v2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "subject",
+        "task_path",
+        "seal",
+        "data",
+        "readiness",
+        "task_runtime_mode_policy"
+      ],
+      "properties": {
+        "schema": {
+          "const": 2
+        },
+        "kind": {
+          "const": "local_frozen_task_export"
+        },
+        "subject": {
+          "$ref": "#/$defs/receipt_subject"
+        },
+        "task_path": {
+          "$ref": "#/$defs/path"
+        },
+        "seal": {
+          "$ref": "#/$defs/task_seal"
+        },
+        "data": {
+          "$ref": "#/$defs/data_binding"
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        },
+        "task_runtime_mode_policy": {
+          "type": "object"
         }
       }
     }

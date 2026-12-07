@@ -41,7 +41,16 @@ class HarborTests(unittest.TestCase):
             for agent, reward in (("oracle", 1), ("nop", 0), (INGEST_SELECTOR, 1)):
                 with self.subTest(agent=agent):
                     submission = root / "input" if agent == INGEST_SELECTOR else None
-                    write(result, official_fixture(result, task, agent, submission, reward))
+                    raw = official_fixture(result, task, agent, submission, reward)
+                    write(result, raw)
+                    from test_repair_748 import job_config
+                    job_opts = job_config()
+                    job_opts.update(job_name=job.name, tasks=[{"path": str(task)}])
+                    job_opts["agents"][0].update(raw["config"]["agent"])
+                    write(job / "config.json", job_opts)
+                    write(job / "result.json", {"schema_version": 1,"n_total_trials": 1,
+                          "started_at":"2026-12-07T00:00:00","finished_at":"2026-12-07T00:01:00",
+                          "stats":{"n_completed_trials":1,"n_errored_trials":0,"n_cancelled_trials":0,"n_retries":0}})
                     report = trial_result(job, reward, agent=agent, task=task, submission=submission,
                                           task_source={"name": "fixture", "checksum": "1" * 64})
                     self.assertEqual(report["agent_info"]["name"], TRIAL_AGENTS[agent])

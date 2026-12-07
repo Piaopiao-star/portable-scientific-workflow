@@ -101,7 +101,13 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
     if not fixture and (profile != from_seal(args.seal) or args.build.get("source") != args.seal.get("source")):
         raise RunError("Build receipt differs from the sealed profile and source")
     if not fixture and profile.name == OFFICIAL:
-        raise Blocked("Formal public Judge requires verified public-only egress and private-network isolation")
+        from portable.readiness import VerifiedEvidence, subject
+
+        authorization = getattr(args, "public_authorization", None)
+        if (not isinstance(authorization, VerifiedEvidence) or authorization.axis != "network_isolation"
+                or authorization.status != "passed" or authorization.subject != subject(args.seal, args.run_id)):
+            raise Blocked("Formal public Judge requires same-run verified public-only egress")
+
     if seconds is None:
         seconds = profile.seconds
     if not fixture and args.effort != "high":
@@ -183,6 +189,11 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
             with shell:
                 missing = (*fixture_private_paths, *((str(auth),) if auth else ()))
                 boundary = shell.audit(missing=missing, host_targets=fixture_host_targets)
+                if profile.name == OFFICIAL:
+                    if not boundary.get("public_transport"):
+                        raise Blocked("Fresh learner has no verified live public-only isolation")
+                    if not fixture:
+                        receipt["public_preflight_fixture_sha256"] = authorization.digest
                 receipt["boundary_evidence_sha256"] = write_json(receipt_dir / "boundary.json", boundary)
                 with (receipt_dir / "trajectory.jsonl").open("x", encoding="utf-8") as journal:
                     attempt = AttemptDeadline(seconds)

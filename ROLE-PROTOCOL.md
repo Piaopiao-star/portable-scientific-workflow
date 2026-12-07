@@ -12,3 +12,9 @@ Lead、Builder、Reviewer 与 run 控制器共享可信交接边界。Reviewer �
 官方 profile 的角色包同时绑定固定上游、运行 profile、任务 taxonomy 和 seal。Builder 使用固定官方 generator 写 managed header，提交待冻结的任务字节和权威运行模式。用户保留作者字段，角色不得补造身份、履历或人类编写声明。已知联网标签泄漏的空间域示例仅用于工程复现，Reviewer 决议不改变其科学准入。
 
 完整交付的 `tasks/` 和 `evidence/<run-id>/raw/` 各自保留用途和原始指纹。按外部可信 manifest SHA 验证归档。原生 Harbor job/ATIF、项目 Codex app-server JSON-RPC、独立 verifier 指标各按实际 producer 标注。原始轨迹不添加 canary，不改名冒充 ATIF。官方公网上的正式模型和官方质量/轨迹分析在当前候选中未执行。
+
+### 官方静态与公网控制器入口
+
+`workflow validate-official` 从本次封存任务独立运行固定 26 项及 rubric checker。检查结果及原始命令、脚本、日志摘要保留在本 run，控制器将结果摘要写入可信状态。官方空白作者恰好造成 7+1 项预期例外时，命令保留 exit 1 并报告 `user_author_draft`，工程结构可继续。 `accept`、`public-export` 与模型入口重核同一证据。任意 JSON 的 ready 字段不能推进状态。
+
+`workflow fixture-public` 对本次审计镜像、实际公开视图和 Docker Engine 运行无模型探针。控制器绑定测量原件、policy 源和独立资源清理。只有已绑定记录及正式容器的第二次实时探针均满足时，`workflow judge` 才能准备 host-only 模型传输。实际模型时段仍独立计划。科学归档另需科学准入，已知泄漏和未审核来源均阻断。

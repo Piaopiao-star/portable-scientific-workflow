@@ -25,7 +25,7 @@ MAC_VALIDATION = [
     ["./scripts/check", "--suite", "official", "--evidence", "evidence-local/official",
      "--task-root", "runs/repro-export/tasks/life-sciences/biology/spatial-domain",
      "--official-root", "vendor/terminal-bench-science", *MAC_RUNTIME],
-    *[[*MAC_REPRO, phase] for phase in ("build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest")],
+    *[[*MAC_REPRO, phase] for phase in ("build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest", "public-boundary-fixture")],
     ["./scripts/workflow", "archive", "--run", "runs/repro", "--delivery-root", "runs/repro-delivery", *MAC_RUNTIME],
     ["./scripts/check", "--suite", "release", "--evidence", "evidence-local/release", *MAC_RUNTIME],
     ["./scripts/package-release", "--version", "v0.2.0", "--output", "dist/candidate-mac", *MAC_RUNTIME],
@@ -145,7 +145,8 @@ def check(suite, evidence):
     return result
 
 
-def package(version, output, *, evidence_root=None, repro_run_root=None):
+def package(version, output, *, evidence_root=None, repro_run_root=None, official_receipt_sha256=None,
+            delivery_archive_root=None, delivery_manifest_sha256=None):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
         raise Invalid("release version must be vMAJOR.MINOR.PATCH")
     if not (ROOT / ".git").is_dir():
@@ -203,15 +204,15 @@ def package(version, output, *, evidence_root=None, repro_run_root=None):
         path = evidence_root / key / "RESULT.json"
         if path.is_file():
             data = read(path)
-            checks[key] = {"status": data.get("status") if data.get("source_tree_sha256") == source_tree_hash
-                           else "different_source_tree", "receipt_sha256": sha(path)}
-    for phase in ("prepare", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"):
+            checks[key] = {"status": "reported_unverified", "reported_status": data.get("status"),
+                           "receipt_sha256": sha(path)}
+    for phase in ("prepare", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest", "public-boundary-fixture"):
         path = repro_run_root / "phase-status" / f"{phase}.json"
         if path.is_file():
             phase_receipt = read(path)
             matches = ((phase_receipt.get("source") or {}).get("source_tree_sha256") == source_tree_hash)
-            checks[phase] = {"status": phase_receipt["status"] if matches else "different_or_unbound_source_tree",
-                             "receipt_sha256": sha(path)}
+            checks[phase] = {"status": "reported_unverified" if matches else "different_or_unbound_source_tree",
+                             "reported_status": phase_receipt["status"], "receipt_sha256": sha(path)}
         else:
             checks[phase] = {"status": "not_run"}
     for key, relative in (("codex_native_asset", "evidence-local/codex-asset.json"),
@@ -223,35 +224,60 @@ def package(version, output, *, evidence_root=None, repro_run_root=None):
             checks[key] = {"status": proof.get("status", "passed" if proof.get("reward") == 1 else "failed"),
                            "receipt_sha256": sha(path), "scope": "retained lab-dev evidence"}
     from .official import UPSTREAM, verify_official_receipt
-    from .readiness import operational_readiness
+    from .readiness import TECHNICAL, VerifiedEvidence, operational_readiness, subject
 
-    technical, official_digest = "not_run", None
-    official = evidence_root / "official/RESULT.json"
-    if official.is_file():
-        technical = verify_official_receipt(official.parent, source_tree_hash)
-        official_digest = sha(official)
-        checks["official"] = {"status": technical, "receipt_sha256": official_digest,
+    from .workflow import check_seal
+    from .scientific_policy import assessment
+
+    if (delivery_archive_root is None) != (delivery_manifest_sha256 is None):
+        raise Invalid("candidate archive status requires both external archive inputs")
+    evidence = []
+    task = seal = None
+    if (repro_run_root / "frozen/seal.json").is_file():
+        task, seal = check_seal(repro_run_root)
+        if seal.get("source", {}).get("source_tree_sha256") != source_tree_hash:
+            task = seal = None
+    official = evidence_root / "official"
+    if official_receipt_sha256 is not None:
+        if seal is None:
+            raise Invalid("official evidence needs the same-source frozen reproduction run")
+        validated = verify_official_receipt(official, seal, task, repro_run_root.name, official_receipt_sha256)
+        evidence.append(validated)
+        checks["official"] = {"status": validated.status, "receipt_sha256": validated.digest,
                               "upstream_ci_resolution": "docker_unpinned", "project_harbor": "0.28.0"}
-    public_risk = evidence_root / "public-risk-result.json"
-    risk_digest = None
-    if public_risk.is_file():
-        risk = read(public_risk)
-        if (risk.get("source_tree_sha256") == source_tree_hash and risk.get("profile") == OFFICIAL_PROFILE
-                and risk.get("reason") == "blocked_public_label_recovery"
-                and risk.get("scored_spots") == risk.get("matched_scored_spots") == 14243):
-            risk_digest = sha(public_risk)
-            checks["public_risk"] = {"status": "blocked_public_label_recovery", "receipt_sha256": risk_digest}
+    if delivery_archive_root is not None:
+        from .delivery import verify_archive
+
+        if seal is None:
+            raise Invalid("candidate archive status requires the same-source frozen run")
+        archived = verify_archive(delivery_archive_root, delivery_manifest_sha256)
+        if archived["subject"] != subject(seal, repro_run_root.name):
+            raise Invalid("candidate archive and reproduction run are not the same subject")
+        for axis in TECHNICAL:
+            row = archived["readiness"]["axes"][axis]
+            known = next((item for item in evidence if item.axis == axis), None)
+            if row["evidence_sha256"]:
+                digest, = row["evidence_sha256"]
+                if known and (known.digest != digest or known.status != row["status"]):
+                    raise Invalid("candidate and archive proofs for one axis disagree")
+                if not known:
+                    evidence.append(VerifiedEvidence(axis, row["status"], digest, archived["subject"]))
+        checks["archive"] = {"status": "passed", "receipt_sha256": delivery_manifest_sha256,
+                             "outcome": archived["outcome"]}
+    if seal is not None:
+        risk = assessment(seal)
+        checks["public_risk"] = {"status": risk["reason"], "evidence_sha256": risk["evidence"]}
     harbor_test = evidence_root / "harbor-schema.json"
-    tested_harbor = ["0.28.0"] if harbor_test.is_file() and read(harbor_test).get("source_tree_sha256") == source_tree_hash and read(harbor_test).get("status") == "passed" else []
+    if harbor_test.is_file():
+        checks["harbor_schema"] = {"status": "reported_unverified", "receipt_sha256": sha(harbor_test)}
     result = {"schema": 2, "version": version, "commit": commit, "git_status": "clean", "git_tree": git_tree,
               "source_tree_sha256": source_tree_hash, "archive": {"path": archive.name,
               "bytes": archive.stat().st_size, "sha256": sha(archive)}, "allowlist": payload,
               "checks": checks, "official_upstream": UPSTREAM, "task_profile": OFFICIAL_PROFILE,
-              "readiness": operational_readiness(technical=technical if technical != "different_source_tree" else "not_run",
-                                                  evidence=official_digest, public_risk=risk_digest),
+              "readiness": operational_readiness(seal=seal, task=task, run_id=repro_run_root.name, evidence=evidence),
               "appendix_sha256": "5186118baefe6966a7a63388dc6a59fa9326f229f509d2b0afab2c68a6bd7d3a",
               "official_ci_compatibility": "not_run", "upstream_ci_resolution": "docker_unpinned",
-              "tested_harbor_versions": tested_harbor,
+              "tested_harbor_versions": [],
               "mac_validation_argv": MAC_VALIDATION,
               "formal_judge": "not-run by release validation"}
     write(output / "CANDIDATE.json", result)

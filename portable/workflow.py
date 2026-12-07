@@ -416,6 +416,9 @@ def seal_task(run, state=None, *, example=None, profile_name=None):
               "revision": state["revision"] if state else 1, "hashes": groups,
               "task": entries, "private": private_entries, "resources": RESOURCES, "example": example,
               "role_backed": state is not None}
+    from .scientific_policy import assessment
+
+    record["scientific_policy"] = assessment(record)
     record["task_identity"] = identity(record)
     write(frozen_root / "seal.json", record)
     if state is not None:
@@ -427,6 +430,12 @@ def seal_task(run, state=None, *, example=None, profile_name=None):
 def seal_fields(seal):
     common = {"schema", "revision", "hashes", "task", "private", "resources", "example", "role_backed", "task_identity"}
     extended = {"profile", "source", "data"}
+    if "scientific_policy" in seal:
+        from .scientific_policy import assessment
+
+        if seal["scientific_policy"] != assessment(seal):
+            raise Invalid("frozen scientific exclusion differs from fixed policy")
+        extended.add("scientific_policy")
     expected = common if seal.get("schema") == 1 else common | extended
     if seal.get("schema") not in (1, 2) or set(seal) != expected:
         raise Invalid("invalid task seal schema or unknown fields")
@@ -511,32 +520,33 @@ def revise(run, state, reason):
     prior = history / str(state["revision"])
     prior.mkdir()
     write(prior / "state.json", state)
-    for name in ("draft", "private", "frozen", "build", "acceptance", "public", "judge", "score", "score-attempts"):
+    for name in ("draft", "private", "frozen", "build", "acceptance", "public", "judge", "score", "score-attempts",
+                 "official-validation", "public-boundary-fixture"):
         path = run / name
         if path.exists():
             path.rename(prior / name)
     shutil.copytree(prior / "draft", run / "draft")
     shutil.copytree(prior / "private", run / "private")
     for key in ("task_identity", "seal_sha256", "proof", "builder_draft", "review_decision",
-                "accepted_score_attempt", "score_attempt"):
+                "accepted_score_attempt", "score_attempt", "official_validation", "public_boundary_fixture"):
         state.pop(key, None)
     return move(run, state, "plan_frozen", revision=state["revision"] + 1,
                 revision_reason=reason, role_requests={})
 
 
 def scientific_example_excluded(task, seal):
-    if from_seal(seal).name != OFFICIAL:
-        return False
-    from .official import official_task
+    from .scientific_policy import prevents_admission
 
-    return official_task(task).as_posix() == "tasks/life-sciences/biology/spatial-domain"
+    return prevents_admission(seal)
 
 
 def archive(run, state):
     require(state, "easy", "hard_approved")
     task, seal, _ = frozen(run, state)
     if scientific_example_excluded(task, seal):
-        raise Blocked("blocked_public_label_recovery: this public example cannot enter an accepted scientific route")
+        from .scientific_policy import assessment
+
+        raise Blocked(assessment(seal)["reason"] + ": scientific archival is unavailable")
     if state["state"] == "hard_approved":
         role = run / "roles" / f"{state['revision']}-Reviewer"
         imported = read(role / "import.json")

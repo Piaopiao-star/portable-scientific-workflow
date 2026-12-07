@@ -1,4 +1,5 @@
 """Mac Docker Desktop implementation of the r2 learner boundary."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,11 @@ class DockerShell:
             target.mkdir(mode=0o777)
             target.chmod(0o777)
         self.prefix = [self.docker, "--config", str(self.config), "--host", learner_docker_host()]
+        self.public_boundary = None
+        if self.profile.docker_network == "bridge":
+            from .public_boundary import PublicBoundary
+
+            self.public_boundary = PublicBoundary(self.docker_call, stage, self.token)
 
     def command(self, *args):
         cmd = [*self.prefix, *args]
@@ -136,10 +142,19 @@ class DockerShell:
                     raise RunError("Unsupported bind path")
                 binding = f"type=bind,src={source},dst={destination},bind-propagation=rprivate"
                 mounts += ["--mount", f"{binding},{mode}" if mode else binding]
+            net = self.profile.docker_network
+            extra_mounts = set()
+            if self.public_boundary is not None:
+                network = self.public_boundary.start()
+                net = "container:" + network.owner
+                if any(ch in str(network.addresses) for ch in ",\n\r"):
+                    raise RunError("Unsupported DNS bind path")
+                mounts.extend(["--mount", f"type=bind,src={network.addresses},dst=/etc/resolv.conf,readonly"])
+                extra_mounts.add(("bind", str(network.addresses), "/etc/resolv.conf", False))
             result = self.docker_call(
                 "create", "--name", self.name, "--label", f"{LABEL}={self.token}",
                 "--pull", "never", "--platform", "linux/arm64",
-                "--network", self.profile.docker_network, "--cgroupns", "private", "--ipc", "private",
+                "--network", net, "--cgroupns", "private", "--ipc", "private",
                 "--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--read-only", "--restart", "no", "--log-driver", "none", "--pids-limit", "512",
                 "--memory", str(self.memory), "--memory-swap", str(self.memory), "--cpus", "4",
@@ -161,11 +176,11 @@ class DockerShell:
                     or host["IpcMode"] != "private" or host["CgroupnsMode"] != "private"
                     or host["CapDrop"] != ["ALL"] or host["CapAdd"]
                     or not host["ReadonlyRootfs"] or host["Devices"] or host["DeviceRequests"]
-                    or host["NetworkMode"] != self.profile.docker_network or host["PortBindings"]
+                    or host["NetworkMode"] != net or host["PortBindings"]
                     or host["SecurityOpt"] != ["no-new-privileges"]
                     or (host["Memory"], host["MemorySwap"], host["NanoCpus"]) != (
                         self.memory, self.memory, 4_000_000_000)
-                    or set(inspected["NetworkSettings"]["Networks"]) != {self.profile.docker_network}):
+                    or set(inspected["NetworkSettings"]["Networks"] or {}) != (set() if self.public_boundary else {"none"})):
                 raise RunError("Docker effective boundary configuration differs from contract")
             observed = {(mount["Type"], mount["Source"], mount["Destination"], mount["RW"])
                         for mount in inspected["Mounts"]}
@@ -173,7 +188,7 @@ class DockerShell:
                             ("bind", str(self.submission), "/submission", True),
                             ("bind", str(self.output_dir), "/submission/output", True),
                             ("bind", str(self.output_dir), "/output", True),
-                            ("bind", str(self.scratch), "/work", True)}:
+                            ("bind", str(self.scratch), "/work", True)} | extra_mounts:
                 raise RunError("Unexpected Docker mounts")
             return self
         except BaseException:
@@ -187,6 +202,16 @@ class DockerShell:
         return value
 
     def close(self):
+        try:
+            self.close_learner()
+        finally:
+            if self.public_boundary is not None:
+                try:
+                    self.public_boundary.close()
+                finally:
+                    self.cleanup["public_boundary"] = self.public_boundary.cleanup
+
+    def close_learner(self):
         # Query by the unique token, including when docker create timed out
         # before returning its ID. Never remove by a shared label or by name.
         listing = self.docker_call("ps", "-aq", "--no-trunc", "--filter", f"label={LABEL}={self.token}")
@@ -229,12 +254,36 @@ class DockerShell:
         return True
 
     def audit(self, *, missing=(), host_targets=()):
-        source = f"PRIVATE_PATHS = {list(missing)!r}\nHOST_TARGETS = {list(host_targets)!r}\n"
+        source = f"PRIVATE_PATHS = {list(missing)!r}\n"
         from .public_probe import probe_source
 
         script = probe_source((HERE / "probe.py").read_text(), network=self.profile.docker_network)
-        result = self.run({"command": "exec python3 -I - <<'PYTHON'\n" + source
-                           + script + "\nPYTHON"}, audit=True)
+        before = None
+        local_canary = nullcontext(None)
+        if self.public_boundary is not None:
+            from .public_boundary import RESOLVER, host_canary
+            from portable.network_controls import issue_pin, pinned_tls
+
+            pin = issue_pin()
+            host_positive = pinned_tls(pin)
+            if not host_positive["connected"] or host_positive.get("status") != 200:
+                from portable.integrity import Blocked
+
+                self.boundary["public_host_control"] = host_positive
+                raise Blocked("The fixed authenticated public TLS host control is unavailable")
+            self.boundary["public_host_control"] = host_positive
+            self.boundary["public_dns_pin"] = pin
+
+            holder = self.public_boundary
+            source += (f"BOUNDARY_RESOLVER = {RESOLVER!r}\nBOUNDARY_DENY = {holder.denied!r}\n"
+                       f"BOUNDARY_GATEWAY = {holder.gateway!r}\nBOUNDARY_PIN = {pin!r}\n")
+            before = holder.counter()
+            local_canary = host_canary(holder)
+        with local_canary as protected_host:
+            targets = [*host_targets, *([protected_host] if protected_host else [])]
+            source += f"HOST_TARGETS = {targets!r}\n"
+            result = self.run({"command": "exec python3 -I - <<'PYTHON'\n" + source
+                               + script + "\nPYTHON"}, audit=True)
         if result["exit_code"] != 0 or result["timed_out"]:
             raise RunError(f"Docker boundary probe failed: {result['output']}")
         probe = json.loads(result["output"])
@@ -248,6 +297,12 @@ class DockerShell:
                for name, version in self.required_packages.items()):
             raise RunError("Learner package versions differ from the audited build lock")
         self.boundary["probe"] = probe
+        if self.public_boundary is not None:
+            transport = self.public_boundary.verify_probe(probe, before)
+            if str(protected_host) not in probe["tcp_negative"]:
+                raise RunError("Fresh public learner did not exercise its actual Mac host canary")
+            self.boundary["public_transport"] = {**transport, "host_canary": {"endpoint": protected_host,
+                                                  "host_positive": True, "learner_denied": True}}
         return self.boundary
 
     def check_output(self):
@@ -289,6 +344,9 @@ class DockerShell:
         started = time.monotonic()
         if attempt:
             attempt.remaining("before_tool")
+            if self.public_boundary is not None:
+                self.public_boundary.check_live(attempt)
+                attempt.remaining("after_public_policy_check")
         deadline = min(started + timeout, attempt.end) if attempt else started + timeout
         before = self.events(attempt=attempt)
         process = None
@@ -308,11 +366,23 @@ class DockerShell:
                     )
                     with selectors.DefaultSelector() as selector:
                         selector.register(process.stdout, selectors.EVENT_READ)
+                        next_route_read = time.monotonic() + 1
                         while True:
-                            left = deadline - time.monotonic()
-                            if left <= 0 or not selector.select(left):
+                            now = time.monotonic()
+                            left = deadline - now
+                            if left <= 0:
                                 timed_out = True
                                 break
+                            if self.public_boundary is not None and attempt and now >= next_route_read:
+                                from .public_boundary import route_snapshot
+
+                                if route_snapshot(attempt) != self.public_boundary.routes:
+                                    raise ResourceSetupError("Mac route table changed during public learner execution")
+                                next_route_read = time.monotonic() + 1
+                            pause = (min(left, max(0.001, next_route_read - now))
+                                     if self.public_boundary is not None and attempt else left)
+                            if not selector.select(pause):
+                                continue
                             block = os.read(process.stdout.fileno(), 65536)
                             if not block:
                                 break

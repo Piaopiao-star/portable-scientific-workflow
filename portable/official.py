@@ -279,53 +279,78 @@ def check_official(task_root, base, evidence, runtime):
     draft_pass = (len(records) == 26 and outcomes.count("user_author_draft") == 2
                   and outcomes.count("passed") == 24 and record["classification"] == "passed" and blank)
     technical = "passed" if raw_pass else "passed_with_author_draft" if draft_pass else "failed"
-    readiness = operational_readiness(technical=technical, evidence=identity(records))
-    result = {"schema": 1, "status": "passed" if raw_pass else "user_author_draft" if draft_pass else "failed",
+    readiness = operational_readiness(seal=exported["seal"], task=task_root)
+    result = {"schema": 2, "producer": "pinned_official_checker", "subject": exported["subject"],
+              "task_path": relative, "status": "passed" if raw_pass else "user_author_draft" if draft_pass else "failed",
               "official_static_pass": raw_pass, "technical_structure": technical, "task_identity": exported["seal"]["task_identity"],
               "profile": profile.receipt(), "source": exported["seal"].get("source"), "raw_checks": records, "rubric_consistency": record,
               "upstream_commit": UPSTREAM, "readiness": readiness, "base_unchanged": True}
     write(evidence / "RESULT.json", result)
+    shutil.rmtree(workspace)
     if technical == "failed":
         raise Invalid(f"non-author official check failure; see {evidence / 'RESULT.json'}")
     return result
 
 
-def verify_official_receipt(evidence, source_tree):
-    """Reclassify original logs and verify settlement before incorporating them into a candidate."""
+def verify_official_receipt(evidence, seal, task, run_id, expected):
+    """Require an independently anchored result and reclassify its exact original logs."""
+    from .readiness import VerifiedEvidence, operational_readiness, subject
+    import datetime
+
+    real_directory(evidence)
+    if not isinstance(expected, str) or not HASH.fullmatch(expected) or sha(evidence / "RESULT.json") != expected:
+        raise Invalid("official validation differs from the trusted receipt")
     result = read(evidence / "RESULT.json")
-    if result.get("source", {}).get("source_tree_sha256") != source_tree:
-        return "different_source_tree"
-    if result["upstream_commit"] != UPSTREAM or result["base_unchanged"] is not True:
-        raise Invalid("official checker trust bindings are missing")
+    binding = subject(seal, run_id)
+    relative = official_task(task).as_posix()
+    if (result.get("schema") != 2 or result.get("producer") != "pinned_official_checker"
+            or result.get("subject") != binding or result.get("task_path") != relative
+            or result.get("task_identity") != seal["task_identity"] or result.get("source") != seal["source"]
+            or result.get("upstream_commit") != UPSTREAM or result.get("base_unchanged") is not True
+            or result.get("readiness") != operational_readiness(seal=seal, task=task)):
+        raise Invalid("official checker subject, producer, or source disagrees with the frozen task")
     _, checks = verify_upstream(VENDOR)
-    source = [row["path"] for row in checks]
     rubric = "ci_checks/check-rubric-consistency.py"
     rows = [*result["raw_checks"], result["rubric_consistency"]]
-    if [row["script"] for row in rows] != [*source, rubric]:
+    if [row["script"] for row in rows] != [*(row["path"] for row in checks), rubric]:
         raise Invalid("official result is missing locked checker evidence")
-    profile = from_seal(result, OFFICIAL)
+    profile = from_seal(seal, OFFICIAL)
+    if from_seal(result, OFFICIAL) != profile:
+        raise Invalid("official result used another profile")
+    blank = author_blank(tomllib.loads((task / "task.toml").read_text()))
     truth = []
     for row in rows:
         name = row["script"]
         folder = Path(name).stem
-        if (read(evidence / folder / "receipt.json") != row or row["profile"] != profile.receipt()
-                or row["task_identity"] != result["task_identity"] or row["script_sha256"] != sha(VENDOR / name)):
+        real_directory(evidence / folder)
+        argv = row["argv"]
+        workspace = Path(row["env"]["GITHUB_WORKSPACE"])
+        base = workspace / "base"
+        expected_argv = (["python3", str(base / rubric), str(base / "task-template.toml"),
+                          str(base / "rubrics/task-implementation.toml")] if name == rubric
+                         else ["bash", str(base / name), relative])
+        if (argv != expected_argv or row["cwd"] != str(workspace / "pr")
+                or read(evidence / folder / "receipt.json") != row or row["profile"] != profile.receipt()
+                or row["task_identity"] != result["task_identity"] or row["script_sha256"] != sha(VENDOR / name)
+                or type(row["exit"]) is not int
+                or datetime.datetime.fromisoformat(row["finished_utc"]) < datetime.datetime.fromisoformat(row["started_utc"])):
             raise Invalid("official raw checker receipt changed")
         logs = []
         for key in ("stdout", "stderr"):
-            relative = f"{folder}/{key}.txt"
-            path = evidence / relative
-            if relative != row[key] or sha(path) != row[key + "_sha256"]:
+            log = f"{folder}/{key}.txt"
+            path = evidence / log
+            if log != row[key] or sha(path) != row[key + "_sha256"]:
                 raise Invalid("official raw checker log changed")
             logs.append(path.read_text())
-        relative_task = row["argv"][-1]
-        classification = classify_command(name, row["exit"], *logs, relative_task, True)
+        classification = classify_command(name, row["exit"], *logs, relative, blank)
         if row["classification"] != classification:
             raise Invalid("official raw checker classification changed")
         truth.append(classification)
     technical = ("passed" if truth.count("passed") == 27
-                 else "passed_with_author_draft" if truth.count("passed") == 25
+                 else "passed_with_author_draft" if blank and truth.count("passed") == 25
                  and truth.count("user_author_draft") == 2 else "failed")
-    if result["technical_structure"] != technical or result["official_static_pass"] != (technical == "passed"):
+    expected_status = {"passed": "passed", "passed_with_author_draft": "user_author_draft", "failed": "failed"}[technical]
+    if (result["technical_structure"] != technical or result["official_static_pass"] != (technical == "passed")
+            or result["status"] != expected_status):
         raise Invalid("official result disagrees with locked checker classification")
-    return technical
+    return VerifiedEvidence("technical_structure", technical, expected, binding)

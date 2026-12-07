@@ -25,6 +25,7 @@ examples/spatial-domain/task/tests/requirements.txt
 examples/spatial-domain/task/tests/test.sh
 examples/spatial-domain/task/tests/test_outputs.py
 examples/spatial-domain/task/tests/verify.py
+historical/public-risk-v2.json
 historical/source.json
 locks/base-rootfs.json
 locks/bootstrap.tsv
@@ -53,6 +54,8 @@ portable/judge/fixture.py
 portable/judge/local_judge.py
 portable/judge/mode_fixture.py
 portable/judge/probe.py
+portable/judge/public_boundary.py
+portable/judge/public_fixture.py
 portable/judge/public_probe.py
 portable/judge/r2/judge_resources.py
 portable/judge/r2/judge_run.py
@@ -60,6 +63,7 @@ portable/judge/r2/judge_smoke.py
 portable/judge/scripts/judge_model_catalog.json
 portable/live.py
 portable/native_trajectory.py
+portable/network_controls.py
 portable/official.py
 portable/profiles.py
 portable/readiness.py
@@ -67,6 +71,7 @@ portable/release.py
 portable/reproduce.py
 portable/runtime.py
 portable/scientific_equivalence.py
+portable/scientific_policy.py
 portable/task_modes.py
 portable/workflow.py
 schemas/official-v1.json
@@ -96,6 +101,7 @@ tasks/life-sciences/biology/spatial-domain/tests/test.sh
 tasks/life-sciences/biology/spatial-domain/tests/test_outputs.py
 tasks/life-sciences/biology/spatial-domain/tests/verify.py
 tests/test_official.py
+tests/test_repair_748.py
 tests/test_stage_b.py
 tests/test_workflow.py
 vendor/terminal-bench-science/.github/pull_request_template.md

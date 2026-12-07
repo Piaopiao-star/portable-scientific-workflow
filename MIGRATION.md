@@ -31,3 +31,7 @@
 `portable/profiles.py` 固定 28,800/public 和 7,200/offline 两种定义。新配置、数据引用、封存、导出、镜像、官方评分及归档分别绑定 source 和 profile。 `portable/delivery.py` 复制冻结字节并以外部 SHA 做归档核验。 `portable/task_modes.py` 检查 0644/0755 标准执行视图。 `portable/harbor_observer.py` 为每次原生试验记录临时目录和实时容器/exec 证据，内存与 swap 合计值分别解释。
 
 官方 26 检查、repo rubric consistency、README generator 和相对依赖固定于 `vendor/terminal-bench-science/`，并保留原许可证与官方文件锁。上游 commit `62f1ce929901a5bb2c44611d2f9125eed39e4ef9`，冻结补充摘要 `5186118baefe6966a7a63388dc6a59fa9326f229f509d2b0afab2c68a6bd7d3a`。Docker 官方 CI 未 pin Harbor，hosted 分支固定 0.24.0。本项目仍使用 0.28.0，当前 CI 兼容性为未运行。附录的 S1/E1–E4 对应科学准入、权限、版本记录、运行资源、临时目录和持续事件。
+
+## 748 审阅修复
+
+同一官方模板、Harbor 锁和科学数据下，R1–R6 修复 readiness 的信任根、已知公开数据泄漏范围、Harbor 工程观察门槛、原生 ATIF schema、通用官方检查和真实任务跨 owner 视图。R3 额外区分 JobConfig 2 和 TrialResult 1，并将实时公网控制绑定到认证 DNS 提供的固定 HTTPS 目标。G1 增加项目独立的每 run 网络命名空间与无模型检测入口。公网阶段只有在静态检查、原生验收、当前 run 的控制器回执和新网络命名空间探针都成立时才可进入。完整 Mac 动态、科学准入和正式模型的证据仍分别判定。

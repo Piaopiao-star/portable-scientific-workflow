@@ -95,7 +95,7 @@ def dynamic_tool(profile):
     spec["inputSchema"]["properties"]["timeout_seconds"]["maximum"] = profile.seconds
     if profile.docker_network == "bridge":
         spec["description"] = spec["description"].replace(
-            "Network is unavailable.", "The scientific environment has public network access.")
+            "Network is unavailable.", "The scientific environment has public IPv4 HTTPS and restricted DNS egress.")
     return spec
 
 

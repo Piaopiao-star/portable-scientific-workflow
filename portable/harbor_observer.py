@@ -1,201 +1,441 @@
-"""Observe only Docker Compose trial containers associated with one Harbor job."""
+"""Capture native Harbor engineering evidence independently of its reward."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import http.client
+import ipaddress
+import inspect as python_inspect
 import json
+from pathlib import Path
 import re
+import socket
 import subprocess
 import threading
+import time
+import urllib.parse
 
-from .integrity import sha, write
+from .integrity import Invalid, identity, parse, read, sha, write
+from .network_controls import issue_pin, paired_tls, pinned_tls
 
 PROJECT_KEY = "com.docker.compose.project"
 SERVICE_KEY = "com.docker.compose.service"
-
+SIDECAR = "harbor-docker-egress-control-sidecar"
+CID = re.compile(r"[a-f0-9]{64}")
+ORACLE_COMMAND = re.compile(r"bash -c \(/solution/solve\.sh\) > /logs/agent/oracle\.txt 2>&1")
+VERIFIER_COMMAND = re.compile(r"bash -c \(/tests/test\.sh\) > /logs/verifier/test-stdout\.txt 2>&1")
 KERNEL_PROBE = """
-import json, os
+import hashlib, http.client, json, os, socket, ssl, sys, time
 from pathlib import Path
-import urllib.request
 cg = Path("/sys/fs/cgroup")
 limits = {key: (cg/key).read_text().strip() for key in (
     "memory.max", "memory.swap.max", "cpu.max", "memory.swap.current") if (cg/key).is_file()}
-public = "not_probed"
-if os.environ.get("PORTABLE_PUBLIC_PROBE") in {"expected_public", "expected_blocked"}:
-    try:
-        url = "https://example.com/"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=2) as reply:
-            public = {"status": reply.status, "url": reply.url}
-            reply.read(1)
-    except OSError as error:
-        public = {"error_type": type(error).__name__}
-print(json.dumps({"uid": os.getuid(), "gid": os.getgid(), "limits": limits,
-                  "kernel_membership": Path("/proc/self/cgroup").read_text().strip(),
-                  "probe_expectation": os.environ.get("PORTABLE_PUBLIC_PROBE"), "public_https": public}))
+begin = time.time()
+host = "example.com"
+public = {"target":"https://example.com/","sni":host,"connected":False,"started":begin}
+try:
+    with http.client.HTTPSConnection(host,443,context=ssl.create_default_context(),timeout=2) as client:
+        client.connect()
+        peer = client.sock.getpeername()[0]
+        public["peer"] = peer
+        client.request("GET","/")
+        reply=client.getresponse()
+        public.update(connected=True,status=reply.status,url="https://example.com/",tls_verified=True,
+                      body_prefix_sha256=hashlib.sha256(reply.read(64)).hexdigest())
+except (OSError,http.client.HTTPException) as error:
+    public["error_type"] = type(error).__name__
+public["ended"] = time.time()
+fixed = pinned_tls(json.loads(sys.argv[1])) if len(sys.argv)>1 else None
+paths = {}
+for name in ("/task", "/tests", "/tests/truth", "/tests/test.sh", "/submission/output",
+             "/submission/run.py", "/solution", "/solution/solve.sh", "/data/private",
+             "/run/docker.sock", "/var/run/docker.sock", "/state/auth.json", "/root/.codex", "/home/solver/.codex"):
+    paths[name] = {"present":os.path.lexists(name),"readable":os.access(name,os.R_OK),
+                   "executable":os.access(name,os.X_OK)}
+print(json.dumps({"uid":os.getuid(),"gid":os.getgid(),"limits":limits,"verifier_tls":fixed,
+                  "netns":os.readlink("/proc/self/ns/net"),"membership":Path("/proc/self/cgroup").read_text().strip(),
+                  "public_https":public,"paths":paths}))
 """
 
 
-def project_role(project, trial):
-    if not trial.is_dir() or trial.is_symlink():
-        return None
-    base = re.sub(r"[^a-z0-9_-]", "-", trial.name.lower())
-    if not base or not base[0].isalnum():
-        base = "0" + base
-    verifier = re.sub(r"[^A-Za-z0-9._-]", "_", trial.name + "__verifier__trial")
+def projects(trial):
+    def safe(name):
+        name = re.sub(r"[^a-z0-9_-]", "-", name.lower())
+        return name if name and name[0].isalnum() else "0" + name
+
+    verifier = re.sub(r"[^A-Za-z0-9._-]", "_", trial + "__verifier__trial")
     if len(verifier) > 63:
         suffix = "__" + hashlib.sha1(verifier.encode()).hexdigest()[:8]
         verifier = verifier[:63 - len(suffix)].rstrip("-._") + suffix
-    verifier_project = verifier.lower().replace(".", "-")
-    if not verifier_project[0].isalnum():
-        verifier_project = "0" + verifier_project
-    names = {base + "__env": "learner", verifier_project: "verifier"}
-    return names.get(project)
+    return {safe(trial + "__env"): "learner", safe(verifier): "verifier"}
 
 
-def verifier_exec(events):
-    outcomes = []
+def project_role(project, trial):
+    return projects(trial.name).get(project) if trial.is_dir() and not trial.is_symlink() else None
+
+
+def verifier_exec(events, *, verifier_id=None, command=VERIFIER_COMMAND):
+    """Require one unambiguous create/start/die chain for the actual verifier command."""
+    all_exec, relevant = {}, set()
     for event in events:
-        attributes = event["Actor"]["Attributes"]
-        if event["Action"] == "exec_die" and event["Actor"]["ID"] and attributes.get("execID"):
-            for start in events:
-                data = start["Actor"]["Attributes"]
-                created = any(prior["Actor"]["ID"] == event["Actor"]["ID"]
-                              and prior["Action"].startswith("exec_create:") and "/tests/test.sh" in prior["Action"]
-                              and prior["Actor"]["Attributes"].get("execID") == attributes["execID"]
-                              and prior["timeNano"] <= start["timeNano"] for prior in events)
-                if (created and start["Actor"]["ID"] == event["Actor"]["ID"]
-                        and start["Action"].startswith("exec_start:")
-                        and "/tests/test.sh" in start["Action"]
-                        and data.get("execID") == attributes["execID"]
-                        and start["timeNano"] <= event["timeNano"]
-                        and re.fullmatch(r"\d+", attributes.get("exitCode", ""))):
-                    outcomes.append({"exec_id": attributes["execID"], "exit_code": int(attributes["exitCode"]),
-                                     "container_id": event["Actor"]["ID"], "ended_nanoseconds": event["timeNano"]})
-                    break
-    return outcomes
+        action = event["Action"]
+        kind, sep, argument = action.partition(": ")
+        if kind not in {"exec_create", "exec_start", "exec_die"}:
+            continue
+        actor = event["Actor"]
+        attrs = actor["Attributes"]
+        if verifier_id is not None and actor["ID"] != verifier_id:
+            continue
+        exec_id = attrs.get("execID")
+        match = bool(sep and command.fullmatch(argument))
+        if not exec_id:
+            if match:
+                raise Invalid("verifier event is missing its exec identity")
+            continue
+        key = (actor["ID"], exec_id)
+        if match:
+            relevant.add(key)
+        all_exec.setdefault(key, []).append((kind, event["timeNano"], argument, attrs.get("exitCode"), match))
+    if not relevant:
+        return []
+    if len(relevant) != 1:
+        raise Invalid("multiple competing executions of the verifier entry point")
+    (cid, exec_id), = relevant
+    stages = all_exec[(cid, exec_id)]
+    if len(stages) != 3 or [x[0] for x in stages] != ["exec_create", "exec_start", "exec_die"]:
+        return []
+    create, start, die = stages
+    if (not create[4] or not start[4] or create[2] != start[2]
+            or any(type(x[1]) is not int for x in stages) or not create[1] <= start[1] <= die[1]
+            or not isinstance(die[3], str) or not re.fullmatch(r"[0-9]{1,3}", die[3])
+            or not 0 <= int(die[3]) <= 255):
+        raise Invalid("conflicting verifier command, time or exit status")
+    return [{"exec_id": exec_id, "exit_code": int(die[3]), "container_id": cid,
+             "command": create[2], "started_nanoseconds": start[1], "ended_nanoseconds": die[1]}]
 
 
-def observations_complete(host_configs):
-    return {item["role"] for item in host_configs.values()
-            if item["service"] == "main" and item.get("kernel_probe", {}).get("status") == "observed"} == {
-                "learner", "verifier"
-            }
+def pinned_public(probe):
+    from .network_controls import verify_pin
+
+    pin = verify_pin(probe["pin"])
+    response = probe["verifier_tls"]
+    return (probe["pin_sha256"] == identity(pin) and response.get("peer") == pin["ip"]
+            and response["host"] == pin["host"] == response["sni"] and response["port"] == 443
+            and response["connected"] is True and response["tls_verified"] is True and response["status"] == 200
+            and pin["received"] <= response["started"] <= response["ended"] < pin["expires"])
+
+
+def public_observation(probe):
+    row = probe.get("public_https") or {}
+    if row.get("connected") is not True:
+        return {"service": "inconclusive", "peer_class": "unknown"}
+    return {"service": "available" if row.get("status") == 200 and row.get("tls_verified") is True else "inconclusive",
+            "peer": row["peer"], "peer_class": "global" if ipaddress.ip_address(row["peer"]).is_global else "non_global"}
+
+
+def paths_match(paths, role, oracle):
+    prohibited = ["/data/private", "/run/docker.sock", "/var/run/docker.sock", "/state/auth.json",
+                  "/root/.codex", "/home/solver/.codex"]
+    if role == "learner":
+        prohibited += ["/tests", "/tests/truth"]
+        if not oracle:
+            prohibited += ["/solution", "/solution/solve.sh"]
+        required = ["/task"]
+    else:
+        prohibited += ["/submission/run.py", "/solution", "/solution/solve.sh"]
+        required = ["/tests", "/tests/test.sh", "/submission/output"]
+    return all(paths[path]["present"] is False for path in prohibited) and all(
+        paths[path]["readable"] is True and paths[path]["executable"] is True for path in required)
+
+
+def probes_match(row, probe, role, *, public, sidecars, expected, user, oracle=False):
+    cpus, ram = expected
+    host = row["host"]
+    if (row["user"] not in user or host["privileged"] or host["devices"] or host["device_requests"]
+            or host["ram_limit_bytes"] != ram or host["cpu_nanos"] != cpus * 10**9
+            or type(host["memory_plus_swap_limit_bytes"]) is not int
+            or host["memory_plus_swap_limit_bytes"] < -1):
+        return False
+    limits = probe["limits"]
+    quota, period = map(int, limits["cpu.max"].split())
+    if (period <= 0 or quota != cpus * period or int(limits["memory.max"]) != ram
+            or (probe["uid"], probe["gid"]) != ((1000, 1000) if role == "learner" else (0, 0))
+            or not probe["membership"] or not probe["netns"].startswith("net:[")):
+        return False
+    if not paths_match(probe["paths"], role, oracle):
+        return False
+    allowed_roots = ("/logs", "/submission/output", "/output")
+    for mount in row["mounts"]:
+        dest = mount["Destination"]
+        if (mount["Type"] not in {"bind", "volume"} or "docker.sock" in dest
+                or not any(dest == root or dest.startswith(root + "/") for root in allowed_roots)):
+            return False
+    https = probe["public_https"]
+    if role == "learner" and public:
+        return host["network_mode"] not in {"host", "none"} and pinned_public(probe)
+    if https["connected"] is not False or probe["verifier_tls"]["socket_connected"] is not False:
+        return False
+    if host["network_mode"] == "none":
+        return True
+    prefix, _, sidecar_id = host["network_mode"].partition(":")
+    sidecar = sidecars.get(sidecar_id)
+    active = probe.get("sidecar_policy") or {}
+    return bool(prefix == "container" and sidecar and sidecar["netns"] == probe["netns"]
+                and active.get("container_id") == sidecar_id
+                and "mode: controlled egress" in active.get("show", "")
+                and "(empty: deny all controlled TCP egress)" in active.get("show", "")
+                and "table inet gost_egress" in active.get("rules", "")
+                and "hook output" in active["rules"] and "redirect to" in active["rules"])
+
+
+def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
+    """Recompute policy from persisted observer inputs, never from a Boolean."""
+    if expected_sha is not None and sha(root / "observer.json") != expected_sha:
+        raise Invalid("Harbor observation digest changed")
+    try:
+        raw = read(root / "observer.json")
+        if raw["producer"] != "docker_engine_live_observer_v2" or raw["subject"] != subject:
+            raise Invalid("Harbor observer is not bound to this attempt")
+        for name, digest in raw["artifacts"].items():
+            from .integrity import path_key, real_directory
+            target = root / path_key(name)
+            real_directory(target.parent)
+            if sha(target) != digest:
+                raise Invalid("Harbor raw observer artifact changed")
+        if (not raw["stream_open"] or raw["errors"] or not raw["temporary_files_observed"]
+                or not raw["inspections"] or any(value is not False for value in raw["residual"].values())):
+            return {"status": "evidence_incomplete", "reason": "observer/temp/cleanup evidence missing"}
+        if not all(re.fullmatch(r"tmp/[^/]+/[^/]+\.json", x) for x in raw["temporary_files_observed"]):
+            raise Invalid("temporary observations escaped attempt-local TMPDIR")
+        events = [parse(line) for line in (root / "docker-events.jsonl").read_text().splitlines()]
+        contexts = projects(trial)
+        by_role, sidecars = {}, {}
+        for cid in raw["inspections"]:
+            if not CID.fullmatch(cid) or cid not in raw["residual"]:
+                raise Invalid("invalid or uncleaned observed Harbor container")
+            path = f"inspect/{cid}.json"
+            probe_path = f"inspect/{cid}.probe.json"
+            if path not in raw["artifacts"] or probe_path not in raw["artifacts"]:
+                return {"status": "evidence_incomplete", "reason": "bound inspect or kernel probe missing"}
+            row, probe = read(root / path), read(root / probe_path)
+            attrs = {PROJECT_KEY: row["project"], SERVICE_KEY: row["service"]}
+            role = contexts.get(row["project"])
+            if (not role or row["container_id"] != cid or not any(
+                    ev["Actor"]["ID"] == cid and ev["Action"] == "start" and all(
+                        ev["Actor"]["Attributes"].get(key) == value for key, value in attrs.items()) for ev in events)):
+                raise Invalid("Docker inspect is not associated with the recorded trial start")
+            if row["service"] == SIDECAR:
+                if role == "verifier" or profile.harbor_network != "public":
+                    sidecars[cid] = probe
+            elif row["service"] == "main" and role not in by_role:
+                by_role[role] = (cid, row, probe)
+            else:
+                raise Invalid("multiple conflicting trial main containers")
+        if set(by_role) != {"learner", "verifier"}:
+            return {"status": "evidence_incomplete", "reason": "missing live learner or verifier"}
+        cid, row, _ = by_role["verifier"]
+        relevant_events = [event for event in events
+                           if event["Actor"]["Attributes"].get(PROJECT_KEY) == row["project"]
+                           and event["Actor"]["Attributes"].get(SERVICE_KEY) == "main"]
+        outcomes = verifier_exec(relevant_events, verifier_id=cid)
+        if not outcomes:
+            return {"status": "evidence_incomplete", "reason": "unobserved native verifier exec"}
+        if outcomes[0]["exit_code"] != 0:
+            return {"status": "policy_failed", "reason": "native verifier exec was nonzero", "exec": outcomes[0]}
+        for role, (_, row, probe) in by_role.items():
+            learner = role == "learner"
+            expected = (profile.cpus, profile.memory_bytes) if learner else (
+                profile.verifier_cpus, profile.verifier_memory_bytes)
+            user = {"solver", "1000", "1000:1000"} if learner else {"", "root", "0", "0:0"}
+            if not learner or profile.harbor_network != "public":
+                paired = paired_tls(probe)
+                if paired != "passed":
+                    return {"status": paired, "reason": role + " paired reachable TCP control",
+                            "service_observation": public_observation(probe)}
+            elif not pinned_public(probe):
+                return {"status": "evidence_incomplete", "reason": "named public TLS control could not be established"}
+            if not probes_match(row, probe, role, public=profile.harbor_network == "public",
+                                sidecars=sidecars, expected=expected, user=user, oracle=subject["agent_selector"] == "oracle"):
+                return {"status": "policy_failed", "reason": role + " live resource/network/identity policy"}
+        solution = None
+        if subject["agent_selector"] == "oracle":
+            learner = by_role["learner"][0]
+            solution = verifier_exec(events, verifier_id=learner, command=ORACLE_COMMAND)
+            if not solution or solution[0]["exit_code"] != 0:
+                return {"status": "evidence_incomplete" if not solution else "policy_failed",
+                        "reason": "actual Oracle solve entry execution was not observed as successful",
+                        "oracle_exec": solution}
+        return {"status": "passed", "exec": outcomes[0], "oracle_exec": solution,
+                "native_public_service": public_observation(by_role["learner"][2])}
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return {"status": "evidence_incomplete", "reason": str(error)}
+
+
+class DockerEventConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=8)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
 
 
 @contextmanager
-def observe(job, root, env, *, public):
-    argv = ["docker", "events", "--filter", "type=container", "--filter", f"label={PROJECT_KEY}",
-            "--since", datetime.now(timezone.utc).isoformat(), "--format", "{{json .}}"]
+def observe(job, root, env, *, subject):
+    """A successful Engine HTTP handshake precedes Harbor; observers have bounded shutdown."""
     stream = root / "docker-events.jsonl"
-    inspections = {}
-    probes = []
-    observed_tmp = set()
-    failure = []
+    captured = root / "inspect"
+    captured.mkdir()
+    tmp = root / "tmp"
+    failures, workers, inspections, observed_tmp = [], [], {}, set()
     done = threading.Event()
-    harbor_tmp = root / "tmp"
-    args = {"env": env, "text": True}
-    with stream.open("x", buffering=1) as log, (root / "docker-events.stderr").open("x") as err:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, **args)
+    ended = threading.Event()
+    conn = response = engine_socket = reader = timer = None
+    stream_open = False
+    options = {"env": env, "text": True, "timeout": 8, "capture_output": True}
 
-        def watch_temp():
-            while not done.is_set():
-                try:
-                    for path in harbor_tmp.glob("*/*.json"):
-                        observed_tmp.add(path.relative_to(root).as_posix())
-                except OSError:
-                    pass
-                done.wait(0.05)
-
-        def observe_kernel(container_id, view):
-            is_learner = view["role"] == "learner"
-            selectors = ["--user", "solver"] if is_learner else []
-            network = ("expected_public" if public and is_learner else "expected_blocked"
-                       if not is_learner else "not_probed")
-            command = ["docker", "exec", *selectors, "--env", f"PORTABLE_PUBLIC_PROBE={network}",
-                       container_id, "/usr/local/bin/python3", "-I", "-c", KERNEL_PROBE]
+    def watch():
+        while not done.is_set():
             try:
-                result = subprocess.run(command, capture_output=True, timeout=6, **args)
-                data = json.loads(result.stdout) if result.returncode == 0 else {}
-                view["kernel_probe"] = {"status": "observed" if data else "unknown",
-                                        "exit": result.returncode, "data": data}
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                view["kernel_probe"] = {"status": "unknown", "reason": type(error).__name__}
+                for path in tmp.glob("*/*.json"):
+                    observed_tmp.add(path.relative_to(root).as_posix())
+            except OSError as error:
+                failures.append("tmp watch: " + str(error))
+            done.wait(0.03)
 
-        def read_events():
-            try:
-                for line in proc.stdout:
-                    event = json.loads(line)
-                    actor = event["Actor"]
-                    attrs = actor["Attributes"]
-                    project = attrs.get(PROJECT_KEY)
-                    service = attrs.get(SERVICE_KEY)
-                    if not job.is_dir() or service not in ("main", "harbor-docker-egress-control-sidecar"):
-                        continue
-                    for trial in job.iterdir():
-                        role = project_role(project, trial)
-                        if role is None:
-                            continue
-                        log.write(line)
-                        if event["Action"] == "start" and re.fullmatch(r"[a-f0-9]{64}", actor["ID"]):
-                            info = json.loads(subprocess.check_output(
-                                ["docker", "inspect", "--format", "{{json .}}", actor["ID"]],
-                                stderr=subprocess.DEVNULL, timeout=5, **args))
-                            host = info["HostConfig"]
-                            inspections[actor["ID"]] = {
-                                "role": role, "service": service, "trial": trial.name, "container_id": actor["ID"],
-                                "user": info["Config"]["User"], "image_id": info["Image"], "mounts": info["Mounts"],
-                                "network_mode": host["NetworkMode"], "cpu_nanos": host["NanoCpus"],
-                                "ram_limit_bytes": host["Memory"], "memory_plus_swap_limit_bytes": host["MemorySwap"],
-                                "device_requests": host["DeviceRequests"], "cap_add": host["CapAdd"],
-                                "observed_egress_policy": next((value for value in (info["Config"]["Env"] or [])
-                                    if value.startswith("EGRESS_CONTROL_INITIAL_NETWORK_MODE=")), None),
-                                "actual_swap_usage_bytes": "unknown", "swap_zero_verified": host["Memory"] > 0
-                                and host["Memory"] == host["MemorySwap"],
-                            }
-                            if service == "main":
-                                poller = threading.Thread(target=observe_kernel,
-                                                          args=(actor["ID"], inspections[actor["ID"]]))
-                                probes.append(poller)
-                                poller.start()
-                        break
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                failure.append(type(error).__name__)
+    def docker(*args):
+        result = subprocess.run(["docker", *args], **options)
+        if result.returncode:
+            raise Invalid(f"Docker {args[0]} returned {result.returncode}: {result.stderr[:300]}")
+        return result.stdout
 
-        events = threading.Thread(target=read_events)
-        temp = threading.Thread(target=watch_temp)
-        events.start()
-        temp.start()
+    def inspect(cid, project, service, role):
         try:
-            yield
-        finally:
-            done.set()
-            temp.join()
-            if proc.poll() is None:
-                proc.terminate()
+            info = parse(docker("inspect", "--format", "{{json .}}", cid))
+            host = info["HostConfig"]
+            if info["Id"] != cid or info["Config"]["Labels"].get(PROJECT_KEY) != project:
+                raise Invalid("inspected container changed identity")
+            write(captured / (cid + ".json"), {
+                "container_id": cid, "project": project, "service": service, "user": info["Config"]["User"],
+                "image_id": info["Image"], "mounts": info["Mounts"], "host": {
+                    "ram_limit_bytes": host["Memory"], "memory_plus_swap_limit_bytes": host["MemorySwap"],
+                    "cpu_nanos": host["NanoCpus"], "network_mode": host["NetworkMode"],
+                    "privileged": host["Privileged"], "devices": host["Devices"],
+                    "device_requests": host["DeviceRequests"], "cap_add": host["CapAdd"],
+                }})
+            if service == "main":
+                selector = ["--user", "solver"] if role == "learner" else []
+                needs_pair = role == "verifier" or subject["profile"]["definition"]["harbor_network"] != "public"
+                extra = []
+                control = {}
+                pin = issue_pin()
+                control = {"pin": pin, "pin_sha256": identity(pin)}
+                extra = [json.dumps(pin)]
+                if needs_pair:
+                    control.update({
+                               "window_alive_before": docker("inspect", "--format", "{{.State.Running}}", cid).strip() == "true"})
+                    first = pinned_tls(pin)
+                script = python_inspect.getsource(pinned_tls) + "\n" + KERNEL_PROBE
+                probe = parse(docker("exec", *selector, cid, "/usr/local/bin/python3", "-I", "-c", script, *extra))
+                if needs_pair:
+                    sidecar_network = host["NetworkMode"].partition(":")
+                    if sidecar_network[0] == "container" and CID.fullmatch(sidecar_network[2]):
+                        linked = sidecar_network[2]
+                        linked_info = parse(docker("inspect", "--format", "{{json .}}", linked))
+                        labels = linked_info["Config"]["Labels"]
+                        if labels.get(PROJECT_KEY) != project or labels.get(SERVICE_KEY) != SIDECAR:
+                            raise Invalid("verifier network references a foreign policy container")
+                        control["sidecar_policy"] = {"container_id": linked,
+                            "show": docker("exec", linked, "network-policy", "show"),
+                            "rules": docker("exec", linked, "network-policy", "rules")}
+                    control["host_tls_attempts"] = [first, pinned_tls(pin)]
+                    control["window_alive_after"] = docker("inspect", "--format", "{{.State.Running}}", cid).strip() == "true"
+                probe.update(control)
             else:
-                failure.append(f"docker events exited early ({proc.returncode})")
-            proc.wait(timeout=10)
-            events.join()
-            for poller in probes:
-                poller.join()
-            log.flush()
-            with stream.open() as captured:
-                verifier_events = [event for event in map(json.loads, captured)
-                                   if "__verifier__" in event["Actor"]["Attributes"][PROJECT_KEY]]
-            outcomes = verifier_exec(verifier_events)
-            # Observation is independent of Harbor's official result and never creates a reward.
-            residual = {}
-            for container in inspections:
-                query = subprocess.run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"id={container}"],
-                                       capture_output=True, timeout=8, **args)
-                residual[container] = ("unknown" if query.returncode else container in query.stdout.split())
-            write(root / "observer.json", {
-                "argv": argv, "observer_errors": failure, "native_verifier_exec": outcomes,
-                "native_verifier_exit": "observed" if outcomes else "unknown",
-                "evidence_complete": bool(outcomes and observations_complete(inspections) and observed_tmp and not failure),
-                "host_configs": inspections, "residual_after_harbor_cleanup": residual,
-                "events_sha256": sha(stream),
-                "stderr_sha256": sha(root / "docker-events.stderr"),
-                "temporary_files_observed": sorted(observed_tmp), "tmpdir": str(harbor_tmp),
-                "tmp_live_observation": "observed" if observed_tmp else "unknown",
-            })
+                probe = {"netns": docker("exec", cid, "readlink", "/proc/self/ns/net").strip()}
+            write(captured / (cid + ".probe.json"), probe)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            failures.append(f"live {service} {cid}: {error}")
+
+    def capture():
+        try:
+            with stream.open("a", buffering=1) as log:
+                while True:
+                    line = response.readline(1024**2)
+                    if not line:
+                        if not done.is_set():
+                            failures.append("Engine event stream ended before cleanup")
+                        break
+                    event = parse(line)
+                    attrs = event["Actor"]["Attributes"]
+                    cid, service, project = event["Actor"]["ID"], attrs.get(SERVICE_KEY), attrs.get(PROJECT_KEY)
+                    if service not in {"main", SIDECAR} or not CID.fullmatch(cid) or not job.is_dir():
+                        continue
+                    role = next((r for trial in job.iterdir() if (r := project_role(project, trial))), None)
+                    if role is None:
+                        continue
+                    log.write(line.decode())
+                    if event["Action"] == "destroy":
+                        ended.set()
+                    if event["Action"] == "start" and cid not in inspections:
+                        if len(inspections) >= 8:
+                            raise Invalid("too many containers matched a single Harbor trial")
+                        inspections[cid] = (service, project)
+                        worker = threading.Thread(target=inspect, args=(cid, project, service, role), daemon=True)
+                        workers.append(worker)
+                        worker.start()
+        except (OSError, ValueError, KeyError, http.client.HTTPException) as error:
+            if not done.is_set() or isinstance(error, (ValueError, KeyError)):
+                failures.append("event capture: " + str(error))
+
+    stream.touch(exist_ok=False)
+    try:
+        docker_host = env["DOCKER_HOST"]
+        if not docker_host.startswith("unix:///"):
+            raise Invalid("Harbor live events require the same local Unix Engine socket")
+        conn = DockerEventConnection(docker_host.removeprefix("unix://"))
+        cfg = {"type": ["container"], "label": [PROJECT_KEY]}
+        query = urllib.parse.urlencode({"filters": json.dumps(cfg), "since": int(datetime.now(timezone.utc).timestamp())})
+        conn.request("GET", "/events?" + query)
+        engine_socket = conn.sock
+        response = conn.getresponse()
+        if response.status != 200:
+            raise Invalid("Docker Engine did not open its event stream")
+        engine_socket.settimeout(None)
+        stream_open = True
+        reader = threading.Thread(target=capture, daemon=True)
+        timer = threading.Thread(target=watch, daemon=True)
+        reader.start()
+        timer.start()
+        yield
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException) as error:
+        failures.append("observer or Harbor command: " + str(error))
+        raise
+    finally:
+        if stream_open:
+            ended.wait(timeout=0.5)
+        done.set()
+        if engine_socket:
+            try:
+                engine_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for thread in (reader, timer, *workers):
+            if thread:
+                thread.join(timeout=2)
+                if thread.is_alive():
+                    failures.append("observer worker exceeded bounded cleanup")
+        if conn:
+            conn.close()
+        residual = {}
+        for cid in inspections:
+            try:
+                residual[cid] = cid in docker("ps", "-aq", "--no-trunc", "--filter", f"id={cid}").split()
+            except (Invalid, OSError, subprocess.SubprocessError) as error:
+                residual[cid] = None
+                failures.append("cleanup probe: " + str(error))
+        artifacts = {p.relative_to(root).as_posix(): sha(p) for p in [stream, *sorted(captured.glob("*.json"))]}
+        write(root / "observer.json", {"producer": "docker_engine_live_observer_v2", "subject": subject,
+              "stream_open": stream_open, "errors": failures, "inspections": sorted(inspections),
+              "tempdir": str(tmp), "residual": residual, "artifacts": artifacts, "temporary_files_observed": sorted(observed_tmp)})

@@ -11,7 +11,8 @@ import subprocess
 import sys
 from uuid import UUID
 
-from .harbor_observer import observe
+from .harbor_observer import engineering_evidence, observe
+from .readiness import VerifiedEvidence, subject
 from .profiles import from_seal
 from .images import ROOT, docker_ready, local_docker_env
 from .integrity import HASH, OUTPUT_CAP, Invalid, identity, inventory, read, real_directory, sha, verify, write
@@ -19,6 +20,27 @@ from .workflow import check_seal
 
 INGEST_SELECTOR = "portable.harbor_ingest:SubmissionIngest"
 TRIAL_AGENTS = {"oracle": "oracle", "nop": "nop", INGEST_SELECTOR: "submission-ingest"}
+
+
+HARBOR_RUNTIME_FILES = {
+    "models/job/config.py": "efd5eab58dc89d93e1acf6a924854dae371a6b2eba25c63a130e2695c699f6aa",
+    "environments/base.py": "2c49a582a77f10ca9624aa3476b32aa99dd1545e92d455763592bfc974f6887a",
+}
+
+
+def verify_harbor_install(executable):
+    snippet = """
+import hashlib,json,sys
+from importlib.metadata import distribution
+pkg=distribution('harbor')
+assert pkg.version=='0.28.0'
+for key, expected in json.loads(sys.argv[1]).items():
+    with open(pkg.locate_file('harbor/'+key),'rb') as f:
+        if hashlib.file_digest(f,'sha256').hexdigest()!=expected:
+            raise RuntimeError('Harbor runtime source differs from the project lock: '+key)
+"""
+    subprocess.run([str(executable.with_name("python")), "-I", "-B", "-c", snippet,
+                    json.dumps(HARBOR_RUNTIME_FILES)], check=True, timeout=20, env=harbor_env())
 
 
 def harbor_cli(runtime):
@@ -29,6 +51,7 @@ def harbor_cli(runtime):
     version = subprocess.check_output([str(executable), "--version"], text=True, timeout=20).strip()
     if version.split()[-1] != "0.28.0":
         raise Invalid("Harbor CLI must be exactly 0.28.0")
+    verify_harbor_install(executable)
     return executable
 
 
@@ -50,10 +73,10 @@ def harbor_env(tmp_root=None):
     return env
 
 
-def command(executable, args, destination, *, env=None):
+def command(executable, args, destination, *, env=None, timeout=120):
     with destination.open("x") as log:
         subprocess.run([str(executable), *args], cwd=ROOT, env=harbor_env() if env is None else env,
-                       check=True, stdout=log, stderr=subprocess.STDOUT)
+                       check=True, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
 
 
 def timestamp(value):
@@ -102,15 +125,11 @@ def official_object(value, label):
     return value
 
 
-def trial_result(job, expected=None, *, agent, task, task_source, submission=None):
-    results = list(job.glob("*/result.json"))
-    if len(results) != 1:
-        raise Invalid("expected one official Harbor trial result")
-    result, = results
-    real_directory(result.parent)
-    trial = official_object(read(result), "trial")
+def native_summary(trial, agent_name):
     if type(trial.get("schema_version")) is not int or trial["schema_version"] != 1:
         raise Invalid("unsupported Harbor trial result schema")
+    if "reward" in trial:
+        raise Invalid("non-native top-level Harbor reward")
     verifier = trial.get("verifier_result")
     rewards = verifier.get("rewards") if isinstance(verifier, dict) else None
     if not isinstance(rewards, dict) or set(rewards) != {"reward"}:
@@ -119,7 +138,79 @@ def trial_result(job, expected=None, *, agent, task, task_source, submission=Non
                ("reward_valid", "exception_info", "step_results", "started_at", "finished_at", "agent_info")
                if key in trial}
     summary["reward"] = rewards["reward"]
-    official_validity(summary, TRIAL_AGENTS[agent])
+    official_validity(summary, agent_name)
+    return summary
+
+
+
+def native_job_config(config, *, job_name, agent, task_path, kwargs):
+    retry = config.get("retry")
+    if (type(config.get("schema_version")) is not int or config["schema_version"] != 2
+            or {"orchestrator", "n_attempts"} & config.keys()
+            or any(type(config.get(key)) is not int or config[key] != 1
+                   for key in ("n_samples", "n_concurrent_trials"))
+            or not isinstance(retry, dict) or type(retry.get("max_retries")) is not int or retry["max_retries"] != 0
+            or config.get("job_name") != job_name):
+        raise Invalid("Harbor 0.28 job configuration is missing the exact one-trial schema-2 controls")
+    agents, tasks = config.get("agents"), config.get("tasks")
+    if (not isinstance(agents, list) or len(agents) != 1 or not isinstance(agents[0], dict)
+            or not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict)):
+        raise Invalid("Harbor job needs exactly one native agent and task")
+    env, verifier = config.get("environment"), config.get("verifier")
+    required_agent = ("import_path", "override_timeout_sec", "override_setup_timeout_sec",
+                      "max_timeout_sec", "n_concurrent", "load_trajectory")
+    required_env = ("override_cpus", "override_memory_mb", "override_gpus", "override_tpu",
+                    "override_storage_mb", "mounts")
+    time_overrides = ("agent_timeout_multiplier", "verifier_timeout_multiplier",
+                      "agent_setup_timeout_multiplier", "environment_build_timeout_multiplier")
+    if (not isinstance(env, dict) or not isinstance(verifier, dict)
+            or agents[0].get("name") != agent or agents[0].get("kwargs") != kwargs or tasks[0].get("path") != task_path
+            or any(key not in agents[0] or agents[0][key] is not None for key in required_agent)
+            or agents[0].get("resume_trajectory") is not False or agents[0].get("extra_allowed_hosts") != []
+            or env.get("type") != "docker" or any(key not in env or env[key] is not None for key in required_env)
+            or env.get("delete") is not True or env.get("kwargs") != {} or env.get("extra_allowed_hosts") != []
+            or env.get("extra_docker_compose") != []
+            or env.get("cpu_enforcement_policy") != "auto" or env.get("memory_enforcement_policy") != "auto"
+            or verifier.get("disable") is not False or any(key not in verifier or verifier[key] is not None
+                                                           for key in ("override_timeout_sec", "max_timeout_sec"))
+            or type(config.get("timeout_multiplier")) not in {float, int} or config["timeout_multiplier"] != 1
+            or any(key not in config or config[key] is not None for key in (*time_overrides, "user_agent"))
+            or config.get("install_only") is not False or config.get("override_error_policy") != {}
+            or any(config.get(key) != [] for key in ("datasets", "source_jobs", "extra_instructions",
+                                                   "extra_instruction_paths"))):
+        raise Invalid("Harbor job uses unexpected task/agent/verification controls or overrides")
+    return config
+
+
+def native_job_result(result, trial):
+    try:
+        # Harbor's final job aggregate uses local datetime.now(), unlike some trial timestamps.
+        start, end = (datetime.fromisoformat(result[key]) for key in ("started_at", "finished_at"))
+        if (start.tzinfo is None) != (end.tzinfo is None) or end <= start:
+            raise ValueError("inconsistent job clock")
+    except (KeyError, TypeError, ValueError) as error:
+        raise Invalid("Harbor native job is not timestamped as complete") from error
+    if (type(result.get("schema_version")) is not int or result["schema_version"] != 1
+            or type(result.get("n_total_trials")) is not int or result["n_total_trials"] != 1):
+        raise Invalid("Harbor native job did not finish exactly one known trial")
+    stats = result.get("stats") or {}
+    for key, expected in (("n_completed_trials", 1), ("n_errored_trials", 0),
+                          ("n_cancelled_trials", 0), ("n_retries", 0)):
+        if type(stats.get(key)) is not int or stats[key] != expected:
+            raise Invalid(f"Harbor job has invalid final {key}")
+    trials = result.get("trial_results")
+    if "trial_results" in result and (not isinstance(trials, list) or len(trials) != 1 or trials[0] != trial):
+        raise Invalid("Harbor final aggregate does not contain the same raw trial")
+
+
+def trial_result(job, expected=None, *, agent, task, task_source, submission=None):
+    results = list(job.glob("*/result.json"))
+    if len(results) != 1:
+        raise Invalid("expected one official Harbor trial result")
+    result, = results
+    real_directory(result.parent)
+    trial = official_object(read(result), "trial")
+    summary = native_summary(trial, TRIAL_AGENTS[agent])
     if expected is not None and summary["reward"] != expected:
         raise Invalid(f"unexpected Harbor reward {summary['reward']}")
     trial_id = trial.get("id")
@@ -143,14 +234,21 @@ def trial_result(job, expected=None, *, agent, task, task_source, submission=Non
             or agent_config.get("name") != agent or agent_config.get("import_path") is not None
             or agent_config.get("kwargs") != kwargs):
         raise Invalid("Harbor result does not match the selected trial, task, agent configuration or input")
-    return {**summary, "trial_id": trial_id, "task_checksum": checksum, "task_name": task_source["name"],
+    native_job_config(read(job / "config.json"), job_name=job.name, agent=agent, task_path=task_path, kwargs=kwargs)
+    native_job_result(read(job / "result.json"), trial)
+    return {**summary, "native_job_config_sha256": sha(job / "config.json"),
+            "native_job_result_sha256": sha(job / "result.json"), "trial_id": trial_id, "task_checksum": checksum, "task_name": task_source["name"],
             "trial_result_sha256": sha(result), "trial_result": result.relative_to(job).as_posix(),
             "trial": result.parent.name, "agent_selector": agent}
 
 
-def run_trial(executable, task, destination, agent, name, extra=(), *, public=False):
-    args = ["run", "-p", str(task), "-e", "docker", "-a", agent, *extra, "-n", "1", "-k", "1",
-            "--jobs-dir", str(destination / "jobs"), "--job-name", name, "--force-build"]
+def trial_command(task, jobs, agent, name, extra=()):
+    return ["run", "-p", str(task), "-e", "docker", "-a", agent, *extra, "-n", "1", "-k", "1",
+            "--jobs-dir", str(jobs), "--job-name", name, "--max-retries", "0", "--force-build"]
+
+
+def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_subject):
+    args = trial_command(task, destination / "jobs", agent, name, extra)
     observation = destination / (name + "-runtime")
     tmp = observation / "tmp"
     tmp.mkdir(mode=0o700, parents=True)
@@ -162,9 +260,106 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, public=Fa
         raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")
     write(destination / (name + "-command.json"),
           {"argv": [str(executable), *args], "tempfile_gettempdir": resolved})
-    with observe(destination / "jobs" / name, observation, env, public=public):
-        command(executable, args, destination / (name + ".log"), env=env)
-    return {"observer_sha256": sha(observation / "observer.json")}
+    command_result = destination / (name + "-command-result.json")
+    from datetime import timezone
+
+    started = datetime.now(timezone.utc).isoformat()
+    failure, exit_code = None, None
+    try:
+        with observe(destination / "jobs" / name, observation, env, subject=attempt_subject):
+            command(executable, args, destination / (name + ".log"), env=env,
+                    timeout=attempt_subject["profile"]["definition"]["seconds"] + 3600)
+            exit_code = 0
+    except (Invalid, OSError, subprocess.SubprocessError) as error:
+        failure = str(error)
+        if isinstance(error, subprocess.CalledProcessError):
+            exit_code = error.returncode
+    write(command_result, {"subject": attempt_subject, "exit": exit_code, "error": failure,
+                           "started_utc": started, "finished_utc": datetime.now(timezone.utc).isoformat(),
+                           "harbor_runtime_files": HARBOR_RUNTIME_FILES, "command_sha256": sha(destination / (name + "-command.json"))})
+    report = observation / "observer.json"
+    return {"observer_sha256": sha(report) if report.is_file() else None,
+            "command_result_sha256": sha(command_result)}
+
+
+def attempt_subject(seal, run_id, agent, phase, *, output=None, engine_id):
+    return {**subject(seal, run_id), "agent_selector": agent, "phase": phase,
+            "output_identity": output, "docker_engine_id": engine_id}
+
+
+def check_trial_engineering(destination, name, observed, attempt, trial, profile):
+    report = destination / (name + "-command-result.json")
+    try:
+        if sha(report) != observed["command_result_sha256"]:
+            raise Invalid("Harbor command outcome digest changed")
+        command_result = read(report)
+        if (command_result["subject"] != attempt or command_result["exit"] != 0 or command_result["error"]
+                or command_result["command_sha256"] != sha(destination / (name + "-command.json"))
+                or not observed["observer_sha256"]):
+            raise Invalid("missing successful same-attempt Harbor command or observer")
+        command_info = read(destination / (name + "-command.json"))
+        config = read(destination / "jobs" / name / "config.json")
+        jobs, task_path = config["jobs_dir"], config["tasks"][0]["path"]
+        native_agent = attempt["agent_selector"]
+        extra = ()
+        if native_agent == INGEST_SELECTOR:
+            kwargs = config["agents"][0]["kwargs"]
+            if set(kwargs) != {"submission_dir"} or Path(kwargs["submission_dir"]) != Path(jobs).parent / "frozen-output":
+                raise Invalid("Harbor ingest was configured for another output")
+            extra = ("--ak", "submission_dir=" + kwargs["submission_dir"])
+        if (command_result["harbor_runtime_files"] != HARBOR_RUNTIME_FILES
+                or timestamp(command_result["finished_utc"]) < timestamp(command_result["started_utc"])
+                or command_info["argv"][1:] != trial_command(task_path, jobs, native_agent, name, extra)
+                or Path(command_info["argv"][0]).name != "harbor" or config["environment"]["force_build"] is not True
+                or Path(jobs).parent / (name + "-runtime/tmp") != Path(command_info["tempfile_gettempdir"])):
+            raise Invalid("native job config differs from the exact recorded launcher and temp root")
+        observer = read(destination / (name + "-runtime/observer.json"))
+        if Path(command_info["tempfile_gettempdir"]).name != "tmp" or observer["tempdir"] != command_info["tempfile_gettempdir"]:
+            raise Invalid("Harbor command does not bind an attempt-local TMPDIR")
+        return engineering_evidence(destination / (name + "-runtime"), trial=trial, profile=profile,
+                                    subject=attempt, expected_sha=observed["observer_sha256"])
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return {"status": "evidence_incomplete", "reason": str(error)}
+
+
+def verify_baselines_receipt(destination, seal, run_id, expected):
+    if sha(destination / "receipt.json") != expected:
+        raise Invalid("Harbor acceptance differs from the trusted receipt")
+    result = read(destination / "receipt.json")
+    binding = subject(seal, run_id)
+    if (result.get("producer") != "harbor_engineering_acceptance_v2" or result.get("subject") != binding
+            or result.get("status") != "passed" or set(result["trials"]) != {"oracle", "nop"}
+            or result["lint_sha256"] != sha(destination / "lint.json") or read(destination / "lint.json") != []):
+        raise Invalid("Harbor acceptance has no trusted proof for this frozen run")
+    for agent, reward in (("oracle", 1), ("nop", 0)):
+        row = result["trials"][agent]
+        from .integrity import path_key
+        path = destination / "jobs" / agent / path_key(row["trial_result"])
+        real_directory(path.parent)
+        if (path.relative_to(destination / "jobs" / agent).as_posix() != row["trial"] + "/result.json"
+                or sha(path) != row["trial_result_sha256"]):
+            raise Invalid("Harbor native trial result changed")
+        raw = read(path)
+        job = destination / "jobs" / agent
+        if (sha(job / "config.json") != row["native_job_config_sha256"]
+                or sha(job / "result.json") != row["native_job_result_sha256"]):
+            raise Invalid("Harbor native job changed")
+        native_job_config(read(job / "config.json"), job_name=agent, agent=agent,
+                          task_path=raw["task_id"]["path"], kwargs={})
+        native_job_result(read(job / "result.json"), raw)
+        summary = native_summary(raw, agent)
+        if (raw.get("trial_name") != row["trial"] or raw.get("id") != row["trial_id"]
+                or raw.get("task_checksum") != row["task_checksum"] or raw.get("task_name") != row["task_name"]
+                or summary["reward"] != reward or any(row[key] != value for key, value in summary.items())):
+            raise Invalid("Harbor acceptance summary does not agree with its raw trial")
+        attempt = attempt_subject(seal, run_id, agent, "baselines/" + agent, engine_id=result["docker_engine_id"])
+        engineering = check_trial_engineering(destination, agent, row["engine_observation"], attempt,
+                                              row["trial"], from_seal(seal))
+        if engineering["status"] != "passed" or engineering != row["engineering"]:
+            raise Invalid("Harbor acceptance did not pass independent engineering policy")
+    oracle = destination / "jobs/oracle" / result["trials"]["oracle"]["trial"] / "artifacts/output"
+    verify(oracle, result["oracle_output"], cap=OUTPUT_CAP)
+    return VerifiedEvidence("runtime_reproduction", "passed", expected, binding)
 
 
 def require_engine(expected):
@@ -174,12 +369,13 @@ def require_engine(expected):
     return engine
 
 
-def baselines(run, runtime, destination, *, engine_id):
+def baselines(run, runtime, destination, *, engine_id, run_id=None):
     task, seal = check_seal(run)
     require_engine(engine_id)
     executable = harbor_cli(runtime)
     task_source = task_receipt(executable, task)
     profile = from_seal(seal)
+    run_id = run_id or run.name
     destination.mkdir(mode=0o700)
     with verifier_serial(runtime):
         tmp = destination / "lint-tmp"
@@ -190,14 +386,23 @@ def baselines(run, runtime, destination, *, engine_id):
             raise Invalid("Harbor ALL lint reported findings")
         results = {}
         for name, expected in (("oracle", 1), ("nop", 0)):
-            observations = run_trial(executable, task, destination, name, name,
-                                     public=profile.harbor_network == "public")
+            attempt = attempt_subject(seal, run_id, name, "baselines/" + name, engine_id=engine_id)
+            observations = run_trial(executable, task, destination, name, name, attempt_subject=attempt)
             results[name] = trial_result(destination / "jobs" / name, expected, agent=name,
                                          task=task, task_source=task_source)
             results[name]["engine_observation"] = observations
+            gate = check_trial_engineering(destination, name, observations, attempt, results[name]["trial"], profile)
+            results[name]["engineering"] = gate
+            if gate["status"] != "passed":
+                write(destination / "receipt.json", {"status": gate["status"], "trials": results,
+                      "remaining_phases": {"nop": "not_run", "frozen_output_ingest": "not_run"} if name == "oracle"
+                      else {"frozen_output_ingest": "not_run"},
+                      "producer": "harbor_engineering_acceptance_v2", "subject": subject(seal, run_id)})
+                raise Invalid(f"Harbor {name} engineering {gate['status']}: {gate['reason']}")
     check_seal(run)
     oracle = destination / "jobs/oracle" / results["oracle"]["trial"] / "artifacts/output"
-    result = {"status": "passed", "task_identity": seal["task_identity"], "harbor": "0.28.0",
+    result = {"status": "passed", "producer": "harbor_engineering_acceptance_v2",
+              "subject": subject(seal, run_id), "task_identity": seal["task_identity"], "harbor": "0.28.0",
               "profile": from_seal(seal).receipt(), "source": seal.get("source"),
               "docker_engine_id": engine_id, "lint_sha256": sha(destination / "lint.json"), "trials": results,
               "oracle_output": inventory(oracle, cap=OUTPUT_CAP)}
@@ -210,7 +415,7 @@ def bytes_only(entries):
             for key, row in sorted(entries.items()) if row["type"] == "file"]
 
 
-def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id, origin=None):
+def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id, origin=None, run_id=None):
     task, seal = check_seal(run)
     require_engine(engine_id)
     executable = harbor_cli(runtime)
@@ -221,10 +426,12 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     shutil.copytree(output, stage)
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
+    attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind,
+                              output=identity(entries), engine_id=engine_id)
     with verifier_serial(runtime):
         observation = run_trial(executable, task, destination, INGEST_SELECTOR, "submission",
                                 ("--ak", f"submission_dir={stage}"),
-                                public=from_seal(seal).harbor_network == "public")
+                                attempt_subject=attempt)
     result = trial_result(destination / "jobs/submission", expected, agent=INGEST_SELECTOR,
                           task=task, task_source=task_source, submission=stage)
     observed = destination / "jobs/submission" / result["trial"]
@@ -239,5 +446,9 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
                   source=seal.get("source"), profile=from_seal(seal).receipt())
     if origin is not None:
         result["origin"] = origin
+    gate = check_trial_engineering(destination, "submission", observation, attempt, result["trial"], from_seal(seal))
+    result.update(status=gate["status"], engineering=gate, subject=attempt, producer="harbor_output_ingest_v2")
     write(destination / "receipt.json", result)
+    if gate["status"] != "passed":
+        raise Invalid(f"Harbor ingest engineering {gate['status']}: {gate['reason']}")
     return result

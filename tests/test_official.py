@@ -54,11 +54,11 @@ class GateTests(unittest.TestCase):
             for extra, err, code in (("\nFAIL non-author finding", "", 1), ("", "tool error", 1), ("", "", 0),
                                      ("\nWARN missing dependency; skipping", "", 1)):
                 self.assertEqual(official.classify_command(script, code, stdout + extra, err, path, True), "failed")
-        state = operational_readiness(technical="passed_with_author_draft", evidence="a"*64, public_risk="b"*64)
+        state = operational_readiness()
         self.assertFalse(state["benchmark_admission"])
         self.assertFalse(state["example_science_ready"])
         self.assertFalse(state["official_release_ready"])
-        self.assertEqual(state["axes"]["scientific_validity"]["reason"], "blocked_public_label_recovery")
+        self.assertEqual(state["axes"]["scientific_validity"]["reason"], "pending_public_mapping_applicability")
         with self.assertRaises(Invalid):
             validate({**state, "submission_ready": True})
 
@@ -121,9 +121,9 @@ class HarborObserverTests(unittest.TestCase):
         def event(action, container="id", moment=1, **attrs):
             return {"Action": action, "timeNano": moment,
                     "Actor": {"ID": container, "Attributes": {"execID": "exec", **attrs}}}
-        start = event("exec_start: /tests/test.sh", moment=2)
+        start = event("exec_start: bash -c (/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1", moment=2)
         end = event("exec_die", moment=3, exitCode="0")
-        begin = event("exec_create: /tests/test.sh")
+        begin = event("exec_create: bash -c (/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1")
         self.assertEqual(verifier_exec([start, end]), [])
         self.assertEqual(verifier_exec([begin, start, event("exec_die", "other", moment=3, exitCode="0")]), [])
         self.assertEqual(verifier_exec([begin, start, end])[0]["exit_code"], 0)

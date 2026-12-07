@@ -7,7 +7,7 @@ import stat
 from .integrity import HASH, Invalid, identity, inventory, path_key, read, real_directory, sha, validate, verify, write
 from .official import official_task
 from .profiles import OFFICIAL, from_seal
-from .readiness import operational_readiness, validate as validate_readiness
+from .readiness import VerifiedEvidence, operational_readiness, subject, validate as validate_readiness
 from .task_modes import task_modes
 
 EXPORT = "export-manifest.json"
@@ -20,7 +20,7 @@ RAW_COMPONENTS = ("prepare.json", "prepare.log", "scientific-controls", "scienti
                   "scientific-equivalence", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
                   "acceptance", "oracle-replay", "public", "judge", "score", "score-attempts",
                   "roles", "plan", "phase-status", "state.json", "config.json", "archive.json",
-                  "revisions")
+                  "revisions", "official-validation", "public-boundary-fixture")
 
 
 def safe_target(output, run):
@@ -87,10 +87,12 @@ def export_task(run, output, state=None):
     roots(stage, seal)
     if relative.parts[0] == "tasks":
         taxonomy_permissions(output, stage, prepare=True)
-    validate_export_record = {"schema": 1, "kind": "local_frozen_task_export",
+    run_id = state.get("id", run.name) if state else run.name
+    validate_export_record = {"schema": 2, "kind": "local_frozen_task_export",
+                              "subject": subject(seal, run_id),
                               "task_path": relative.as_posix(), "seal": seal, "data": data_binding(seal),
                               "task_runtime_mode_policy": TASK_MODE_POLICY if relative.parts[0] == "tasks" else None,
-                              "readiness": operational_readiness(scope="official" if relative.parts[0] == "tasks" else "legacy")}
+                              "readiness": operational_readiness(seal=seal, task=stage)}
     write(output / EXPORT, validate_export_record)
     return {"status": "exported", "task_root": str(stage), "manifest_sha256": sha(output / EXPORT),
             "task_identity": seal["task_identity"], "profile": from_seal(seal).receipt()}
@@ -107,7 +109,7 @@ def verify_export(task):
             break
     else:
         raise Invalid("task root has no sealed project export manifest")
-    if (set(payload) != {"schema", "kind", "task_path", "seal", "data", "readiness", "task_runtime_mode_policy"} or payload["schema"] != 1
+    if (set(payload) != {"schema", "kind", "task_path", "seal", "data", "readiness", "task_runtime_mode_policy", "subject"} or payload["schema"] != 2
             or payload["kind"] != "local_frozen_task_export"):
         raise Invalid("malformed sealed task export")
     seal = payload["seal"]
@@ -123,7 +125,9 @@ def verify_export(task):
         taxonomy_permissions(root, task)
     if payload["data"] != data_binding(seal):
         raise Invalid("exported data differs from sealed data binding")
-    validate_readiness(payload["readiness"])
+    if payload["subject"] != subject(seal, payload["subject"]["run_id"]):
+        raise Invalid("export receipt does not bind the actual sealed task")
+    validate_readiness(payload["readiness"], expected=operational_readiness(seal=seal, task=task))
     return payload, relative
 
 
@@ -220,10 +224,11 @@ def deliver(run, state, output):
                          "origin": origin, "source_sha256": value.get("sha256") if origin else None,
                          "format": kind, "producer": producer, "native_or_derived": lineage,
                          "profile": profile.name, "task_identity": seal["task_identity"], "run_id": run_id}
+    readiness = archive_readiness(raw, destination / relative, seal, run_id)
     record = {"schema": 1, "kind": "complete_private_delivery", "run_id": run_id, "outcome": outcome,
               "task_path": relative.as_posix(), "seal_path": (raw / "seal.json").relative_to(destination).as_posix(),
               "task_identity": seal["task_identity"], "profile": profile.receipt(), "members": members,
-              "source": seal.get("source"), "data": data_binding(seal), "readiness": operational_readiness()}
+              "source": seal.get("source"), "data": data_binding(seal), "readiness": readiness}
     write(destination / ARCHIVE, record)
     digest = sha(destination / ARCHIVE)
     verify_archive(destination, digest)
@@ -294,6 +299,42 @@ def verify_archive(root, expected):
                 (expected_kind, expected_producer, expected_lineage)
                 or entry["source_sha256"] != (observed_row.get("sha256") if origin else None)):
             raise Invalid(f"archive original provenance mismatch at {name}")
-    validate_readiness(record["readiness"])
-    return {"status": "passed", "manifest_sha256": expected, "task_identity": seal["task_identity"],
-            "outcome": record["outcome"], "members": len(members)}
+    raw = root / record["seal_path"]
+    raw = raw.parent
+    validate_readiness(record["readiness"], expected=archive_readiness(raw, task_path, seal, run_id))
+    readiness = archive_readiness(raw, task_path, seal, run_id, verified_archive=expected)
+    return {"status": "passed", "readiness": readiness, "manifest_sha256": expected, "task_identity": seal["task_identity"],
+            "outcome": record["outcome"], "members": len(members), "subject": subject(seal, run_id)}
+
+
+def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
+    from .official import verify_official_receipt
+    from .acceptance import verify_baselines_receipt
+
+    collected = []
+    state_path = raw / "state.json"
+    binding = subject(seal, run_id)
+    if state_path.is_file():
+        state = read(state_path)
+        if state.get("id") != run_id or state.get("task_identity") != seal["task_identity"]:
+            raise Invalid("archived run state does not match the task")
+        recorded = state.get("official_validation")
+        if recorded:
+            path = raw / "official-validation" / path_key(recorded["attempt"]) / "checks"
+            collected.append(verify_official_receipt(path, seal, task, run_id, recorded["sha256"]))
+        acceptance = (state.get("proof") or {}).get("acceptance")
+        if acceptance and seal.get("profile", {}).get("definition", {}).get("name") == OFFICIAL:
+            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id,
+                                                      acceptance["receipt.json"]["sha256"]))
+        public_gate = state.get("public_boundary_fixture")
+        if public_gate:
+            from .judge.public_fixture import verify_public_fixture
+
+            location = raw / "public-boundary-fixture" / path_key(public_gate["attempt"])
+            build = read(raw / "build/receipt.json")
+            if (state.get("proof") or {}).get("build", {}).get("receipt.json", {}).get("sha256") != sha(raw / "build/receipt.json"):
+                raise Invalid("archived image receipt does not match the run proof")
+            collected.append(verify_public_fixture(location, seal, run_id, public_gate["sha256"], build))
+    if verified_archive:
+        collected.append(VerifiedEvidence("archive_integrity", "passed", verified_archive, binding))
+    return operational_readiness(seal=seal, task=task, run_id=run_id, evidence=collected)

@@ -46,6 +46,48 @@ def orca_dispatch(run, state, args):
             "requested": expected, "effective": effective, "actual_turn_context": "unknown"}
 
 
+def validate_official(run, state, runtime):
+    from .delivery import export_task
+    from .official import VENDOR, check_official, verify_official_receipt
+
+    require(state, "task_frozen", "image_audited")
+    task, seal, _ = frozen(run, state)
+    if from_seal(seal).name != OFFICIAL:
+        raise Invalid("official validation requires an official-profile task")
+    root = run / "official-validation"
+    root.mkdir(mode=0o700, exist_ok=True)
+    attempt = root / f"{len(list(root.iterdir())) + 1:04d}"
+    attempt.mkdir(mode=0o700)
+    # An independently stored controller digest remains in state, not in the evidence being checked.
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir=run.parent) as scratch:
+        exported = export_task(run, Path(scratch) / "export", state)
+        result = check_official(Path(exported["task_root"]), VENDOR, attempt / "checks", runtime)
+    evidence = attempt / "checks"
+    checksum = sha(evidence / "RESULT.json")
+    verify_official_receipt(evidence, seal, task, state["id"], checksum)
+    state["official_validation"] = {"attempt": attempt.name, "sha256": checksum}
+    write(run / "state.json", state)
+    return {**result, "official_receipt_sha256": checksum}
+
+
+def require_official(run, state, task, seal):
+    from .integrity import path_key
+    from .official import verify_official_receipt
+
+    if from_seal(seal).name != OFFICIAL:
+        return
+    proof = state.get("official_validation")
+    if not proof or "/" in path_key(proof["attempt"]):
+        raise Blocked("Run workflow validate-official for this frozen task before acceptance")
+    root = run / "official-validation" / proof["attempt"] / "checks"
+    recorded = verify_official_receipt(root, seal, task, state["id"], proof["sha256"])
+    if recorded.status not in {"passed", "passed_with_author_draft"}:
+        raise Blocked("Official validation has a non-author failure")
+    return recorded
+
+
 def build_accept_export(run, state, command, runtime):
     states = {"build": "task_frozen", "accept": "image_audited", "public-export": "accepted"}
     require(state, states[command])
@@ -55,11 +97,19 @@ def build_accept_export(run, state, command, runtime):
         proof["build"] = inventory(run / "build")
         move(run, state, "image_audited", proof=proof)
     elif command == "accept":
+        require_official(run, state, task, seal)
         build = verified_build(task, seal, run / "build")
-        result = baselines(run, runtime, run / "acceptance", engine_id=build["docker_engine_id"])
+        result = baselines(run, runtime, run / "acceptance", engine_id=build["docker_engine_id"], run_id=state["id"])
+        if result.get("status") != "passed":
+            raise Invalid("Harbor did not pass the engineering gate")
         proof["acceptance"] = inventory(run / "acceptance")
         move(run, state, "accepted", proof=proof)
     else:
+        if from_seal(seal).name == OFFICIAL:
+            from .acceptance import verify_baselines_receipt
+
+            require_official(run, state, task, seal)
+            verify_baselines_receipt(run / "acceptance", seal, state["id"], proof["acceptance"]["receipt.json"]["sha256"])
         public = run / "public"
         public.mkdir(mode=0o700)
         shutil.copytree(task / "environment/public", public / "input-tree")
@@ -76,18 +126,52 @@ def build_accept_export(run, state, command, runtime):
     return result
 
 
+def public_fixture(run, state):
+    from .judge.public_fixture import exercise, verify_public_fixture
+
+    require(state, "public_exported")
+    task, seal, _ = frozen(run, state)
+    require_official(run, state, task, seal)
+    build = verified_build(task, seal, run / "build")
+    if docker_ready() != build["docker_engine_id"]:
+        raise Blocked("Public fixture needs the same audited local engine")
+    root = run / "public-boundary-fixture"
+    root.mkdir(mode=0o700, exist_ok=True)
+    destination = root / f"{len(list(root.iterdir())) + 1:04d}"
+    result = exercise(run / "public/input-tree", seal, build, state["id"], destination)
+    digest = sha(destination / "RESULT.json")
+    verify_public_fixture(destination, seal, state["id"], digest, build)
+    state["public_boundary_fixture"] = {"attempt": destination.name, "sha256": digest}
+    write(run / "state.json", state)
+    return {**result, "receipt_sha256": digest}
+
+
 def judge(run, state, runtime, auth_file):
     require(state, "public_exported")
     task, seal, proof = frozen(run, state)
-    if from_seal(seal).name == OFFICIAL:
-        raise Blocked("Formal public Judge requires verified public-only egress and private-network isolation")
+    official = from_seal(seal).name == OFFICIAL
+    gate = state.get("public_boundary_fixture")
+    if official and not gate:
+        raise Blocked("Formal public Judge requires a controller-bound workflow fixture-public pass")
     engine_id = docker_ready()
     build = verified_build(task, seal, run / "build")
     if engine_id != build["docker_engine_id"]:
         raise Invalid("Judge CLI context differs from the audited Docker engine")
+    authorized = None
+    if official:
+        from .integrity import path_key
+        from .judge.public_fixture import verify_public_fixture
+
+        require_official(run, state, task, seal)
+        step = path_key(gate["attempt"])
+        if "/" in step:
+            raise Invalid("public fixture attempt must be local to this run")
+        authorized = verify_public_fixture(run / "public-boundary-fixture" / step, seal, state["id"],
+                                           gate["sha256"], build)
     args = SimpleNamespace(public_dir=run / "public/input-tree", instruction=run / "public/instruction.md",
                            destination=run / "judge", codex_bin=component_codex(runtime),
-                           auth_file=auth_file, build=build, seal=seal, effort="high")
+                           auth_file=auth_file, build=build, seal=seal, effort="high", public_authorization=authorized,
+                           run_id=state.get("id"))
     from .judge.local_judge import run as controller_run
 
     def interrupted(_signum, _frame):
@@ -159,8 +243,9 @@ def score(run, state, runtime):
     write(receipt, record)
     move(run, state, "scoring", score_attempt={"number": number, "receipt_sha256": sha(receipt)})
     try:
+        scoped = {"run_id": state["id"]} if from_seal(attempt).name == OFFICIAL else {}
         result = ingest(run, runtime, base / "harbor", run / "judge/submission/output",
-                        kind="independent_judge_score", engine_id=build["docker_engine_id"])
+                        kind="independent_judge_score", engine_id=build["docker_engine_id"], **scoped)
         _, _, _, current = scoring_input(run, state)
         if (current != subject or result["output_identity"] != subject["output_identity"]
                 or result["task_identity"] != subject["task_identity"]

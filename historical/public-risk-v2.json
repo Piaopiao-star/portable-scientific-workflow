@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "producer": "portable_748_frozen_public_label_audit",
+  "source_evidence_sha256": "71e2e31d59973a27b6216ecaffb833fa0b4361a41175b5f7c3d31d12661e9538",
+  "data_lock_sha256": "552fa950a0432b10d7c00840eff1ef65b90cbb9213259c71b31bc70b17216a28",
+  "public_identity": "c6e2a1629e8fefad057ca8bb778fc6399872db8f6c31587704183b7dba2ecf78",
+  "label_object_sha256": "b5d81f0e61810bb74d8a02495eda8f84e0eb9335211dcdd03513d747036e5ca9",
+  "query_position_object_sha256": [
+    "c1ce0eafc855982bb2a9773f147ce6c5aef68dfd06600caa8a7e7a0e6f7cc5e8",
+    "bc8738299011382ad81a35d81c5bcb1546b17b5c10a5a6411baf9bc1f58acca7",
+    "2c857eeddd96898d5d17bd066ee9f55fb8f0c7c7758cb8c26f71dc95d60024ff",
+    "2b655c9ead1fa5686ef9a49ab8452d56cd849dc1d15779b215e4f9726ebe55c0"
+  ],
+  "transform_family": "HumanPilot four query sections with centered isotropic coordinates and opaque identifiers",
+  "reason": "blocked_public_label_recovery",
+  "status": "blocked",
+  "new_formal_judge": false,
+  "profile": "official-tbs-62f1ce92",
+  "source_tree_sha256": "2089c88fbcd867898c873e3d5385d88c412b14d662f176e9a3dfc2f91026db5f",
+  "task_identity": "fbca4bef93a6231bc9e1c25185a13fc4b19043dc400601a3e44c822bc74583a1",
+  "task_seal_sha256": "d3863be3a8adedc8a65c4c32d580f92a8922c1a270b9767b560ae791ce044c22",
+  "predicted_spots": 14364,
+  "scored_spots": 14243,
+  "matched_scored_spots": 14243,
+  "aggregate": {
+    "A": 1.0,
+    "F": 1.0,
+    "F_min": 1.0,
+    "Q": 1.0
+  },
+  "score_receipt_sha256": "2a624f8f734480e0a115d9e83ea8d382d9ead08d0e4a25fe80eed03b3ad31acb",
+  "predict_freeze_sha256": "8f1d95b67466dc566414459c54a71873d711e7ee8b8df3a264e765fcb8a8d8dd",
+  "isolated_prediction_receipt_sha256": "13723e88622030c43bd04ff9e7162a8d7da1618a0d29e997e97515d3585d8134"
+}

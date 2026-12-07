@@ -1,84 +1,119 @@
-"""Mac-only root staging probe. The effective reader is UID/GID 1000."""
+"""Mac cross-owner inspection of actual sealed learner, solution and verifier files."""
 import json
+from pathlib import Path
 import re
+import shutil
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from portable.delivery import deliver, export_task, verify_archive, verify_export
 from portable.images import LABEL, docker
-from portable.integrity import Invalid, write
+from portable.integrity import Invalid, identity, inventory, read, sha, verify, write
 from portable.task_modes import task_modes
+from portable.workflow import check_seal
 
 PROBE = r"""
-import json, os, shutil, subprocess, sys
+import hashlib, json, os, shutil, stat, subprocess, sys
 from pathlib import Path
+
+manifest = json.loads(sys.argv[1])
+paths = manifest["entries"]
 
 def learner_identity():
     os.setgroups([1000])
     os.setgid(1000)
     os.setuid(1000)
 
-def enforce(path):
-    code = ("from pathlib import Path; import os,sys; root=Path(sys.argv[1]); "
-            "assert os.getuid()==os.getgid()==1000; "
-            "assert os.access(root/'data',os.X_OK); "
-            "assert os.access(root/'solve.sh',os.R_OK|os.X_OK); "
-            "assert os.access(root/'test.sh',os.R_OK|os.X_OK); "
-            "assert all(os.access(p,os.R_OK|os.X_OK if p.is_dir() else os.R_OK) for p in (root/'data').rglob('*')); "
-            "assert (root/'data/input/manifest.json').open('rb').read(1); "
-            "from subprocess import run; "
-            "assert all(run([str(root/name)],check=False).returncode==0 for name in ('solve.sh','test.sh')); "
-            "print(os.getuid(),os.getgid())")
-    return subprocess.run([sys.executable, "-I", "-c", code, str(path)], preexec_fn=learner_identity,
-                          capture_output=True, text=True)
+CHECK = '''
+import hashlib, os, shutil, stat, subprocess, sys
+from pathlib import Path
+import json
+entries, root, entry = json.loads(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+assert os.getuid() == os.getgid() == 1000 and os.getgroups() == [1000]
+assert root.stat().st_uid == 0 and os.access(root, os.R_OK | os.X_OK)
+for name,row in entries.items():
+    p = root / name
+    mode = 0o755 if row["type"] == "directory" or row.get("executable") else 0o644
+    assert p.stat().st_uid == 0 and stat.S_IMODE(p.stat().st_mode) == mode
+    if row["type"] == "directory":
+        assert os.access(p, os.R_OK | os.X_OK)
+    else:
+        with p.open("rb") as f:
+            assert hashlib.file_digest(f,"sha256").hexdigest() == row["sha256"]
+        if row.get("executable"):
+            assert os.access(p, os.R_OK | os.X_OK)
+assert shutil.which("python3") and shutil.which("bash")
+if entry:
+    script = root / entry
+    assert script.open("rb").readline().startswith(b"#!")
+    subprocess.run(["bash", "-n", str(script)], check=True)
+'''
+def enforce(root):
+    return subprocess.run([sys.executable, "-I", "-c", CHECK, json.dumps(paths), str(root), manifest["entry"]],
+                          preexec_fn=learner_identity, capture_output=True, text=True, timeout=90)
 
 results = []
 for mask in (0o022, 0o027, 0o077):
     os.umask(mask)
     stage = Path("/stage") / oct(mask)
-    stage.mkdir()
-    stage.chmod(0o755)
-    shutil.copytree(Path("/visible"), stage / "data")
-    for filename in ("solve.sh", "test.sh"):
-        path = stage / filename
-        path.write_text("#!/bin/sh\nexit 0\n")
-        path.chmod(0o755)
-    assert stage.stat().st_uid == 0
+    shutil.copytree("/visible", stage)
     good = enforce(stage)
     assert good.returncode == 0, good.stderr
     negative = []
-    for path, mode in (("data/input/manifest.json",0o640),("solve.sh",0o750),("data",0o750)):
+    for path, mode in manifest["negative"]:
         target = stage / path
-        original = target.stat().st_mode & 0o777
+        original = stat.S_IMODE(target.stat().st_mode)
         target.chmod(mode)
         denied = enforce(stage)
         target.chmod(original)
         assert denied.returncode != 0
         negative.append({"path":path,"mode":oct(mode),"exit":denied.returncode})
-    results.append({"staging_uid":stage.stat().st_uid,"effective_reader":good.stdout.strip(),
-                    "umask":oct(mask),"negative_controls":negative})
+    results.append({"stage_uid":stage.stat().st_uid,"reader_uid":1000,"reader_gid":1000,
+                    "umask":oct(mask),"files_checked":len(paths),"negative_controls":negative})
     shutil.rmtree(stage)
 print(json.dumps(results))
 """
 
 
-def root_stage(task, destination, build):
-    task_modes(task)
+def make_view(task, destination, role):
+    destination.mkdir(mode=0o755)
+    destination.chmod(0o755)
+    if role == "learner":
+        shutil.copytree(task / "environment/public", destination / "public")
+        shutil.copy2(task / "instruction.md", destination / "instruction.md")
+        entry, anchor, intermediate = "", "instruction.md", "public"
+    else:
+        folder, basename = ("solution", "solve.sh") if role == "reference" else ("tests", "test.sh")
+        shutil.copytree(task / folder, destination / folder)
+        if role == "reference":
+            shutil.copytree(task / "environment/public", destination / "public")
+        entry, intermediate = f"{folder}/{basename}", folder
+        # Every actual entry has a separate non-entry control with original bytes.
+        shutil.copy2(task / "task.toml", destination / "task.toml")
+        anchor = "task.toml"
+    entries = inventory(destination)
+    negative = [(anchor, 0o640), (intermediate, 0o750)]
+    if entry:
+        negative.append((entry, 0o750))
+    return {"entries": entries, "entry": entry, "negative": negative}
+
+
+def inspect_view(source, destination, build, view):
     destination.mkdir(mode=0o700)
     token = "modes-" + uuid4().hex
     label = LABEL + "=" + token
-    source = task / "environment/public"
     if any(ch in str(source) for ch in ",\r\n"):
         raise Invalid("cannot bind a noncanonical fixture path")
     argv = ["run", "--name", "portable-" + token, "--label", label, "--pull", "never", "--platform", "linux/arm64",
             "--network", "none", "--read-only", "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID",
             "--cap-add", "SETGID", "--cpus", "2", "--memory", "2g", "--memory-swap", "2g",
             "--mount", f"type=bind,src={source},dst=/visible,readonly", "--tmpfs", "/stage:rw,nosuid,nodev,mode=0755",
-            "--entrypoint", "/usr/local/bin/python3", build["image_id"], "-I", "-c", PROBE]
+            "--entrypoint", "/usr/local/bin/python3", build["image_id"], "-I", "-c", PROBE, json.dumps(view)]
     try:
         result = docker(*argv, text=True, capture_output=True)
-        rows = json.loads(result.stdout)
-        write(destination / "RESULT.json", {"status": "passed", "argv": argv, "results": rows,
-              "profile": build["profile"], "image_id": build["image_id"], "solver_root": False,
-              "scope": "same-run public tree and synthetic entrypoints in a trusted mode fixture"})
+        write(destination / "RESULT.json", {"scope": "actual entry bytes, interpreter and syntax; no scientific execution",
+              "results": json.loads(result.stdout), "view_sha256": identity(view), "image_id": build["image_id"],
+              "entry_sha256": view["entries"][view["entry"]]["sha256"] if view["entry"] else None})
     finally:
         ids = docker("ps", "-aq", "--no-trunc", "--filter", "label=" + label,
                      capture_output=True, text=True).stdout.split()
@@ -91,4 +126,34 @@ def root_stage(task, destination, build):
         write(destination / "cleanup.json", {"removed_ids": ids, "residual_ids": residual})
         if residual:
             raise Invalid("mode fixture container cleanup is incomplete")
-    return rows
+
+
+def root_stage(task, destination, build):
+    run = task.parent.parent
+    frozen, seal = check_seal(run)
+    if frozen != task or build["task_identity"] != seal["task_identity"]:
+        raise Invalid("mode fixture requires the actual frozen task behind this audited build")
+    destination.mkdir(mode=0o700)
+    with TemporaryDirectory(dir=run.parent, prefix=".portable-mode-") as temporary:
+        root = Path(temporary)
+        exported = export_task(run, root / "export")
+        export_view = Path(exported["task_root"])
+        if sha(root / "export/export-manifest.json") != exported["manifest_sha256"]:
+            raise Invalid("export differs from the controller-issued external digest")
+        verify_export(export_view)
+        packaged = deliver(run, None, root / "archive")
+        digest = packaged["manifest_sha256"]
+        verify_archive(root / "archive", digest)
+        recovered = root / "archive" / read(root / "archive/archive-manifest.json")["task_path"]
+        for view_name, source in (("frozen", task), ("export", export_view), ("archive", recovered)):
+            verify(source, seal["task"])
+            task_modes(source, seal["task"])
+            for role in ("learner", "reference", "verifier"):
+                view = root / (view_name + "-" + role)
+                manifest = make_view(source, view, role)
+                inspect_view(view, destination / view.name, build, manifest)
+        result = {"status": "passed", "task_identity": seal["task_identity"], "source": seal["source"],
+                  "export_manifest_sha256": exported["manifest_sha256"], "archive_manifest_sha256": digest,
+                  "actual_science_entry_execution": "separate native Harbor Oracle/verifier observations required"}
+        write(destination / "RESULT.json", result)
+        return result

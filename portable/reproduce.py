@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from .acceptance import baselines, ingest, trial_result
+from .acceptance import baselines, ingest, trial_result, verify_baselines_receipt
 from .images import ROOT, docker_ready, fresh_build, verified_build
 from .integrity import Invalid, identity, inventory, read, real_directory, sha, verify, write
 from .runtime import component_codex, component_python, download_spatial
@@ -95,6 +95,10 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     build = verified_build(task, seal, run / "build")
     if build.get("docker_engine_id") != engine_id:
         raise Invalid("current Docker engine differs from the audited build receipt")
+    if phase == "public-boundary-fixture":
+        from .judge.public_fixture import exercise
+
+        return exercise(task / "environment/public", seal, build, run.name, run / "public-boundary-fixture")
     if phase == "fixture":
         interpreter = component_python(runtime)
         subprocess.run([str(interpreter), "-B", "-m", "portable.judge.fixture", str(run / "fixture"),
@@ -135,9 +139,8 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     job = run / "acceptance/jobs/oracle"
     oracle = trial_result(job, 1, agent="oracle", task=task,
                           task_source={"name": recorded["task_name"], "checksum": recorded["task_checksum"]})
-    engine_observation = recorded.get("engine_observation")
-    if (engine_observation != {"observer_sha256": sha(run / "acceptance/oracle-runtime/observer.json")}
-            or oracle != {key: value for key, value in recorded.items() if key != "engine_observation"}):
+    verify_baselines_receipt(run / "acceptance", seal, run.name, sha(baseline_receipt))
+    if oracle != {key: value for key, value in recorded.items() if key not in {"engine_observation", "engineering"}}:
         raise Invalid("Oracle official result changed before ingest")
     output = job / oracle["trial"] / "artifacts/output"
     verify(output, proof["oracle_output"])
