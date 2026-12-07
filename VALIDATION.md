@@ -1,19 +1,18 @@
-# 阶段 B 修复候选验证范围
+# v0.2.0 验证范围
 
-| 检查 | lab-dev Linux x86_64 结果 |
+发布候选绑定干净 Git 树、SHA256 源清单、tar 以及对应的执行记录。source 检查验证公开当前源码、历史 12 份固定科学/控制契约和 29 源对象锁。历史 2,255 项是原项目历史快照统计。原基线、旧 Mac 工程验收和新 profile 使用各自 task identity 与回执。
+
+| 范围 | 状态或验收条件 |
 |---|---|
-| 来源口径 | 阶段 A 的历史接收记录报告核验 2,255 个源快照文件。这次 source check 比对 12 个冻结契约文件与各自原始摘要，记录该集合的摘要，并对当前 allowlist 记录实际文件数和树摘要。 |
-| Harbor 结果 gate | 对照官方 0.28.0 wheel 的 `TrialResult`、`StepResult` 和 `Task.checksum`。合成 Oracle、Nop、ingest 正对照通过，历史成功样例仅重定位机器路径后也符合解析器字段；缺失/false validity、错误时间/agent/来源、trial/step exception、NaN、Inf、布尔和非法范围被拒绝。 [Harbor 0.28.0](https://pypi.org/project/harbor/0.28.0/) |
-| Reviewer 准入 | 按固定 Codex 协议检查根线程和唯一完整 turn。合成控制拒绝复用 Judge、Lead、Builder、Reviewer 线程、fork 与继承历史、重复 turn、修改产物或原始回执。fresh 正对照只生成临时测试归档。 [Codex 0.174.0 协议](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/protocol/src/protocol.rs) |
-| 同一 Judge 重试 | 合成首次评分失败、第二次成功，保留旧编号目录和原 Judge/输出清单，控制器调用数为 0。篡改任务、公开树、镜像回执、Judge 或输出时拒绝。 |
-| 启动器和 Docker endpoint | 所有入口通过默认、自定义、含空格路径测试，以及旧/缺失 Python 的前置错误测试。合成 Docker 探针拒绝 CLI 与 learner daemon ID 不同。 |
-| 回归 | 17 项源码测试。当前候选从独立 Git checkout 和解包树执行 source/release 检查。 |
-| 继承的科学证据 | 阶段 A 从原站核验 29/29 个对象，prepare 通过 23 项科学对照，且相同 profile/种子重建一致。固定 reference 用原 verifier 本地得到 reward=1。这次没有重跑科学准备、reference 或 verifier 计算。 |
-| 候选 Docker 阶段 | Linux 报 blocked。build、app-server/隔离 fixture、官方 Harbor ALL lint/Oracle/Nop 和 frozen-output-ingest 均待独立 Mac arm64 验收。 |
-| 正式 Judge / hard 审核 | 历史题唯一实际 Judge 的 reward=1，归类 easy。此次只运行合成 gate 测试，没有真实 Judge 或科学审核。 |
+| 官方结构 | 固定源原样运行 26 项检查及一项 repo rubric consistency。草稿仅允许六个作者 metadata 空值、任务作者镜像为空、README 履历缺失。命令 raw exit 1，完整官方通过 false |
+| 科学 provenance | 三组 donor 固定划分，查询仅一 donor 四切片。参考标注与科学门槛沿用历史，保留合法等价和错误反例。结构不同的 comparator 先冻结验证选择，查询只做一次 |
+| 科学 validity | 新公开查询输入可恢复公开标注，科学准入阻断。风险审计与 comparator 分开 |
+| 作者 / 人类编写 / 提案 / 官方 review | 作者草稿，人工声明未提供，官方提案与 review 未提交 |
+| 数据分发 | 原站锁支持本地准备，官方数据镜像与再分发未满足 |
+| 新 Docker / 正式模型 | 新 Mac 复验待独立排期。正式公网控制器隔离未验证；模型试验和官方 LLM 轨迹分析未运行 |
+| 官方 CI 兼容性 | `official_ci_compatibility=not_run` 和 `upstream_ci_resolution=docker_unpinned`。官方 hosted 分支的 0.24.0 与本项目 0.28.0 独立 |
+| 发布状态 | `submission_ready=false`，`official_release_ready=false`。工具私有交付与示例科学准入独立 |
 
-## Mac 复现
+Mac 由可信操作者在新根按 README 执行，串行使用已有本机 Docker 和锁定依赖。沿用基础层或按摘要核验的下载缓存需要记录。严禁用旧项目镜像、种子或验收目录冒充新运行。题目目录的新 canonical 模式须配合实际非 root 容器读/执行和遍历证据。新 verifier 原生侧车的离线行为、存活期 cgroup、临时路径及真实 exec 事件特别核验。Docker 虚拟机与 sidecar 的资源单列，Docker Desktop 的 storage 仍没有实时 quota 证明。观察缺失不产生科学失败。
 
-待独立复审后，在干净 Mac arm64 checkout 用 [README 的最短复现](README.md#最短复现) 逐条运行。候选目录下 `CANDIDATE.json` 的 `mac_validation_argv` 是精确参数数组。Mac 回交 bootstrap、四个 Docker 阶段、release check 的 JSON 与运行回执。Docker CLI context 和本机 learner socket 必须返回相同 daemon ID。Oracle replay 标签为 `oracle_output_reingest`。
-
-候选摘要包含独立 commit、Git 状态、源树 SHA256、源码归档 SHA256、明确 allowlist 与检查收据。阶段 A 的原候选和本次源码检查使用不同目录。归档前后对比路径、文件长度、模式与摘要。
+旧 c97 Mac 在 7,200 秒离线配置下完成工程复现并清理。曾有 24 份 Compose 临时配置写到运行根外。其 Harbor 基线 RAM 8/2 GiB，对应 RAM+swap 上限 16/4 GiB，实际 swap 用量未知。Oracle 底层 verifier exec 退出未知，原 Harbor 完成和 reward 保留。新版将三项证据分别收集。旧一次真实 Judge 的独立 reward=1、easy 和无 hard 审核结论不应用于新联网配置。

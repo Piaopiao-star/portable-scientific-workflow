@@ -1,22 +1,32 @@
 # 可移植科学工作流
 
-这个候选用一个可信控制器把数据和计划冻结、任务实现、Harbor 验收、独立求解、官方评分及科学审核连接起来。空间皮层分层示例来自已验收的真实项目。Mac arm64 是首个端到端复现目标。Linux x86_64 仅验证源码控制器和原站数据准备，Intel Mac 及其他平台尚无端到端证据。
+这个候选用一个可信控制器把数据和计划冻结、任务实现、Harbor 验收、独立求解、官方评分及科学审核连接起来。默认配置采用固定 Terminal-Bench Science 规范。空间皮层示例可用于工程复现，其公开标签恢复实证阻断了联网任务的科学准入。Mac arm64 是首个端到端复现目标。Linux x86_64 仅验证源码控制器和原站数据准备，Intel Mac 及其他平台尚无端到端证据。
 
 ## 最短复现
 
-从项目根运行下面的命令。需要 Git、POSIX shell、网络和可访问的本机 Docker Desktop。所有启动器在导入控制器前按下文选择 Python 3.12+。如果缺少引导解释器，脚本用 curl、shasum 和 tar 从官方锁安装私有 Python。Docker 引擎应为 Linux arm64、cgroup v2、启用默认 seccomp 和 containerd image store，VM 须向 Docker 提供至少 8 GiB 可用内存，且应保留额外的宿主与构建空间。需要容纳原始数据、至少两份任务树、镜像层与临时导出，磁盘空闲量视当前缓存而定。
+Mac arm64 需要 Git、shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码、官方静态检查及数据准备，四个 Docker 阶段各返回 exit 3。
 
 ```sh
 ./scripts/bootstrap --profile macos-arm64 --runtime-root .runtime
+export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 ./scripts/check --suite source --evidence evidence-local/source
-./scripts/reproduce --example spatial-domain --phase prepare --run-root runs/repro
+./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --phase prepare --run-root runs/repro
+./scripts/workflow export-task --run runs/repro --output runs/repro-export
+./scripts/check --suite official \
+  --task-root runs/repro-export/tasks/life-sciences/biology/spatial-domain \
+  --official-root vendor/terminal-bench-science --evidence evidence-local/official
 ./scripts/reproduce --example spatial-domain --phase build --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase fixture --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase baselines --run-root runs/repro
 ./scripts/reproduce --example spatial-domain --phase frozen-output-ingest --run-root runs/repro
+./scripts/reproduce --example spatial-domain --phase comparator --run-root runs/repro
+./scripts/reproduce --example spatial-domain --phase comparator-ingest --run-root runs/repro
+./scripts/workflow archive --run runs/repro --delivery-root runs/repro-delivery
 ./scripts/check --suite release --evidence evidence-local/release
-./scripts/package-release --version v0.1.0 --output dist
+./scripts/package-release --version v0.2.0 --output dist/candidate --repro-run-root runs/repro
 ```
+
+默认题目 profile 是 `official-tbs-62f1ce92`。旧离线题用 `--profile legacy-r2-7200-offline` 从全新 run 开始。已经封存的 run 拒绝不同 profile。Bootstrap 的参数选择宿主平台。官方草稿检查预期 exit 1，须核验 `RESULT.json` 显示 `user_author_draft`、`official_static_pass=false` 与 `technical_structure=passed_with_author_draft` 后才继续验收静态结构。其余失败留存原样输出并阻断。当前官方仓库、作者和发布状态在 [VALIDATION.md](VALIDATION.md)。
 
 `prepare` 下载并核验 29 个固定原站对象，生成公开输入、独立私有真值及可信任务封存，同时运行科学错误和合法等价控制。重复运行用新的 `--run-root`。可从私有路径传 `--seed-file` 固定 128 位十六进制种子。在同一锁和数值环境内，同一原站输入、种子重复生成相同内容。默认生成新种子并记录 commitment。新任务使用独立的 task identity，历史任务有自己的冻结摘要。
 
@@ -55,7 +65,7 @@ mkdir -p evidence-local
 ./scripts/workflow role-export --role Lead --run runs/new-domain
 ```
 
-配置包含领域名称、科学问题和独立 run 名。角色输入包在 `role-exports/`，`request.json` 绑定角色、版本、模型、时刻的输入清单、任务身份及产物文件名。读取包和 [ROLE-PROTOCOL.md](ROLE-PROTOCOL.md)，实际执行角色后通过 `role-import` 交回。Lead 和 Reviewer 固定 gpt-6-astra / ultra，Builder 和 Judge 固定 gpt-6.2-sol / high，provider 固定 openai。独立工程审计可单独记录，它不能替换 hard 科学 Reviewer。
+官方配置声明领域、field、subfield、slug、科学问题、单句描述、tags、专家时间估计及固定 upstream SHA。示例配置只是起点。角色输入包在 `role-exports/`，`request.json` 绑定角色、版本、模型、时刻的输入清单、任务身份及产物文件名。读取包和 [ROLE-PROTOCOL.md](ROLE-PROTOCOL.md)，实际执行角色后通过 `role-import` 交回。Lead 和 Reviewer 固定 gpt-6-astra / ultra，Builder 和 Judge 固定 gpt-6.2-sol / high，provider 固定 openai。独立工程审计可单独记录，它不能替换 hard 科学 Reviewer。
 
 | 角色 | 工作输入 | 要交回的科学产物 |
 |---|---|---|
@@ -81,7 +91,7 @@ Orca 可选，通过 `--orca-cli` 指定 CLI，未指定时读取 `ORCA_CLI_COMM
   --orca-from '<本机协调者 handle>'
 ```
 
-Builder 在自己的可信工作区编写标准 Harbor 任务。任务包含 `task.toml`、`instruction.md`、`environment/{Dockerfile,requirements.txt,public/}`、`solution/solve.sh` 及 `tests/test.sh`。使用按摘要固定且与项目镜像/profile 合约兼容的基础镜像和依赖锁。私有真值和中间数据置于可信区，learner 镜像构建上下文仅含 `environment` 的显式文件。导入 Builder 后再冻结并验收。
+Builder 在自己的可信工作区编写标准 Harbor 任务。任务放在 `draft/task/`，导出到 `tasks/<domain>/<field>/<slug>/`。核心五项是 `task.toml`、`instruction.md`、`environment/`、`solution/` 与 `tests/`，另有 README 和 `authoring/`。普通文件 0644、两个入口 0755、目录 0755。普通 Python 文件交给解释器运行。准备时生成真实模式，冻结后 recheck 不修改。使用按摘要固定且与项目镜像/profile 合约兼容的基础镜像和依赖锁。私有真值和中间数据置于可信区，learner 镜像构建上下文仅含 `environment` 的显式文件。作者六项字段与两个可选引用字段留空，`[task].authors=[]`。Docker 镜像仍有真实 image ID 和 build receipt。固定官方 generator 生成 README managed header，正文保持 Difficulty、Reference solution、Verification 三节。作者补充材料及许可来源放 `authoring/`。导入 Builder 后再冻结并验收。
 
 ```sh
 ./scripts/workflow freeze-task --run runs/new-domain
@@ -89,7 +99,7 @@ Builder 在自己的可信工作区编写标准 Harbor 任务。任务包含 `ta
 ./scripts/workflow accept --run runs/new-domain --runtime-root .runtime
 ./scripts/workflow public-export --run runs/new-domain
 
-# 真实全新 Judge，仅对已经过上述阶段的新领域 run 手动调用
+# 正式 Judge 入口。当前 public 隔离 gate 在传输前返回 blocked。
 ./scripts/workflow judge --run runs/new-domain --runtime-root .runtime --auth-file '<现有本机账号文件>'
 ./scripts/workflow score --run runs/new-domain --runtime-root .runtime
 ./scripts/workflow status --run runs/new-domain
@@ -97,7 +107,7 @@ Builder 在自己的可信工作区编写标准 Harbor 任务。任务包含 `ta
 
 Judge 使用新的空白 ephemeral 线程，`environments=[]`，禁止 provider fallback，仅声明隔离 `judge_shell`。控制器校验 thread/start 的 provider、model、effort 和协议实际行为，任何错误直接记录为未通过。正式评分只读取生成的 `output`，分数绑定原始试验回执、任务身份及输入输出字节。有效 reward=1 进入 easy，其他有效 reward 触发 hard。未完成、资源超限、模型错配或评分基础设施失败由独立状态表示。
 
-hard 需要实际运行一个新 Reviewer 并附有效 approve。使用可核验的 Codex 0.174.0 独立根线程和该线程唯一一次完整 turn。原始 rollout 要保留到归档复核结束。可以手动导出/导入 Reviewer，也可用 Orca。确认 approve 之后 `archive` 归入 run 的 `bench_output/`，easy 直接归到 `easy/`。reject/rework 保留结果并可通过显式 revision 返回 Builder 阶段，重新冻结、构建和验收。
+hard 需要实际运行一个新 Reviewer 并附有效 approve。使用可核验的 Codex 0.174.0 独立根线程和该线程唯一一次完整 turn。原始 rollout 要保留到归档复核结束。可以手动导出/导入 Reviewer，也可用 Orca。科学可准入的 run 经 approve 后归入 `bench_output/`，有效 easy 归到 `easy/`。已知公开标签可恢复的示例只可导出本地未准入证据。reject/rework 保留结果并可通过显式 revision 返回 Builder 阶段，重新冻结、构建和验收。
 
 ```sh
 ./scripts/workflow role-export --role Reviewer --run runs/new-domain
@@ -118,16 +128,26 @@ hard 需要实际运行一个新 Reviewer 并附有效 approve。使用可核验
 
 在 Mac 运行 Docker 阶段前，控制器比对当前 Docker CLI context 与本机 `unix://$HOME/.docker/run/docker.sock` 返回的 daemon ID。两者一致才继续。构建、Harbor Compose 和 learner 固定使用该本机 endpoint，并核对本次审计镜像回执记录的引擎 ID。可用 `docker info --format '{{.ID}}'` 和 `docker --host "unix://$HOME/.docker/run/docker.sock" info --format '{{.ID}}'` 核查当前配置。
 
-learner 默认 7200 秒完整尝试墙钟，一次截止时间覆盖初始化 RPC、API 等待、模型思考、全部动态工具调用和封存校验。分配 4 CPU、聚合内存 8 GiB、swap 0、无 GPU，提交总量 1 GiB、公开输入至多 2 GiB。Docker 使用 `network=none`、非 root、只读 rootfs 和公开挂载、capabilities 全丢弃；只挂载本次提交、输出别名和 scratch 可写。每次按唯一标签和精确容器 ID 回收，记录残留。验证器独立 120 秒、2 CPU、2 GiB。同一个 runtime 的 Oracle、Nop 和 ingest 通过锁串行执行。
+官方 learner 配置为 28,800 秒完整墙钟及公开网络。旧 profile 为 7,200 秒及 offline。一次截止时间覆盖初始化 RPC、API 等待、模型思考、全部动态工具调用和封存校验。分配 4 CPU、聚合内存 8 GiB、swap 0、无 GPU，提交总量 1 GiB、公开输入至多 2 GiB。项目独立 runner 使用非 root、只读 rootfs 和公开挂载、capabilities 全丢弃；只挂载本次提交、输出别名和 scratch 可写。每次按唯一标签和精确容器 ID 回收，记录残留。验证器独立 120 秒、2 CPU、2 GiB。同一个 runtime 的 Oracle、Nop 和 ingest 通过锁串行执行。
 
-Harbor 0.28.0 的原生 no-network 保留 DNS、ICMP 和本地 TCP 透明代理语义；sidecar 的 NET_ADMIN/NET_RAW 和缺少独立资源上限属于 Harbor 边界。主容器资源限制不涵盖宿主/控制器和 sidecar。Docker Desktop 下配置的 storage_mb 以及提交字节门槛不构成实时磁盘 quota。镜像审计覆盖这次导出的可解码 tar 层、固定摘要和合并文件系统，并比对已知完整文件指纹。没有证明改写内容、片段、编码到其它文件的数据、第三方基础层信任与一切外部信息渠道均安全。
+Engine fixture 在 public bridge 做短 HTTPS 测试，旧 offline 用 Docker `network=none`。公开网络的私网和宿主边界未验证，正式 public Judge 阻断。项目 Judge 原轨迹是 Codex JSON-RPC JSONL，Harbor 原生轨迹和 job 按原格式保存。可用 `workflow native-analysis-input` 对真正的 Harbor 模型 trial 和 ATIF 文件核对外部摘要并生成本地 analyze argv，该命令不启动模型。模型 trial 与官方 LLM 质量/轨迹分析仍待实跑，认证原位使用。
+
+Harbor 0.28.0 的原生 no-network 保留 DNS、ICMP 和本地 TCP 透明代理语义；sidecar 的 NET_ADMIN/NET_RAW 和缺少独立资源上限属于 Harbor 边界。主容器资源限制不涵盖宿主/控制器和 sidecar。Harbor 的内存上限和 MemorySwap 分别报告 RAM 与 RAM+swap 合计，实际使用未知时写 unknown。独立 runner 的 swap=0 与 Harbor 默认原生基线分开。每项 Harbor trial 使用 run-owned 临时目录并捕获存活期 Docker 事件，证据不足时保留 unknown。Docker Desktop 下配置的 storage_mb 以及提交字节门槛不构成实时磁盘 quota。镜像审计覆盖这次导出的可解码 tar 层、固定摘要和合并文件系统，并比对已知完整文件指纹。没有证明改写内容、片段、编码到其它文件的数据、第三方基础层信任与一切外部信息渠道均安全。
 
 Linux 无 Docker 可用时 Docker 阶段返回 exit 3 和 `blocked`，使用新 Mac 环境运行同一命令验证。上游摘要故障先保留错误，按锁排查原站和缓存。受污染或中断的新任务运行保留证据，使用新 run 或显式 revision。只有程序完整回收后生成的提交清单可进入评分。若控制器被强制杀死，保留 `judge_running` 且不能路由，需在本机核查对应容器与日志后以新任务修订处理。
 
 `score_invalid` 表示评分基础设施或结果校验失败。修复故障后再次执行同一条 `workflow score`。控制器复核任务封存、公开树、构建回执、原 Judge 完成记录和输出字节，再开新的评分尝试目录。原 Judge 线程、turn、资源预算和科学尝试次数保持一次，已归类的 run 会拒绝再次评分。需要改变数据、任务指令、评分器或科学门槛时执行显式 `revision`。它保留旧证据并返回 Builder 阶段，随后需要重新冻结与验收。
 
+`archive --delivery-root <新目录>` 并列导出 `tasks/…` 与 `evidence/<run-id>/raw/…`，保留真实 submission 全树、运行脚本、最终回复、日志及原始模式。未完成/无效证据本地归档分别标识。跨电脑使用可信来源交付的 manifest SHA 执行：
+
+```sh
+./scripts/workflow verify-archive --archive-root '<交付根>' --expected-manifest-sha256 '<受信 SHA256>'
+```
+
+完整交付可能含真值、可泄题答案和运行原件，仅在受限本机保存。发布包使用明确 allowlist、Git 对象和 SHA256 验证，不含这些材料。官方模板和检查器附原 Apache 许可，项目新写代码不另行授予外部许可。[第三方声明](THIRD_PARTY.md)
+
 ## 空间域科学范围和历史证据
 
-数据来自 [Maynard 等人的工作](https://doi.org/10.1038/s41593-020-00787-0)，固定 HumanPilot 提交与原始 S3 对象列在 [数据锁](examples/spatial-domain/data.lock.json)。三个 donor 分别用于训练、开发与查询，每个四切片，其中 held-out 结论只有一个 donor 的四切片。查询要预测七个语义层，开发 donor 使用合并的 L23，单纯将语义标签循环置换不是等价解。标注参考包括基因表达和组织形态，不能充当完全独立的组织学金标准，也不能推出跨队列、跨技术和跨领域泛化。公开数据表中外部先验可能通过位置或表达重识别，严格审计私有文件不能保证盲性。数据和许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+数据来自 [Maynard 等人的工作](https://doi.org/10.1038/s41593-020-00787-0)，固定 HumanPilot 提交与原始 S3 对象列在 [数据锁](examples/spatial-domain/data.lock.json)。三个 donor 分别用于训练、开发与查询，每个四切片，其中 held-out 结论只有一个 donor 的四切片。查询要预测七个语义层，开发 donor 使用合并的 L23，单纯将语义标签循环置换不是等价解。标注参考包括基因表达和组织形态，不能充当完全独立的组织学金标准，也不能推出跨队列、跨技术和跨领域泛化。新版坐标已实证可链接到公开标签。初始 4 小时专家估计是设计估计。新联网难度、科学有效性与人类作答耗时没有实测成功证据。[公开网络科学影响](PUBLIC-NETWORK-SCIENCE-IMPACT.md)数据和许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 历史实际唯一 Judge 的独立 Harbor reward=1，状态 easy，没有触发 hard 科学审核，也未进入 bench_output。冻结评分门槛仍为 Q≥0.55、F≥0.60、A≥0.35、F_min≥0.45，容差 1e-8。新复现对照不重跑历史 Judge。历史脱敏 usage、分数与原件哈希见 [historical/source.json](historical/source.json)。迁移差异与跑通范围见 [MIGRATION.md](MIGRATION.md) 和 [VALIDATION.md](VALIDATION.md)。

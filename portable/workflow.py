@@ -3,14 +3,17 @@ from contextlib import contextmanager
 import hashlib
 import fcntl
 import os
+import re
 from pathlib import Path
 import shutil
 import tomllib
 from uuid import UUID, uuid4
 
-from .integrity import (HASH, OUTPUT_CAP, PUBLIC_CAP, Invalid, identity, inventory, parse,
+from .integrity import (HASH, OUTPUT_CAP, PUBLIC_CAP, Blocked, Invalid, identity, inventory, parse,
                         path_key, private_fingerprints, read, real_directory, regular, sha,
                         subtree, validate, verify, write)
+
+from .profiles import LEGACY, OFFICIAL, PROFILES, from_seal
 
 ROLES = {"Lead": ("gpt-6-astra", "ultra"), "Builder": ("gpt-6.2-sol", "high"),
          "Judge": ("gpt-6.2-sol", "high"), "Reviewer": ("gpt-6-astra", "ultra")}
@@ -27,9 +30,13 @@ ROLE_FILES = {
 }
 
 
-def init(run, config):
+def init(run, config, profile_name=LEGACY):
     record = read(config)
-    if not isinstance(record, dict) or set(record) != {"name", "domain", "question"} or not all(
+    profile = PROFILES[profile_name]
+    if profile_name == OFFICIAL:
+        from .official import validate_config
+        validate_config(record)
+    elif not isinstance(record, dict) or set(record) != {"name", "domain", "question"} or not all(
             isinstance(value, str) and value.strip() for value in record.values()):
         raise Invalid("config requires nonempty name, domain, question")
     root = real_directory(run.parent)
@@ -39,7 +46,8 @@ def init(run, config):
         (run / folder).mkdir(mode=0o700)
     write(run / "config.json", record)
     write(run / "state.json", {"schema": 1, "state": "initialized", "revision": 1,
-                              "config_sha256": sha(run / "config.json"), "history": []})
+                              "config_sha256": sha(run / "config.json"), "history": [],
+                              "id": uuid4().hex, "profile": profile.receipt()})
 
 
 @contextmanager
@@ -49,6 +57,7 @@ def locked(run):
     with os.fdopen(lock, "wb") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         state = read(run / "state.json")
+        from_seal(state)
         if state["config_sha256"] != sha(run / "config.json"):
             raise Invalid("run config changed")
         yield run, state
@@ -251,7 +260,8 @@ def export_role(run, state, role):
     model, effort = ROLES[role]
     request = {"role": role, "model": model, "effort": effort, "revision": state["revision"],
                "run_config": read(run / "config.json"), "required_files": sorted(ROLE_FILES[role]),
-               "inputs": inventory(destination), "task_identity": state.get("task_identity")}
+               "inputs": inventory(destination), "task_identity": state.get("task_identity"),
+               "profile": from_seal(state).receipt()}
     if role == "Reviewer":
         request["review_subject"] = reviewer_subject(run, state, seal, proof)
     write(destination / "request.json", request)
@@ -339,7 +349,7 @@ def freeze_plan(run, state):
     return move(run, state, "plan_frozen", plan_manifest=inventory(dst))
 
 
-def task_contract(task):
+def task_contract(task, profile=PROFILES[LEGACY], *, project_config=None):
     entries = inventory(task, cap=4 * PUBLIC_CAP)
     if any(entries.get(name, {}).get("type") != "file"
            for name in ("task.toml", "instruction.md", "tests/test.sh", "solution/solve.sh",
@@ -353,12 +363,21 @@ def task_contract(task):
         config = tomllib.load(stream)
     agent, environment, verifier = (config[k] for k in ("agent", "environment", "verifier"))
     sidecar = verifier["environment"]
-    if (agent.get("timeout_sec") != 7200 or agent.get("user") in {None,"root","0"}
+    if (agent.get("timeout_sec") != profile.seconds or agent.get("user") in {None,"root","0"}
             or verifier.get("environment_mode") != "separate" or verifier.get("timeout_sec") != 120
-            or (environment.get("cpus"), environment.get("memory_mb"), environment.get("network_mode")) != (4,8192,"no-network")
-            or (sidecar.get("cpus"), sidecar.get("memory_mb"), sidecar.get("network_mode")) != (2,2048,"no-network")
+            or (environment.get("cpus"), environment.get("memory_mb"), environment.get("network_mode")) != (profile.cpus, profile.memory_bytes // 1024**2, profile.harbor_network)
+            or (sidecar.get("cpus"), sidecar.get("memory_mb"), sidecar.get("network_mode")) != (profile.verifier_cpus, profile.verifier_memory_bytes // 1024**2, profile.verifier_network)
             or config.get("artifacts") != [{"source":"/submission/output","destination":"output"}]):
         raise Invalid("task.toml disagrees with the resource and output contract")
+    if profile.name == OFFICIAL:
+        from .official import official_task
+        from .task_modes import task_modes
+
+        task_modes(task, entries)
+        if any(section.get("gpus") != 0 or type(section.get("storage_mb")) is not int
+               or section["storage_mb"] < 1 for section in (environment, sidecar)):
+            raise Invalid("official task requires explicit no GPU and storage declarations")
+        official_task(task, project_config=project_config)
     for name in public:
         if any(p in {"auth.json", ".env", ".codex", ".ssh", "solution", "truth", "private"}
                for p in name.split("/")):
@@ -366,7 +385,10 @@ def task_contract(task):
     return entries
 
 
-def seal_task(run, state=None, *, example=None):
+def seal_task(run, state=None, *, example=None, profile_name=None):
+    from .official import source_identity
+
+    profile = from_seal(state) if state is not None else PROFILES[profile_name or LEGACY]
     if state is not None:
         require(state, "built")
         verify(run / "draft", state["builder_draft"])
@@ -376,7 +398,7 @@ def seal_task(run, state=None, *, example=None):
         verify(run / "plan", state["plan_manifest"])
     task = run / "draft/task"
     private = run / "private"
-    entries = task_contract(task)
+    entries = task_contract(task, profile, project_config=read(run / "config.json") if state else None)
     private_entries = inventory(private)
     frozen_root = run / "frozen"
     frozen_root.mkdir(mode=0o700)
@@ -386,7 +408,12 @@ def seal_task(run, state=None, *, example=None):
               "public": identity(subtree(entries, "environment/public")), "scorer": identity(subtree(entries, "tests")),
               "reference": identity(subtree(entries, "solution")), "resources": identity(RESOURCES),
               "config": state["config_sha256"] if state else identity(example)}
-    record = {"schema": 1, "revision": state["revision"] if state else 1, "hashes": groups,
+    data = {"private_truth_identity": identity(subtree(entries, "tests/truth")) if "tests/truth" in entries else None}
+    retrieval = private / "raw/retrieval.json"
+    if retrieval.is_file():
+        data["original_objects"] = read(retrieval)
+    record = {"schema": 2, "profile": profile.receipt(), "source": source_identity(), "data": data,
+              "revision": state["revision"] if state else 1, "hashes": groups,
               "task": entries, "private": private_entries, "resources": RESOURCES, "example": example,
               "role_backed": state is not None}
     record["task_identity"] = identity(record)
@@ -397,22 +424,46 @@ def seal_task(run, state=None, *, example=None):
     return record
 
 
+def seal_fields(seal):
+    common = {"schema", "revision", "hashes", "task", "private", "resources", "example", "role_backed", "task_identity"}
+    extended = {"profile", "source", "data"}
+    expected = common if seal.get("schema") == 1 else common | extended
+    if seal.get("schema") not in (1, 2) or set(seal) != expected:
+        raise Invalid("invalid task seal schema or unknown fields")
+    if seal.get("schema") == 2:
+        source, data = seal["source"], seal["data"]
+        if (set(source) != {"commit", "git_tree", "source_tree_sha256"}
+                or not HASH.fullmatch(source["source_tree_sha256"])
+                or any(value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value))
+                       for value in (source["commit"], source["git_tree"]))
+                or data.keys() - {"private_truth_identity", "original_objects"}):
+            raise Invalid("malformed seal source or data identity")
+    return seal
+
+
 def check_seal(run):
     path = run / "frozen/seal.json"
     real_directory(path.parent)
-    seal = read(path)
+    seal = seal_fields(read(path))
+    profile = from_seal(seal)
+    if (seal.get("schema") not in (1, 2) or (profile.name == OFFICIAL and seal.get("schema") != 2)):
+        raise Invalid("invalid task seal schema")
     fields = {key: value for key, value in seal.items() if key != "task_identity"}
     if seal["task_identity"] != identity(fields) or seal["resources"] != RESOURCES:
         raise Invalid("seal identity or resource contract changed")
     task = run / "frozen/task"
     verify(task, seal["task"], cap=4 * PUBLIC_CAP)
+    if profile.name == OFFICIAL:
+        from .task_modes import task_modes
+
+        task_modes(task, seal["task"])
     verify(run / "private", seal["private"])
     return task, seal
 
 
 def frozen(run, state):
     task, seal = check_seal(run)
-    if (seal["task_identity"] != state["task_identity"]
+    if (from_seal(seal) != from_seal(state) or seal["task_identity"] != state["task_identity"]
             or sha(run / "frozen/seal.json") != state["seal_sha256"]):
         raise Invalid("run seal no longer agrees with trusted state")
     locations = {"build": "build", "acceptance": "acceptance", "public": "public",
@@ -473,9 +524,19 @@ def revise(run, state, reason):
                 revision_reason=reason, role_requests={})
 
 
+def scientific_example_excluded(task, seal):
+    if from_seal(seal).name != OFFICIAL:
+        return False
+    from .official import official_task
+
+    return official_task(task).as_posix() == "tasks/life-sciences/biology/spatial-domain"
+
+
 def archive(run, state):
     require(state, "easy", "hard_approved")
     task, seal, _ = frozen(run, state)
+    if scientific_example_excluded(task, seal):
+        raise Blocked("blocked_public_label_recovery: this public example cannot enter an accepted scientific route")
     if state["state"] == "hard_approved":
         role = run / "roles" / f"{state['revision']}-Reviewer"
         imported = read(role / "import.json")

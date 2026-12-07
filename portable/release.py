@@ -13,13 +13,22 @@ import tempfile
 from .images import ROOT
 from .integrity import HASH, Invalid, identity, path_key, read, sha, write
 
+OFFICIAL_PROFILE = "official-tbs-62f1ce92"
+MAC_RUNTIME = ["--runtime-root", ".runtime"]
+MAC_REPRO = ["./scripts/reproduce", "--example", "spatial-domain", "--profile", OFFICIAL_PROFILE,
+             "--run-root", "runs/repro", *MAC_RUNTIME, "--phase"]
 MAC_VALIDATION = [
-    ["./scripts/bootstrap", "--profile", "macos-arm64", "--runtime-root", ".runtime"],
-    ["./scripts/check", "--suite", "source", "--evidence", "evidence-local/source"],
-    *[["./scripts/reproduce", "--example", "spatial-domain", "--phase", phase, "--run-root", "runs/repro"]
-      for phase in ("prepare", "build", "fixture", "baselines", "frozen-output-ingest")],
-    ["./scripts/check", "--suite", "release", "--evidence", "evidence-local/release"],
-    ["./scripts/package-release", "--version", "v0.1.0", "--output", "dist"],
+    ["./scripts/bootstrap", "--profile", "macos-arm64", *MAC_RUNTIME],
+    ["./scripts/check", "--suite", "source", "--evidence", "evidence-local/source", *MAC_RUNTIME],
+    [*MAC_REPRO, "prepare"],
+    ["./scripts/workflow", "export-task", "--run", "runs/repro", "--output", "runs/repro-export", *MAC_RUNTIME],
+    ["./scripts/check", "--suite", "official", "--evidence", "evidence-local/official",
+     "--task-root", "runs/repro-export/tasks/life-sciences/biology/spatial-domain",
+     "--official-root", "vendor/terminal-bench-science", *MAC_RUNTIME],
+    *[[*MAC_REPRO, phase] for phase in ("build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest")],
+    ["./scripts/workflow", "archive", "--run", "runs/repro", "--delivery-root", "runs/repro-delivery", *MAC_RUNTIME],
+    ["./scripts/check", "--suite", "release", "--evidence", "evidence-local/release", *MAC_RUNTIME],
+    ["./scripts/package-release", "--version", "v0.2.0", "--output", "dist/candidate-mac", *MAC_RUNTIME],
 ]
 FORBIDDEN = re.compile(rb"/(?:Users/[^/\s]+|home/luchengxuan|private/tmp/pp-mac-)|orca_session_id:[0-9a-f]{8}-|"
                        rb"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{40,}\.")
@@ -58,6 +67,7 @@ def release_inventory():
         if FORBIDDEN.search(data) or b"\0" in data:
             raise Invalid(f"private path, token or binary marker in {path}")
         content[path] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+                         "type": "file", "mode": "0755" if file.stat().st_mode & 0o111 else "0644",
                          "executable": bool(file.stat().st_mode & 0o111)}
     return content
 
@@ -80,6 +90,10 @@ def check(suite, evidence):
     result = {"status": "failed", "suite": suite}
     try:
         if suite == "source":
+            from .official import VENDOR, verify_upstream
+
+            official_files, scripts = verify_upstream(VENDOR)
+            result.update(verified_upstream_files=len(official_files), locked_official_checks=len(scripts))
             log = evidence / "unittest.log"
             with tempfile.TemporaryDirectory(dir=evidence.resolve()) as scratch, log.open("x") as output:
                 subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
@@ -146,13 +160,22 @@ def package(version, output, *, evidence_root=None, repro_run_root=None):
     output.mkdir(parents=True, exist_ok=True)
     basename = f"portable-scientific-workflow-{version}"
     archive = output / f"{basename}.tar.gz"
+    if any((output / path).exists() or (output / path).is_symlink()
+           for path in (archive.name, "CANDIDATE.json", "SHA256SUMS")):
+        raise Invalid("candidate output already exists; use a new directory")
     with tempfile.TemporaryDirectory(dir=output) as scratch:
         raw = Path(scratch) / "source.tar"
-        subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", f"--prefix={basename}/",
+        subprocess.run(["git", "-C", str(ROOT), "-c", "tar.umask=0022", "archive", "--format=tar", f"--prefix={basename}/",
                         "-o", str(raw), commit, "--", *payload], check=True)
         actual = {}
+        seen_members = set()
         with tarfile.open(raw, "r:") as bundle:
             for member in bundle:
+                full = path_key(member.name)
+                if (full.casefold() in seen_members or not (full == basename or full.startswith(basename + "/"))
+                        or member.mode not in (0o644, 0o755) or (member.isdir() and member.mode != 0o755)):
+                    raise Invalid("noncanonical source tar path, duplicate or mode")
+                seen_members.add(full.casefold())
                 if not member.isfile():
                     if not member.isdir():
                         raise Invalid("Git archive includes a nonregular object")
@@ -165,6 +188,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None):
                 if path in actual:
                     raise Invalid("duplicate archive member")
                 actual[path] = {"bytes": member.size, "sha256": fingerprint,
+                                "type": "file", "mode": f"{member.mode:04o}",
                                 "executable": bool(member.mode & 0o111)}
         if payload != actual or validate_release() != payload or git("rev-parse", "HEAD").strip() != commit:
             raise Invalid("archive payload or Git source changed while packaging")
@@ -181,9 +205,15 @@ def package(version, output, *, evidence_root=None, repro_run_root=None):
             data = read(path)
             checks[key] = {"status": data.get("status") if data.get("source_tree_sha256") == source_tree_hash
                            else "different_source_tree", "receipt_sha256": sha(path)}
-    for phase in ("prepare", "build", "fixture", "baselines", "frozen-output-ingest"):
+    for phase in ("prepare", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"):
         path = repro_run_root / "phase-status" / f"{phase}.json"
-        checks[phase] = {"status": read(path)["status"], "receipt_sha256": sha(path)} if path.is_file() else {"status": "not-run"}
+        if path.is_file():
+            phase_receipt = read(path)
+            matches = ((phase_receipt.get("source") or {}).get("source_tree_sha256") == source_tree_hash)
+            checks[phase] = {"status": phase_receipt["status"] if matches else "different_or_unbound_source_tree",
+                             "receipt_sha256": sha(path)}
+        else:
+            checks[phase] = {"status": "not_run"}
     for key, relative in (("codex_native_asset", "evidence-local/codex-asset.json"),
                           ("same_seed_prepare", "evidence-local/repeat.json"),
                           ("linux_reference_control", "evidence-local/reference-control/metrics.json")):
@@ -192,10 +222,37 @@ def package(version, output, *, evidence_root=None, repro_run_root=None):
             proof = read(path)
             checks[key] = {"status": proof.get("status", "passed" if proof.get("reward") == 1 else "failed"),
                            "receipt_sha256": sha(path), "scope": "retained lab-dev evidence"}
-    result = {"version": version, "commit": commit, "git_status": "clean", "git_tree": git_tree,
+    from .official import UPSTREAM, verify_official_receipt
+    from .readiness import operational_readiness
+
+    technical, official_digest = "not_run", None
+    official = evidence_root / "official/RESULT.json"
+    if official.is_file():
+        technical = verify_official_receipt(official.parent, source_tree_hash)
+        official_digest = sha(official)
+        checks["official"] = {"status": technical, "receipt_sha256": official_digest,
+                              "upstream_ci_resolution": "docker_unpinned", "project_harbor": "0.28.0"}
+    public_risk = evidence_root / "public-risk-result.json"
+    risk_digest = None
+    if public_risk.is_file():
+        risk = read(public_risk)
+        if (risk.get("source_tree_sha256") == source_tree_hash and risk.get("profile") == OFFICIAL_PROFILE
+                and risk.get("reason") == "blocked_public_label_recovery"
+                and risk.get("scored_spots") == risk.get("matched_scored_spots") == 14243):
+            risk_digest = sha(public_risk)
+            checks["public_risk"] = {"status": "blocked_public_label_recovery", "receipt_sha256": risk_digest}
+    harbor_test = evidence_root / "harbor-schema.json"
+    tested_harbor = ["0.28.0"] if harbor_test.is_file() and read(harbor_test).get("source_tree_sha256") == source_tree_hash and read(harbor_test).get("status") == "passed" else []
+    result = {"schema": 2, "version": version, "commit": commit, "git_status": "clean", "git_tree": git_tree,
               "source_tree_sha256": source_tree_hash, "archive": {"path": archive.name,
               "bytes": archive.stat().st_size, "sha256": sha(archive)}, "allowlist": payload,
-              "checks": checks, "mac_validation_argv": MAC_VALIDATION,
+              "checks": checks, "official_upstream": UPSTREAM, "task_profile": OFFICIAL_PROFILE,
+              "readiness": operational_readiness(technical=technical if technical != "different_source_tree" else "not_run",
+                                                  evidence=official_digest, public_risk=risk_digest),
+              "appendix_sha256": "5186118baefe6966a7a63388dc6a59fa9326f229f509d2b0afab2c68a6bd7d3a",
+              "official_ci_compatibility": "not_run", "upstream_ci_resolution": "docker_unpinned",
+              "tested_harbor_versions": tested_harbor,
+              "mac_validation_argv": MAC_VALIDATION,
               "formal_judge": "not-run by release validation"}
     write(output / "CANDIDATE.json", result)
     (output / "SHA256SUMS").write_text(f"{sha(archive)}  {archive.name}\n"

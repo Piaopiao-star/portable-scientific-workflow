@@ -16,14 +16,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "r2"))
 
 from judge_run import (
-    AppServer, CATALOG, CATALOG_SHA256, CODEX_VERSION, DYNAMIC_TOOL, MODEL, RunError,
+    AppServer, CATALOG, CATALOG_SHA256, CODEX_VERSION, MODEL, RunError, dynamic_tool,
     digest, enumerated_tools, kill_group, server_settings, write_json,
 )
 from judge_resources import (
-    AttemptDeadline, LEARNER_SECONDS, LearnerLimitExceeded, MEMORY_BYTES, SUBMISSION_OUTPUT_BYTES,
+    AttemptDeadline, LearnerLimitExceeded, MEMORY_BYTES, SUBMISSION_OUTPUT_BYTES,
 )
 from .docker_backend import DockerShell, public_manifest
-from portable.integrity import PUBLIC_CAP, subtree, verify
+from portable.integrity import Blocked, subtree, verify
+from portable.profiles import OFFICIAL, from_seal
 
 NATIVE_CODEX_HASH = "5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7"
 
@@ -93,14 +94,21 @@ class MacAppServer(AppServer):
         return super().call(method, params, **options)
 
 
-def run(args, *, fixture_url=None, seconds=LEARNER_SECONDS, memory=MEMORY_BYTES,
+def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
         submission_limit=SUBMISSION_OUTPUT_BYTES, fixture_private_paths=(), fixture_host_targets=()):
     fixture = fixture_url is not None
+    profile = from_seal(args.build)
+    if not fixture and (profile != from_seal(args.seal) or args.build.get("source") != args.seal.get("source")):
+        raise RunError("Build receipt differs from the sealed profile and source")
+    if not fixture and profile.name == OFFICIAL:
+        raise Blocked("Formal public Judge requires verified public-only egress and private-network isolation")
+    if seconds is None:
+        seconds = profile.seconds
     if not fixture and args.effort != "high":
         raise RunError("Formal Judge requires explicit high reasoning effort")
-    if not 1 <= seconds <= LEARNER_SECONDS or (
+    if not 1 <= seconds <= profile.seconds or (
         not fixture and (seconds, memory, submission_limit) != (
-            LEARNER_SECONDS, MEMORY_BYTES, SUBMISSION_OUTPUT_BYTES)
+            profile.seconds, profile.memory_bytes, profile.submission_bytes)
     ):
         raise RunError("Formal attempts use fixed resource limits")
     public, instruction_file, codex, destination = (
@@ -123,19 +131,22 @@ def run(args, *, fixture_url=None, seconds=LEARNER_SECONDS, memory=MEMORY_BYTES,
     if not fixture:
         if instruction_hash != args.seal["hashes"]["instruction"]:
             raise RunError("Instruction differs from the trusted seal")
-        verify(public, subtree(args.seal["task"], "environment/public"), cap=PUBLIC_CAP)
+        verify(public, subtree(args.seal["task"], "environment/public"), cap=profile.public_bytes)
         if args.build["task_identity"] != args.seal["task_identity"]:
             raise RunError("Build receipt differs from the trusted seal")
     entries = public_manifest(public)
-    if sum(item.get("size", 0) for item in entries) > PUBLIC_CAP:
+    if sum(item.get("size", 0) for item in entries) > profile.public_bytes:
         raise RunError("Public data exceed 2 GiB")
     destination.mkdir(mode=0o700, parents=True)
     receipt_dir = destination / "receipt"
     receipt_dir.mkdir(mode=0o700)
+    spec = dynamic_tool(profile)
     receipt = {
+        "profile": profile.receipt(), "source": args.build.get("source"),
+        "trajectory_format": "codex-app-server-jsonrpc-jsonl",
         "task_identity": args.build["task_identity"],
         "image_id": args.build["image_id"],
-        "run_kind": "offline_engineering_fixture" if fixture else "judge", "run_status": "failed",
+        "run_kind": "no_model_engineering_fixture" if fixture else "judge", "run_status": "failed",
         "requested_model": MODEL, "requested_reasoning_effort": args.effort, "model": None,
         "reasoning_effort": None, "thread_id": None, "turn_id": None, "turn_status": None,
         "reported_usage": None, "codex_version": CODEX_VERSION, "codex_sha256": NATIVE_CODEX_HASH,
@@ -149,8 +160,8 @@ def run(args, *, fixture_url=None, seconds=LEARNER_SECONDS, memory=MEMORY_BYTES,
         "output_dir": str(destination / "submission/output"),
         "trajectory_path": str(receipt_dir / "trajectory.jsonl"),
         "tool_interface": {
-            "declared_tools": enumerated_tools([DYNAMIC_TOOL]),
-            "declared_tools_sha256": write_json(receipt_dir / "dynamic-tools.json", [DYNAMIC_TOOL]),
+            "declared_tools": enumerated_tools([spec]),
+            "declared_tools_sha256": write_json(receipt_dir / "dynamic-tools.json", [spec]),
             "observed_tool_advertisements": [], "dynamic_calls": 0,
             "confirmed_no_native_environment": False,
         },

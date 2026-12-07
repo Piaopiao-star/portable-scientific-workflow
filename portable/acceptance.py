@@ -8,8 +8,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from uuid import UUID
 
+from .harbor_observer import observe
+from .profiles import from_seal
 from .images import ROOT, docker_ready, local_docker_env
 from .integrity import HASH, OUTPUT_CAP, Invalid, identity, inventory, read, real_directory, sha, verify, write
 from .workflow import check_seal
@@ -38,16 +41,18 @@ def verifier_serial(runtime):
         yield
 
 
-def harbor_env():
+def harbor_env(tmp_root=None):
     source = local_docker_env()
     env = {key: source[key] for key in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG") if key in source}
     env.update(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
+    if tmp_root is not None:
+        env.update({key: str(tmp_root) for key in ("TMPDIR", "TMP", "TEMP")})
     return env
 
 
-def command(executable, args, destination):
+def command(executable, args, destination, *, env=None):
     with destination.open("x") as log:
-        subprocess.run([str(executable), *args], cwd=ROOT, env=harbor_env(),
+        subprocess.run([str(executable), *args], cwd=ROOT, env=harbor_env() if env is None else env,
                        check=True, stdout=log, stderr=subprocess.STDOUT)
 
 
@@ -146,8 +151,20 @@ def trial_result(job, expected=None, *, agent, task, task_source, submission=Non
 def run_trial(executable, task, destination, agent, name, extra=()):
     args = ["run", "-p", str(task), "-e", "docker", "-a", agent, *extra, "-n", "1", "-k", "1",
             "--jobs-dir", str(destination / "jobs"), "--job-name", name, "--force-build"]
-    write(destination / (name + "-command.json"), {"argv": [str(executable), *args]})
-    command(executable, args, destination / (name + ".log"))
+    observation = destination / (name + "-runtime")
+    tmp = observation / "tmp"
+    tmp.mkdir(mode=0o700, parents=True)
+    env = harbor_env(tmp)
+    resolved = subprocess.check_output([sys.executable, "-I", "-c",
+                                       "import tempfile; print(tempfile.gettempdir())"],
+                                      text=True, env=env).strip()
+    if Path(resolved) != tmp or Path(resolved).resolve() != tmp.resolve():
+        raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")
+    write(destination / (name + "-command.json"),
+          {"argv": [str(executable), *args], "tempfile_gettempdir": resolved})
+    with observe(destination / "jobs" / name, observation, env):
+        command(executable, args, destination / (name + ".log"), env=env)
+    return {"observer_sha256": sha(observation / "observer.json")}
 
 
 def require_engine(expected):
@@ -169,12 +186,14 @@ def baselines(run, runtime, destination, *, engine_id):
             raise Invalid("Harbor ALL lint reported findings")
         results = {}
         for name, expected in (("oracle", 1), ("nop", 0)):
-            run_trial(executable, task, destination, name, name)
+            observations = run_trial(executable, task, destination, name, name)
             results[name] = trial_result(destination / "jobs" / name, expected, agent=name,
                                          task=task, task_source=task_source)
+            results[name]["engine_observation"] = observations
     check_seal(run)
     oracle = destination / "jobs/oracle" / results["oracle"]["trial"] / "artifacts/output"
     result = {"status": "passed", "task_identity": seal["task_identity"], "harbor": "0.28.0",
+              "profile": from_seal(seal).receipt(), "source": seal.get("source"),
               "docker_engine_id": engine_id, "lint_sha256": sha(destination / "lint.json"), "trials": results,
               "oracle_output": inventory(oracle, cap=OUTPUT_CAP)}
     write(destination / "receipt.json", result)
@@ -198,7 +217,8 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
     with verifier_serial(runtime):
-        run_trial(executable, task, destination, INGEST_SELECTOR, "submission", ("--ak", f"submission_dir={stage}"))
+        observation = run_trial(executable, task, destination, INGEST_SELECTOR, "submission",
+                                ("--ak", f"submission_dir={stage}"))
     result = trial_result(destination / "jobs/submission", expected, agent=INGEST_SELECTOR,
                           task=task, task_source=task_source, submission=stage)
     observed = destination / "jobs/submission" / result["trial"]
@@ -209,7 +229,8 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
         raise Invalid("Harbor intake or post-verifier artifacts differ from frozen output bytes")
     result.update(status="passed", run_kind=kind, task_identity=seal["task_identity"],
                   output_identity=identity(entries), output_manifest_sha256=sha(destination / "output-manifest.json"),
-                  docker_engine_id=engine_id, harbor="0.28.0")
+                  docker_engine_id=engine_id, harbor="0.28.0", engine_observation=observation,
+                  source=seal.get("source"), profile=from_seal(seal).receipt())
     if origin is not None:
         result["origin"] = origin
     write(destination / "receipt.json", result)

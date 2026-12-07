@@ -1,0 +1,1075 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Portable Scientific Workflow official evidence contracts",
+  "$comment": "Cross-field identities, exact modes, digests, path provenance and receipt-derived readiness are enforced by the controller.",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "git_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\u0000-\\u001f]+$"
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "definition",
+        "sha256"
+      ],
+      "properties": {
+        "definition": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "seconds",
+            "harbor_network",
+            "docker_network",
+            "verifier_network",
+            "cpus",
+            "memory_bytes",
+            "submission_bytes",
+            "public_bytes",
+            "verifier_seconds",
+            "verifier_cpus",
+            "verifier_memory_bytes",
+            "gpus",
+            "swap_bytes"
+          ],
+          "properties": {
+            "name": {
+              "enum": [
+                "official-tbs-62f1ce92",
+                "legacy-r2-7200-offline"
+              ]
+            },
+            "seconds": {
+              "enum": [
+                28800,
+                7200
+              ]
+            },
+            "harbor_network": {
+              "enum": [
+                "public",
+                "no-network"
+              ]
+            },
+            "docker_network": {
+              "enum": [
+                "bridge",
+                "none"
+              ]
+            },
+            "verifier_network": {
+              "const": "no-network"
+            },
+            "cpus": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "memory_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "submission_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "public_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "verifier_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "verifier_cpus": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "verifier_memory_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "gpus": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "swap_bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "question",
+        "domain",
+        "field",
+        "subfield",
+        "slug",
+        "description",
+        "official_upstream",
+        "profile",
+        "tags",
+        "expert_time_estimate_hours"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "field": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subfield": {
+          "type": "string",
+          "minLength": 1
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "official_upstream": {
+          "const": "62f1ce929901a5bb2c44611d2f9125eed39e4ef9"
+        },
+        "profile": {
+          "const": "official-tbs-62f1ce92"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "expert_time_estimate_hours": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "official_source_lock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "source_lock_sha256",
+        "file_lock_sha256",
+        "static_checks_lock_sha256"
+      ],
+      "properties": {
+        "commit": {
+          "const": "62f1ce929901a5bb2c44611d2f9125eed39e4ef9"
+        },
+        "source_lock_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "file_lock_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "static_checks_lock_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "git_tree",
+        "source_tree_sha256"
+      ],
+      "properties": {
+        "commit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/git_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "git_tree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/git_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_tree_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "runtime_task_entry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "directory"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bytes",
+            "sha256",
+            "executable"
+          ],
+          "properties": {
+            "type": {
+              "const": "file"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "executable": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "data_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "original_lock_sha256",
+        "seed_commitment",
+        "public_identity",
+        "private_truth_identity",
+        "private_inventory_sha256"
+      ],
+      "properties": {
+        "original_lock_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seed_commitment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "public_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "private_truth_identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "private_inventory_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "object_retrieval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "bytes",
+        "sha256",
+        "url"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://"
+        }
+      }
+    },
+    "task_seal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "task_identity",
+        "profile",
+        "source",
+        "revision",
+        "hashes",
+        "data",
+        "task",
+        "private",
+        "example",
+        "role_backed",
+        "resources"
+      ],
+      "properties": {
+        "schema": {
+          "const": 2
+        },
+        "task_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "hashes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "task",
+            "instruction",
+            "public",
+            "scorer",
+            "reference",
+            "resources",
+            "config"
+          ],
+          "properties": {
+            "task": {
+              "$ref": "#/$defs/sha256"
+            },
+            "instruction": {
+              "$ref": "#/$defs/sha256"
+            },
+            "public": {
+              "$ref": "#/$defs/sha256"
+            },
+            "scorer": {
+              "$ref": "#/$defs/sha256"
+            },
+            "reference": {
+              "$ref": "#/$defs/sha256"
+            },
+            "resources": {
+              "$ref": "#/$defs/sha256"
+            },
+            "config": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "private_truth_identity"
+          ],
+          "properties": {
+            "private_truth_identity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "original_objects": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/object_retrieval"
+              }
+            }
+          }
+        },
+        "task": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/path"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/runtime_task_entry"
+          }
+        },
+        "private": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/path"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/runtime_task_entry"
+          }
+        },
+        "example": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role_backed": {
+          "type": "boolean"
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    },
+    "model_receipt_projection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "provider",
+        "model",
+        "effort",
+        "thread_id",
+        "turn_id",
+        "turn_context_sha256",
+        "requested",
+        "effective"
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effort": {
+          "type": "string",
+          "minLength": 1
+        },
+        "thread_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turn_context_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "requested": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "type",
+        "mode",
+        "bytes",
+        "sha256",
+        "executable"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "type": {
+          "const": "file"
+        },
+        "mode": {
+          "enum": [
+            "0644",
+            "0755"
+          ]
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "executable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "build_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_identity",
+        "profile",
+        "source",
+        "context_sha256",
+        "dockerfile_sha256",
+        "docker_engine_id",
+        "image_id",
+        "index_digest",
+        "manifest_digest",
+        "config_digest",
+        "diff_ids"
+      ],
+      "properties": {
+        "task_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "context_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "dockerfile_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "docker_engine_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "image_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "index_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "manifest_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "config_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "diff_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "readiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "axes",
+        "technical_delivery_ready",
+        "github_private_release_ready",
+        "example_science_ready",
+        "benchmark_admission",
+        "submission_ready",
+        "official_release_ready"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1
+        },
+        "axes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "technical_structure",
+            "runtime_reproduction",
+            "network_isolation",
+            "archive_integrity",
+            "author_metadata",
+            "scientific_provenance",
+            "scientific_validity",
+            "scientific_calibration",
+            "human_authorship",
+            "proposal_approval",
+            "official_review",
+            "official_ci_compatibility",
+            "data_distribution",
+            "native_harbor_model_trial",
+            "official_trajectory_analysis"
+          ],
+          "properties": {
+            "technical_structure": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "runtime_reproduction": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "network_isolation": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "archive_integrity": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "author_metadata": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "scientific_provenance": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "scientific_validity": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "scientific_calibration": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "human_authorship": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "proposal_approval": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "official_review": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "official_ci_compatibility": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "data_distribution": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "native_harbor_model_trial": {
+              "$ref": "#/$defs/readiness_axis"
+            },
+            "official_trajectory_analysis": {
+              "$ref": "#/$defs/readiness_axis"
+            }
+          }
+        },
+        "technical_delivery_ready": {
+          "type": "boolean"
+        },
+        "github_private_release_ready": {
+          "type": "boolean"
+        },
+        "example_science_ready": {
+          "type": "boolean"
+        },
+        "benchmark_admission": {
+          "type": "boolean"
+        },
+        "submission_ready": {
+          "type": "boolean"
+        },
+        "official_release_ready": {
+          "type": "boolean"
+        }
+      }
+    },
+    "readiness_axis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "reason",
+        "evidence_sha256"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "not_run",
+            "passed",
+            "failed",
+            "blocked",
+            "scoped",
+            "user_author_draft",
+            "passed_with_author_draft",
+            "not_attested",
+            "not_submitted"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_sha256": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "archive_member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "archive_mode",
+        "original_mode",
+        "origin",
+        "run_id",
+        "task_identity",
+        "profile",
+        "source_sha256",
+        "format",
+        "producer",
+        "native_or_derived",
+        "type"
+      ],
+      "properties": {
+        "archive_mode": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "original_mode": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "enum": [
+            "official-tbs-62f1ce92",
+            "legacy-r2-7200-offline"
+          ]
+        },
+        "source_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "format": {
+          "type": "string",
+          "minLength": 1
+        },
+        "producer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "native_or_derived": {
+          "enum": [
+            "native",
+            "original",
+            "derived"
+          ]
+        },
+        "type": {
+          "enum": [
+            "directory",
+            "file"
+          ]
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "executable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "archive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "kind",
+        "run_id",
+        "outcome",
+        "task_path",
+        "seal_path",
+        "task_identity",
+        "profile",
+        "source",
+        "members",
+        "data",
+        "readiness"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1
+        },
+        "kind": {
+          "const": "complete_private_delivery"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "enum": [
+            "easy",
+            "bench_output",
+            "invalid",
+            "incomplete"
+          ]
+        },
+        "task_path": {
+          "$ref": "#/$defs/path"
+        },
+        "seal_path": {
+          "$ref": "#/$defs/path"
+        },
+        "task_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/source"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "members": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/path"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/archive_member"
+          }
+        },
+        "data": {
+          "$ref": "#/$defs/data_binding"
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        }
+      }
+    },
+    "raw_static_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "script",
+        "script_sha256",
+        "profile",
+        "task_identity",
+        "argv",
+        "cwd",
+        "env",
+        "started_utc",
+        "finished_utc",
+        "exit",
+        "stdout",
+        "stdout_sha256",
+        "stderr",
+        "stderr_sha256",
+        "warnings",
+        "classification",
+        "tools"
+      ],
+      "properties": {
+        "script": {
+          "$ref": "#/$defs/path"
+        },
+        "script_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "task_identity": {
+          "$ref": "#/$defs/sha256"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "env": {
+          "type": "object"
+        },
+        "started_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "finished_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exit": {
+          "type": "integer"
+        },
+        "stdout": {
+          "$ref": "#/$defs/path"
+        },
+        "stdout_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "stderr": {
+          "$ref": "#/$defs/path"
+        },
+        "stderr_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "classification": {
+          "enum": [
+            "passed",
+            "failed",
+            "user_author_draft"
+          ]
+        },
+        "tools": {
+          "type": "object"
+        }
+      }
+    },
+    "ci_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "official_ci_compatibility",
+        "upstream_ci_resolution",
+        "tested_harbor_versions"
+      ],
+      "properties": {
+        "official_ci_compatibility": {
+          "const": "not_run"
+        },
+        "upstream_ci_resolution": {
+          "const": "docker_unpinned"
+        },
+        "tested_harbor_versions": {
+          "type": "array",
+          "items": {
+            "const": "0.28.0"
+          }
+        }
+      }
+    }
+  }
+}

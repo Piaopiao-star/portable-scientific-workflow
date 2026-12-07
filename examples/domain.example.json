@@ -1,5 +1,13 @@
 {
   "name": "independent-science-example",
-  "domain": "Quantitative microscopy",
-  "question": "Can held-out acquisition batches support a reproducible analysis of public images under a fixed resource budget?"
+  "domain": "life-sciences",
+  "field": "biology",
+  "subfield": "quantitative microscopy",
+  "slug": "independent-science-example",
+  "description": "Assess quantitative microscopy analysis across held-out acquisition batches.",
+  "question": "Can held-out acquisition batches support a reproducible analysis of public images under a fixed resource budget?",
+  "tags": ["microscopy", "batch-holdout"],
+  "expert_time_estimate_hours": 4.0,
+  "profile": "official-tbs-62f1ce92",
+  "official_upstream": "62f1ce929901a5bb2c44611d2f9125eed39e4ef9"
 }

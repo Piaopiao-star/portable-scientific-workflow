@@ -1,0 +1,299 @@
+"""Sealed task exports and full private archival with an external trust root."""
+import os
+from pathlib import Path
+import shutil
+import stat
+
+from .integrity import HASH, Invalid, identity, inventory, path_key, read, real_directory, sha, validate, verify, write
+from .official import official_task
+from .profiles import OFFICIAL, from_seal
+from .readiness import operational_readiness, validate as validate_readiness
+from .task_modes import task_modes
+
+EXPORT = "export-manifest.json"
+TASK_MODE_POLICY = {"ordinary_file": "0644", "entrypoint": "0755", "directory": "0755",
+                    "entrypoints": ["solution/solve.sh", "tests/test.sh"]}
+ARCHIVE = "archive-manifest.json"
+CAP = 24 * 1024**3
+MAX_MEMBERS = 30000
+RAW_COMPONENTS = ("prepare.json", "prepare.log", "scientific-controls", "scientific-controls.log",
+                  "scientific-equivalence", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
+                  "acceptance", "oracle-replay", "public", "judge", "score", "score-attempts",
+                  "roles", "plan", "phase-status", "state.json", "config.json", "archive.json",
+                  "revisions")
+
+
+def safe_target(output, run):
+    output = Path(os.path.abspath(output))
+    real_directory(output.parent)
+    if output.exists() or output.is_symlink() or output.is_relative_to(run) or run.is_relative_to(output):
+        raise Invalid("delivery destination must be new and outside the source run")
+    return output
+
+
+def seal_valid(seal):
+    from .workflow import seal_fields
+
+    if not isinstance(seal, dict) or seal.get("schema") not in (1, 2):
+        raise Invalid("invalid seal schema")
+    seal_fields(seal)
+    unsigned = {k: v for k, v in seal.items() if k != "task_identity"}
+    if identity(unsigned) != seal.get("task_identity"):
+        raise Invalid("invalid sealed task hash")
+    validate(seal["task"])
+    validate(seal["private"])
+    return from_seal(seal)
+
+
+def roots(task, seal):
+    profile = seal_valid(seal)
+    if profile.name == OFFICIAL:
+        task_modes(task, seal["task"])
+        return official_task(task)
+    return Path("task")
+
+
+def taxonomy_permissions(root, stage, *, prepare=False):
+    for parent in stage.parents:
+        if parent == root:
+            break
+        if prepare:
+            parent.chmod(0o755)
+        if stat.S_IMODE(parent.lstat().st_mode) != 0o755:
+            raise Invalid("official task taxonomy directory is not traversable")
+
+
+def data_binding(seal):
+    origin = seal.get("example") or {}
+    return {"original_lock_sha256": origin.get("data_lock_sha256"),
+            "seed_commitment": origin.get("seed_commitment"),
+            "public_identity": seal["hashes"]["public"],
+            "private_truth_identity": seal.get("data", {}).get("private_truth_identity"),
+            "private_inventory_sha256": identity(seal["private"])}
+
+
+def export_task(run, output, state=None):
+    from .workflow import check_seal, frozen
+
+    run = real_directory(run)
+    task, seal = (frozen(run, state)[:2] if state is not None else check_seal(run))
+    relative = roots(task, seal)
+    output = safe_target(output, run)
+    stage = output / relative
+    output.mkdir(mode=0o700)
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(task, stage)
+    verify(stage, seal["task"], cap=CAP)
+    roots(stage, seal)
+    if relative.parts[0] == "tasks":
+        taxonomy_permissions(output, stage, prepare=True)
+    validate_export_record = {"schema": 1, "kind": "local_frozen_task_export",
+                              "task_path": relative.as_posix(), "seal": seal, "data": data_binding(seal),
+                              "task_runtime_mode_policy": TASK_MODE_POLICY if relative.parts[0] == "tasks" else None,
+                              "readiness": operational_readiness(scope="official" if relative.parts[0] == "tasks" else "legacy")}
+    write(output / EXPORT, validate_export_record)
+    return {"status": "exported", "task_root": str(stage), "manifest_sha256": sha(output / EXPORT),
+            "task_identity": seal["task_identity"], "profile": from_seal(seal).receipt()}
+
+
+def verify_export(task):
+    task = real_directory(task)
+    for root in task.parents:
+        if len(task.relative_to(root).parts) not in (1, 4):
+            continue
+        path = root / EXPORT
+        if path.is_file():
+            payload = read(path)
+            break
+    else:
+        raise Invalid("task root has no sealed project export manifest")
+    if (set(payload) != {"schema", "kind", "task_path", "seal", "data", "readiness", "task_runtime_mode_policy"} or payload["schema"] != 1
+            or payload["kind"] != "local_frozen_task_export"):
+        raise Invalid("malformed sealed task export")
+    seal = payload["seal"]
+    seal_valid(seal)
+    relative = task.relative_to(root).as_posix()
+    if relative != path_key(payload["task_path"]) or relative != roots(task, seal).as_posix():
+        raise Invalid("exported task root differs from its recorded taxonomy")
+    verify(task, seal["task"], cap=CAP)
+    official = relative.startswith("tasks/")
+    if payload["task_runtime_mode_policy"] != (TASK_MODE_POLICY if official else None):
+        raise Invalid("export task mode policy changed")
+    if official:
+        taxonomy_permissions(root, task)
+    if payload["data"] != data_binding(seal):
+        raise Invalid("exported data differs from sealed data binding")
+    validate_readiness(payload["readiness"])
+    return payload, relative
+
+
+def member_origin(path):
+    if path.startswith("tasks/") or path.startswith("task/"):
+        return "harbor-task-source", "task_seal", "original"
+    if path.endswith("/trajectory.jsonl") and "/raw/judge/" in path:
+        return "codex-app-server-jsonrpc-jsonl", "host_judge_controller", "original"
+    if "/jobs/" in path:
+        return "harbor-native-job-artifact", "Harbor 0.28.0", "native"
+    if "/raw/judge/submission/" in path:
+        return "submission-bytes", "host_judge_controller", "original"
+    return "local-evidence-file", "portable_workflow", "original"
+
+
+def manifest_inventory(root):
+    entries = inventory(root, cap=CAP)
+    if len(entries) > MAX_MEMBERS:
+        raise Invalid("archive exceeds member limit")
+    return entries
+
+
+def copy_original(run, source, output, destination, origins):
+    if source.is_dir() and not source.is_symlink():
+        contents = manifest_inventory(source)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, destination)
+        verify(destination, contents, cap=CAP)
+        paths = ["", *contents]
+    else:
+        before = sha(source)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+        if sha(destination) != before:
+            raise Invalid("original file changed during archive staging")
+        paths = [""]
+    for name in paths:
+        full = destination / name
+        origin = (source / name).relative_to(run).as_posix()
+        origins[full.relative_to(output).as_posix()] = (origin, stat.S_IMODE((source / name).lstat().st_mode))
+
+
+def deliver(run, state, output):
+    from .workflow import check_seal, frozen, scientific_example_excluded
+
+    run = real_directory(run)
+    if state is None:
+        task, seal = check_seal(run)
+        state = {"state": "task_frozen"}
+    else:
+        task, seal, _ = frozen(run, state)
+    destination = safe_target(output, run)
+    relative = roots(task, seal)
+    run_id = state.get("id", run.name)
+    path_key(run_id)
+    if "/" in run_id:
+        raise Invalid("run identity must be one safe segment")
+    accepted = (state["state"] == "archived" and state.get("archive") in {"easy", "bench_output"}
+                and not scientific_example_excluded(task, seal))
+    stage = state["state"]
+    outcome = state["archive"] if accepted else "invalid" if stage.endswith("_invalid") else "incomplete"
+    destination.mkdir(mode=0o700)
+    raw = destination / "evidence" / run_id / "raw"
+    raw.mkdir(parents=True)
+    origins = {}
+    copy_original(run, task, destination, destination / relative, origins)
+    copy_original(run, run / "frozen/seal.json", destination, raw / "seal.json", origins)
+    if relative.parts[0] == "tasks":
+        taxonomy_permissions(destination, destination / relative, prepare=True)
+    remaining = CAP - sum(row["bytes"] for row in manifest_inventory(destination).values() if row["type"] == "file")
+    for name in RAW_COMPONENTS:
+        source = run / name
+        if source.exists() or source.is_symlink():
+            if source.is_dir() and not source.is_symlink():
+                remaining -= sum(row["bytes"] for row in inventory(source, cap=remaining).values()
+                                 if row["type"] == "file")
+            else:
+                sha(source)
+                remaining -= source.stat().st_size
+            if remaining < 0:
+                raise Invalid("private delivery exceeds total byte limit")
+            copy_original(run, source, destination, raw / name, origins)
+    profile = from_seal(seal)
+    verify(destination / relative, seal["task"], cap=CAP)
+    roots(destination / relative, seal)
+    members = {}
+    for name, value in manifest_inventory(destination).items():
+        mode = stat.S_IMODE((destination / name).lstat().st_mode)
+        origin, initial_mode = origins.get(name, (None, None))
+        kind, producer, lineage = member_origin(name)
+        if value["type"] == "directory" and origin is None:
+            lineage = "derived"
+        members[name] = {**value, "archive_mode": mode, "original_mode": initial_mode,
+                         "origin": origin, "source_sha256": value.get("sha256") if origin else None,
+                         "format": kind, "producer": producer, "native_or_derived": lineage,
+                         "profile": profile.name, "task_identity": seal["task_identity"], "run_id": run_id}
+    record = {"schema": 1, "kind": "complete_private_delivery", "run_id": run_id, "outcome": outcome,
+              "task_path": relative.as_posix(), "seal_path": (raw / "seal.json").relative_to(destination).as_posix(),
+              "task_identity": seal["task_identity"], "profile": profile.receipt(), "members": members,
+              "source": seal.get("source"), "data": data_binding(seal), "readiness": operational_readiness()}
+    write(destination / ARCHIVE, record)
+    digest = sha(destination / ARCHIVE)
+    verify_archive(destination, digest)
+    return {"status": "sealed", "outcome": outcome, "manifest_sha256": digest,
+            "task_identity": seal["task_identity"], "archive_root": str(destination)}
+
+
+def verify_archive(root, expected):
+    root = real_directory(root)
+    if not isinstance(expected, str) or not HASH.fullmatch(expected) or sha(root / ARCHIVE) != expected:
+        raise Invalid("archive manifest does not match external trusted digest")
+    record = read(root / ARCHIVE)
+    required = {"schema", "kind", "run_id", "outcome", "task_path", "seal_path", "task_identity",
+                "profile", "members", "source", "data", "readiness"}
+    if (not isinstance(record, dict) or set(record) != required or record["schema"] != 1
+            or record["kind"] != "complete_private_delivery" or record["outcome"] not in
+            {"easy", "bench_output", "invalid", "incomplete"}):
+        raise Invalid("invalid private archive manifest schema")
+    observed = manifest_inventory(root)
+    del observed[ARCHIVE]
+    members = record["members"]
+    if not isinstance(members, dict) or set(members) != set(observed):
+        raise Invalid("archive inventory has missing or unlisted members")
+    extra = {"archive_mode", "original_mode", "origin", "source_sha256", "format", "producer",
+             "native_or_derived", "profile", "task_identity", "run_id"}
+    run_id = path_key(record["run_id"])
+    if "/" in run_id or record["seal_path"] != f"evidence/{run_id}/raw/seal.json":
+        raise Invalid("archive seal path is not bound to the run identity")
+    seal = read(root / record["seal_path"])
+    profile = seal_valid(seal)
+    task_path = root / path_key(record["task_path"])
+    if (roots(task_path, seal).as_posix() != record["task_path"] or seal["task_identity"] != record["task_identity"]
+            or profile.receipt() != record["profile"] or record["data"] != data_binding(seal)
+            or record["source"] != seal.get("source")):
+        raise Invalid("archive task, source, data or profile identity mismatch")
+    verify(task_path, seal["task"], cap=CAP)
+    if profile.name == OFFICIAL:
+        taxonomy_permissions(root, task_path)
+    if record["outcome"] in {"easy", "bench_output"}:
+        from .workflow import scientific_example_excluded
+
+        if scientific_example_excluded(task_path, seal):
+            raise Invalid("public-label-recovery example cannot have an accepted archive")
+    for name, entry in members.items():
+        path_key(name)
+        observed_row = observed[name]
+        if (not isinstance(entry, dict) or set(entry) != set(observed_row) | extra
+                or {key: entry[key] for key in observed_row} != observed_row
+                or entry["archive_mode"] != stat.S_IMODE((root / name).lstat().st_mode)
+                or (entry["run_id"], entry["profile"], entry["task_identity"]) !=
+                (run_id, profile.name, seal["task_identity"])):
+            raise Invalid(f"archive member identity mismatch at {name}")
+        origin = entry["origin"]
+        expected_kind, expected_producer, expected_lineage = member_origin(name)
+        if origin is None:
+            expected_lineage = "derived"
+            if observed_row["type"] != "directory" or entry["original_mode"] is not None:
+                raise Invalid(f"missing source provenance at {name}")
+        elif (path_key(origin) != ("frozen/task/" + name[len(record["task_path"]) + 1:]
+                                  if name.startswith(record["task_path"] + "/")
+                                  else "frozen/task" if name == record["task_path"]
+                                  else "frozen/seal.json" if name == record["seal_path"]
+                                  else name.removeprefix(f"evidence/{run_id}/raw/"))
+              or type(entry["original_mode"]) is not int
+              or not 0 <= entry["original_mode"] <= 0o7777):
+            raise Invalid(f"invalid original mode at {name}")
+        if ((entry["format"], entry["producer"], entry["native_or_derived"]) !=
+                (expected_kind, expected_producer, expected_lineage)
+                or entry["source_sha256"] != (observed_row.get("sha256") if origin else None)):
+            raise Invalid(f"archive original provenance mismatch at {name}")
+    validate_readiness(record["readiness"])
+    return {"status": "passed", "manifest_sha256": expected, "task_identity": seal["task_identity"],
+            "outcome": record["outcome"], "members": len(members)}

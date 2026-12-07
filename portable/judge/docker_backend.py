@@ -11,8 +11,9 @@ import time
 from uuid import uuid4
 
 from portable.images import learner_docker_host
+from portable.profiles import from_seal
 
-from judge_run import MAX_TOOL_SECONDS, OUTPUT_BYTES, RunError, kill_group, manifest
+from judge_run import OUTPUT_BYTES, RunError, kill_group, manifest
 from judge_resources import (
     LearnerLimitExceeded, MEMORY_BYTES, ResourceSetupError, SUBMISSION_OUTPUT_BYTES, output_bytes,
 )
@@ -63,6 +64,7 @@ class DockerShell:
                  submission_limit=SUBMISSION_OUTPUT_BYTES, build):
         if not fixture and (memory, submission_limit) != (MEMORY_BYTES, SUBMISSION_OUTPUT_BYTES):
             raise RunError("Formal Docker limits are fixed")
+        self.profile = from_seal(build)
         self.image_id = build["image_id"]
         self.expected_image = build["inspector"]
         self.required_packages = build["science_package_versions"]
@@ -137,7 +139,7 @@ class DockerShell:
             result = self.docker_call(
                 "create", "--name", self.name, "--label", f"{LABEL}={self.token}",
                 "--pull", "never", "--platform", "linux/arm64",
-                "--network", "none", "--cgroupns", "private", "--ipc", "private",
+                "--network", self.profile.docker_network, "--cgroupns", "private", "--ipc", "private",
                 "--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--read-only", "--restart", "no", "--log-driver", "none", "--pids-limit", "512",
                 "--memory", str(self.memory), "--memory-swap", str(self.memory), "--cpus", "4",
@@ -159,11 +161,11 @@ class DockerShell:
                     or host["IpcMode"] != "private" or host["CgroupnsMode"] != "private"
                     or host["CapDrop"] != ["ALL"] or host["CapAdd"]
                     or not host["ReadonlyRootfs"] or host["Devices"] or host["DeviceRequests"]
-                    or host["NetworkMode"] != "none" or host["PortBindings"]
+                    or host["NetworkMode"] != self.profile.docker_network or host["PortBindings"]
                     or host["SecurityOpt"] != ["no-new-privileges"]
                     or (host["Memory"], host["MemorySwap"], host["NanoCpus"]) != (
                         self.memory, self.memory, 4_000_000_000)
-                    or set(inspected["NetworkSettings"]["Networks"]) != {"none"}):
+                    or set(inspected["NetworkSettings"]["Networks"]) != {self.profile.docker_network}):
                 raise RunError("Docker effective boundary configuration differs from contract")
             observed = {(mount["Type"], mount["Source"], mount["Destination"], mount["RW"])
                         for mount in inspected["Mounts"]}
@@ -228,8 +230,11 @@ class DockerShell:
 
     def audit(self, *, missing=(), host_targets=()):
         source = f"PRIVATE_PATHS = {list(missing)!r}\nHOST_TARGETS = {list(host_targets)!r}\n"
+        from .public_probe import probe_source
+
+        script = probe_source((HERE / "probe.py").read_text(), network=self.profile.docker_network)
         result = self.run({"command": "exec python3 -I - <<'PYTHON'\n" + source
-                           + (HERE / "probe.py").read_text() + "\nPYTHON"}, audit=True)
+                           + script + "\nPYTHON"}, audit=True)
         if result["exit_code"] != 0 or result["timed_out"]:
             raise RunError(f"Docker boundary probe failed: {result['output']}")
         probe = json.loads(result["output"])
@@ -279,8 +284,8 @@ class DockerShell:
         timeout = arguments.get("timeout_seconds", 300)
         if not isinstance(source, str):
             raise RunError("Expected a Bash command string")
-        if type(timeout) is not int or not 1 <= timeout <= MAX_TOOL_SECONDS:
-            raise RunError(f"timeout_seconds must be an integer from 1 to {MAX_TOOL_SECONDS}")
+        if type(timeout) is not int or not 1 <= timeout <= self.profile.seconds:
+            raise RunError(f"timeout_seconds must be an integer from 1 to {self.profile.seconds}")
         started = time.monotonic()
         if attempt:
             attempt.remaining("before_tool")

@@ -112,6 +112,7 @@ def score_fixture(root):
     environment = task / "environment"
     write(run / "build/receipt.json", {"status": "passed", "task_identity": seal["task_identity"],
           "docker_engine_id": "fixture-engine", "image_id": "fixture-image",
+          "profile": seal["profile"], "source": seal["source"],
           "context_sha256": identity(inventory(environment)), "dockerfile_sha256": sha(environment / "Dockerfile"),
           "base": read(ROOT / "locks/upstream.json")["base_image"],
           "base_config_sha256": sha(ROOT / "locks/base-rootfs.json")})
@@ -124,6 +125,7 @@ def score_fixture(root):
     write(manifest, [{"path": output.name, "type": "file", "size": output.stat().st_size, "sha256": sha(output)}])
     write(run / "judge/receipt/receipt.json", {
         **completed_judge(), "task_identity": seal["task_identity"], "image_id": "fixture-image",
+        "profile": seal["profile"], "source": seal["source"],
         "output_manifest_sha256": sha(manifest),
     })
     proof = {name: inventory(run / location) for name, location in (

@@ -9,6 +9,7 @@ import sys
 from . import acceptance, live, reproduce, runtime, workflow
 from .images import ROOT
 from .integrity import Blocked, write
+from .profiles import OFFICIAL, PROFILES
 
 
 def base(command):
@@ -39,11 +40,16 @@ def workflow_cli(args):
     attest.add_argument("--request", required=True, type=Path)
     attest.add_argument("--artifacts", required=True, type=Path)
     for command in ("init", "status", "role-export", "role-import", "orca-dispatch", "freeze-plan",
-                    "freeze-task", "build", "accept", "public-export", "judge", "score", "revision", "archive"):
+                    "freeze-task", "build", "accept", "public-export", "export-task", "judge", "score", "revision", "archive"):
         op = commands.add_parser(command)
         config_run(op)
         if command == "init":
             op.add_argument("--config", required=True, type=Path)
+            op.add_argument("--profile", choices=PROFILES, default=OFFICIAL)
+        if command == "export-task":
+            op.add_argument("--output", required=True, type=Path)
+        if command == "archive":
+            op.add_argument("--delivery-root", type=Path)
         if command in {"role-export", "role-import", "orca-dispatch"}:
             role_option(op)
         if command == "role-import":
@@ -59,12 +65,36 @@ def workflow_cli(args):
             op.add_argument("--auth-file", help="Existing local ChatGPT auth reference", type=Path, required=True)
         if command == "revision":
             op.add_argument("--reason", required=True)
+    verify_archive = commands.add_parser("verify-archive")
+    config_runtime(verify_archive, inherited=True)
+    verify_archive.add_argument("--archive-root", required=True, type=Path)
+    verify_archive.add_argument("--expected-manifest-sha256", required=True)
+    native = commands.add_parser("native-analysis-input")
+    config_runtime(native, inherited=True)
+    native.add_argument("--trial-root", required=True, type=Path)
+    native.add_argument("--result-sha256", required=True)
+    native.add_argument("--trajectory-sha256", required=True)
+    native.add_argument("--agent", required=True)
+    native.add_argument("--model", required=True)
+    native.add_argument("--output", required=True, type=Path)
     opts = parser.parse_args(args)
+    if opts.command == "native-analysis-input":
+        from .native_trajectory import analysis_input
+
+        return analysis_input(opts.trial_root, opts.result_sha256, opts.trajectory_sha256,
+                              opts.agent, opts.model, opts.runtime_root, opts.output)
+    from . import delivery
+    if opts.command == "verify-archive":
+        return delivery.verify_archive(opts.archive_root, opts.expected_manifest_sha256)
+    if opts.command == "export-task" and not (opts.run / "state.json").exists():
+        return delivery.export_task(opts.run, opts.output)
+    if opts.command == "archive" and opts.delivery_root is not None and not (opts.run / "state.json").exists():
+        return delivery.deliver(opts.run, None, opts.delivery_root)
     if opts.command == "role-attest":
         return workflow.role_claim(opts.request, opts.artifacts)
     if opts.command == "init":
         opts.run.parent.mkdir(parents=True, exist_ok=True)
-        workflow.init(opts.run, opts.config)
+        workflow.init(opts.run, opts.config, opts.profile)
     with workflow.locked(opts.run) as (run, state):
         command = opts.command
         if command in ("init", "status"):
@@ -83,13 +113,22 @@ def workflow_cli(args):
             return workflow.seal_task(run, state)
         if command in {"build", "accept", "public-export"}:
             return live.build_accept_export(run, state, command, opts.runtime_root.resolve())
+        if command == "export-task":
+            return delivery.export_task(run, opts.output, state)
         if command == "judge":
             return live.judge(run, state, opts.runtime_root.resolve(), opts.auth_file)
         if command == "score":
             return live.score(run, state, opts.runtime_root.resolve())
         if command == "revision":
             return workflow.revise(run, state, opts.reason)
-        return workflow.archive(run, state)
+        if opts.delivery_root is None:
+            return workflow.archive(run, state)
+        delivery.safe_target(opts.delivery_root, run)
+        if state["state"] in {"easy", "hard_approved"}:
+            task, seal, _ = workflow.frozen(run, state)
+            if not workflow.scientific_example_excluded(task, seal):
+                workflow.archive(run, state)
+        return delivery.deliver(run, state, opts.delivery_root)
 
 
 def run_cli(entry, args):
@@ -103,7 +142,8 @@ def run_cli(entry, args):
         return runtime.bootstrap(opts.profile, opts.runtime_root)
     if entry == "reproduce":
         parser.add_argument("--example", choices=("spatial-domain",), required=True)
-        parser.add_argument("--phase", choices=("prepare", "build", "fixture", "baselines", "frozen-output-ingest"), required=True)
+        parser.add_argument("--profile", choices=PROFILES, default=OFFICIAL)
+        parser.add_argument("--phase", choices=("prepare", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"), required=True)
         config_run(parser, "--run-root")
         config_runtime(parser)
         parser.add_argument("--seed-file", type=Path, help="Local seed file for prepare only")
@@ -113,23 +153,36 @@ def run_cli(entry, args):
         result_file = opts.run_root / "phase-status" / f"{opts.phase}.json"
         detached = not opts.run_root.exists()
         try:
-            result = reproduce.reproduce(opts.run_root.absolute(), opts.runtime_root.resolve(), opts.phase, opts.seed_file)
+            result = reproduce.reproduce(opts.run_root.absolute(), opts.runtime_root.resolve(), opts.phase, opts.seed_file, opts.profile)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             if not detached or opts.run_root.is_dir():
                 failure = result_file
                 if failure.exists():
                     failure = failure.with_name(f"{opts.phase}-last-error.json")
+                frozen_seal = opts.run_root / "frozen/seal.json"
+                from .integrity import read
+                seal = read(frozen_seal) if frozen_seal.is_file() else {}
                 write(failure, {"status": "blocked" if isinstance(error, Blocked) else "failed",
-                                "phase": opts.phase, "reason": str(error)})
+                                "phase": opts.phase, "reason": str(error), "source": seal.get("source"),
+                                "profile": seal.get("profile"), "task_identity": seal.get("task_identity")})
             raise
         write(result_file, result)
         return result
     from . import release
     if entry == "check":
         config_runtime(parser)
-        parser.add_argument("--suite", choices=("source", "release"), required=True)
+        parser.add_argument("--suite", choices=("source", "release", "official"), required=True)
         parser.add_argument("--evidence", required=True, type=Path)
+        parser.add_argument("--task-root", type=Path)
+        parser.add_argument("--official-root", type=Path)
         opts = parser.parse_args(args)
+        if opts.suite == "official":
+            from .official import check_official
+            if not opts.task_root or not opts.official_root:
+                parser.error("official checks require --task-root and --official-root")
+            return check_official(opts.task_root, opts.official_root, opts.evidence, opts.runtime_root.resolve())
+        if opts.task_root or opts.official_root:
+            parser.error("task roots apply only to the official suite")
         return release.check(opts.suite, opts.evidence)
     config_runtime(parser)
     parser.add_argument("--version", required=True)
@@ -150,7 +203,7 @@ def main():
         print(json.dumps({"status": status, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 3 if status == "blocked" else 1
     print(json.dumps(output, ensure_ascii=False, sort_keys=True))
-    return 0
+    return 1 if output.get("status") == "user_author_draft" else 0
 
 
 if __name__ == "__main__":

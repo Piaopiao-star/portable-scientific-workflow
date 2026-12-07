@@ -9,11 +9,14 @@ from .images import ROOT, docker_ready, fresh_build, verified_build
 from .integrity import Invalid, identity, inventory, read, real_directory, sha, verify, write
 from .runtime import component_codex, component_python, download_spatial
 from .workflow import check_seal, seal_task
+from .profiles import OFFICIAL, from_seal
+from .task_modes import task_modes
 
 EXAMPLE = ROOT / "examples/spatial-domain"
+OFFICIAL_TASK = ROOT / "tasks/life-sciences/biology/spatial-domain"
 
 
-def prepare(run, runtime, seed_file=None):
+def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL):
     runtime_pin = read(runtime / "bootstrap.json")
     interpreter = component_python(runtime)
     if subprocess.check_output([str(interpreter), "--version"], text=True).strip() != runtime_pin["python"]:
@@ -24,7 +27,7 @@ def prepare(run, runtime, seed_file=None):
     private = run / "private"
     private.mkdir(mode=0o700)
     task = run / "draft/task"
-    shutil.copytree(EXAMPLE / "task", task, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(OFFICIAL_TASK if profile_name == OFFICIAL else EXAMPLE / "task", task, ignore=shutil.ignore_patterns("__pycache__"))
     raw = private / "raw"
     if seed_file is not None:
         token = seed_file.read_text().strip()
@@ -39,20 +42,27 @@ def prepare(run, runtime, seed_file=None):
         subprocess.run([str(interpreter), "-I", "-B", str(EXAMPLE / "prepare_inputs.py"),
                         "--raw", str(raw), "--private", str(private), "--task", str(task)],
                        env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    if profile_name == OFFICIAL:
+        task_modes(task, prepare=True)
     write(private / "manifest.json", inventory(private))
     seal = seal_task(run, example={"name": "spatial-domain", "origin": "pinned sourced example",
                                    "data_lock_sha256": sha(EXAMPLE / "data.lock.json"),
                                    "prep_runtime": runtime_pin,
                                    "seed_commitment": read(private / "data-provenance.json")[
-                                       "preparation_seed_commitment"]})
+                                       "preparation_seed_commitment"]}, profile_name=profile_name)
     with (run / "scientific-controls.log").open("x") as log:
         controls = [str(interpreter), "-I", "-B", str(EXAMPLE / "scientific_controls.py"),
                     "--evidence", str(run / "scientific-controls")]
         subprocess.run(controls, env={**env, "PORTABLE_CONTROL_TASK": str(run / "frozen/task")},
                        stdout=log, stderr=subprocess.STDOUT, check=True)
     check_seal(run)
+    if profile_name == OFFICIAL:
+        subprocess.run([str(interpreter), "-B", "-m", "portable.scientific_equivalence",
+                        str(run / "frozen/task"), str(run / "scientific-equivalence")],
+                       cwd=ROOT, env=env, check=True)
     result = {"status": "passed", "run_kind": "example_preparation", "task_identity": seal["task_identity"],
-              "not_historical_identity": True, "original_sources": 29,
+              "not_historical_identity": True, "original_sources": 29, "profile": seal["profile"],
+              "source": seal["source"], "data": seal["data"],
               "public_identity": seal["hashes"]["public"],
               "private_manifest_sha256": sha(private / "manifest.json"),
               "science_controls_sha256": sha(run / "scientific-controls/metrics.json")}
@@ -60,13 +70,26 @@ def prepare(run, runtime, seed_file=None):
     return result
 
 
-def reproduce(run, runtime, phase, seed_file):
+def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     if phase == "prepare":
-        return prepare(run, runtime, seed_file)
-    engine_id = docker_ready()
+        return prepare(run, runtime, seed_file, profile_name=profile_name)
     task, seal = check_seal(run)
-    if read(run / "prepare.json")["task_identity"] != seal["task_identity"]:
+    profile = from_seal(seal, profile_name)
+    preparation = read(run / "prepare.json")
+    if preparation["task_identity"] != seal["task_identity"] or (
+            preparation.get("profile") != seal.get("profile")):
         raise Invalid("example preparation receipt differs from the task freeze")
+    if phase == "comparator":
+        if profile.name != OFFICIAL:
+            raise Invalid("comparator belongs to the official profile")
+        interpreter = component_python(runtime)
+        command = [str(interpreter), "-I", "-B", str(task / "authoring/evidence/comparator.py"),
+                   "--task", str(task), "--destination", str(run / "comparator"),
+                   "--task-identity", seal["task_identity"]]
+        subprocess.run(command, cwd=ROOT, check=True)
+        check_seal(run)
+        return {**read(run / "comparator/RESULT.json"), "profile": profile.receipt(), "source": seal["source"]}
+    engine_id = docker_ready()
     if phase == "build":
         return fresh_build(task, seal, run / "build")
     build = verified_build(task, seal, run / "build")
@@ -75,28 +98,46 @@ def reproduce(run, runtime, phase, seed_file):
     if phase == "fixture":
         interpreter = component_python(runtime)
         subprocess.run([str(interpreter), "-B", "-m", "portable.judge.fixture", str(run / "fixture"),
-                        "--build-receipt", str(run / "build/receipt.json"), "--codex-bin",
+                        "--build-receipt", str(run / "build/receipt.json"), "--task-root", str(task), "--codex-bin",
                         str(component_codex(runtime))], cwd=ROOT, check=True)
         subprocess.run([str(interpreter), "-B", "-m", "portable.auth.test_auth_preflight",
                         "--evidence", str(run / "auth-fixture")], cwd=ROOT, check=True,
                        env={**os.environ, "PORTABLE_CODEX_BIN": str(component_codex(runtime)),
                             "PORTABLE_AUTH_WORK_ROOT": str(runtime)})
-        result = {"status": "passed", "run_kind": "offline_fixture", "image_id": build["image_id"],
+        result = {"status": "passed", "run_kind": "no_model_fixture", "image_id": build["image_id"],
+                  "profile": profile.receipt(), "source": seal["source"],
                   "fixture_sha256": sha(run / "fixture/RESULT.json")}
         write(run / "fixture.json", result)
         return result
     if phase == "baselines":
         return baselines(run, runtime, run / "acceptance", engine_id=engine_id)
+    if phase == "comparator-ingest":
+        if profile.name != OFFICIAL:
+            raise Invalid("comparator score belongs to the official profile")
+        proof = read(run / "comparator/RESULT.json")
+        root = run / "comparator/output"
+        if (proof["task_identity"] != seal["task_identity"] or proof["status"] != "completed"
+                or proof["selection_sha256"] != sha(run / "comparator/selection.json")
+                or {item.name: sha(item) for item in root.iterdir()} != proof["output"]
+                or type(proof["local_score"]) is not int or proof["local_score"] not in (0, 1)):
+            raise Invalid("author comparator inputs or output identities changed")
+        return ingest(run, runtime, run / "comparator-harbor", root, expected=proof["local_score"],
+                      kind="author_comparator_ingest", engine_id=engine_id,
+                      origin={"comparator_result_sha256": sha(run / "comparator/RESULT.json"),
+                              "selection_sha256": proof["selection_sha256"]})
     baseline_receipt = run / "acceptance/receipt.json"
     proof = read(baseline_receipt)
     recorded = proof["trials"]["oracle"]
     if (proof["task_identity"] != seal["task_identity"] or proof["status"] != "passed"
-            or proof["docker_engine_id"] != engine_id):
+            or proof["docker_engine_id"] != engine_id or from_seal(proof) != profile
+            or proof.get("source") != seal.get("source")):
         raise Invalid("no valid Oracle from this task and Docker engine")
     job = run / "acceptance/jobs/oracle"
     oracle = trial_result(job, 1, agent="oracle", task=task,
                           task_source={"name": recorded["task_name"], "checksum": recorded["task_checksum"]})
-    if oracle != recorded:
+    engine_observation = recorded.get("engine_observation")
+    if (engine_observation != {"observer_sha256": sha(run / "acceptance/oracle-runtime/observer.json")}
+            or oracle != {key: value for key, value in recorded.items() if key != "engine_observation"}):
         raise Invalid("Oracle official result changed before ingest")
     output = job / oracle["trial"] / "artifacts/output"
     verify(output, proof["oracle_output"])

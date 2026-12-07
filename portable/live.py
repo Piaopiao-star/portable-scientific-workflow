@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 from .acceptance import baselines, bytes_only, ingest
 from .images import docker_ready, fresh_build, verified_build
-from .integrity import Invalid, OUTPUT_CAP, PUBLIC_CAP, identity, inventory, read, sha, subtree, verify, write
+from .integrity import Blocked, Invalid, OUTPUT_CAP, PUBLIC_CAP, identity, inventory, read, sha, subtree, verify, write
+from .profiles import OFFICIAL, from_seal
 from .runtime import component_codex
 from .workflow import ROLES, classify, export_role, frozen, move, require, require_completed_judge
 
@@ -67,7 +68,8 @@ def build_accept_export(run, state, command, runtime):
         if sha(public / "instruction.md") != seal["hashes"]["instruction"]:
             raise Invalid("export instruction does not match trusted freeze")
         result = {"status": "passed", "task_identity": seal["task_identity"], "public_identity": seal["hashes"]["public"],
-                  "instruction_sha256": seal["hashes"]["instruction"]}
+                  "instruction_sha256": seal["hashes"]["instruction"],
+                  "profile": seal.get("profile"), "source": seal.get("source")}
         write(public / "export.json", result)
         proof["public"] = inventory(public)
         move(run, state, "public_exported", proof=proof)
@@ -76,8 +78,10 @@ def build_accept_export(run, state, command, runtime):
 
 def judge(run, state, runtime, auth_file):
     require(state, "public_exported")
-    engine_id = docker_ready()
     task, seal, proof = frozen(run, state)
+    if from_seal(seal).name == OFFICIAL:
+        raise Blocked("Formal public Judge requires verified public-only egress and private-network isolation")
+    engine_id = docker_ready()
     build = verified_build(task, seal, run / "build")
     if engine_id != build["docker_engine_id"]:
         raise Invalid("Judge CLI context differs from the audited Docker engine")
@@ -123,7 +127,8 @@ def scoring_input(run, state):
     build = verified_build(task, seal, run / "build")
     attempt = read(run / "judge/receipt/receipt.json")
     require_completed_judge(attempt)
-    if attempt.get("task_identity") != seal["task_identity"] or attempt.get("image_id") != build["image_id"]:
+    if (attempt.get("task_identity") != seal["task_identity"] or attempt.get("image_id") != build["image_id"]
+            or from_seal(attempt) != from_seal(seal) or attempt.get("source") != seal.get("source")):
         raise Invalid("Judge attempt belongs to a different task or image")
     check_judge_output(run, attempt, proof["judge_output"])
     subject = {"task_identity": seal["task_identity"], "seal_sha256": state["seal_sha256"],
@@ -131,7 +136,8 @@ def scoring_input(run, state):
                "judge_receipt_sha256": sha(run / "judge/receipt/receipt.json"),
                "judge_output_manifest_sha256": attempt["output_manifest_sha256"],
                "public_identity": identity(proof["public"]), "build_identity": identity(proof["build"]),
-               "judge_thread": attempt["thread_id"], "judge_turn": attempt["turn_id"]}
+               "judge_thread": attempt["thread_id"], "judge_turn": attempt["turn_id"],
+               "profile": seal.get("profile"), "source": seal.get("source")}
     return attempt, build, proof, subject
 
 
@@ -160,6 +166,10 @@ def score(run, state, runtime):
                 or result["task_identity"] != subject["task_identity"]
                 or result["docker_engine_id"] != build["docker_engine_id"]):
             raise Invalid("score is not bound to the original Judge output, task and engine")
+        profile = from_seal(attempt)
+        if profile.name == OFFICIAL and (result.get("reward") not in (0, 1) or from_seal(result) != profile
+                                         or result.get("source") != attempt.get("source")):
+            raise Invalid("official independent score requires the same profile and a binary reward")
         classification = classify(attempt, result)
         proof["score"] = inventory(base / "harbor")
         record.update(status="passed", official_score_sha256=sha(base / "harbor/receipt.json"))

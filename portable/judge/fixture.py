@@ -22,6 +22,7 @@ from .local_judge import (
 )
 from judge_smoke import FixtureHandler
 from portable.integrity import read
+from portable.profiles import OFFICIAL, from_seal
 
 ALLOCATE = """import mmap, sys, time
 length = 48 * 1024**2
@@ -263,6 +264,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("evidence", type=Path)
     cli.add_argument("--build-receipt", required=True, type=Path)
+    cli.add_argument("--task-root", type=Path)
     cli.add_argument("--codex-bin", type=Path, default=DEFAULT_CODEX)
     args = cli.parse_args()
     build = read(args.build_receipt)
@@ -300,6 +302,12 @@ def main():
                    ["sleep 1.1; echo first", "sleep 12"], build=build, codex=args.codex_bin, seconds=5, fail_reason="attempt_wall_clock")),
                 ("partial-json-rpc", lambda: partial_json_rpc(target / "partial-rpc")),
             ]
+            if from_seal(build).name == OFFICIAL:
+                if args.task_root is None:
+                    cli.error("official fixture needs the frozen task root")
+                from .mode_fixture import root_stage
+                cases.append(("root-stage-nonroot-task-modes", lambda: root_stage(
+                    args.task_root, target / "mode-fixture", build)))
             for name, case in cases:
                 print(f"START {name}", flush=True)
                 try:

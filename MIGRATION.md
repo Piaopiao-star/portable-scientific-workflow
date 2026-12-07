@@ -23,3 +23,11 @@
 - Reviewer 导入和 hard 归档复核完整原始 rollout 的线程独立性、请求与产物绑定。原始路径留在可信 run 记录，归档保存摘要及绑定字段。
 - 评分器错误后可在保持原 Judge 和输出身份时重试，尝试按编号保留。科学变更仍走 revision。
 - 启动器共享运行时根和解释器选择。Mac build、Harbor 与 learner 的 endpoint 使用同一 daemon 审计记录。
+
+## v0.2.0 官方任务派生
+
+该版本从无父发布根 `25d2c6c729c6c7ed4a9bfae56059cba024964b7c` 派生。空间域新模板位于 `tasks/life-sciences/biology/spatial-domain/`。原 `examples/spatial-domain/task/` 作为旧 7,200 秒离线模板保留。两者保留相同 29 项数据锁、生成算法、donor 切分、真值、参考求解器、私有评分器、四阈值和 1e-8 容差。新公开脚本保留解析和指标计算，移除了 query gate 常量和 grade 函数。官方测试入口改为严格检查二元 reward 后写入字面 0 或 1。官方测试镜像的依赖表增加 canary，工件父目录显式创建。
+
+`portable/profiles.py` 固定 28,800/public 和 7,200/offline 两种定义。新配置、数据引用、封存、导出、镜像、官方评分及归档分别绑定 source 和 profile。 `portable/delivery.py` 复制冻结字节并以外部 SHA 做归档核验。 `portable/task_modes.py` 检查 0644/0755 标准执行视图。 `portable/harbor_observer.py` 为每次原生试验记录临时目录和实时容器/exec 证据，内存与 swap 合计值分别解释。
+
+官方 26 检查、repo rubric consistency、README generator 和相对依赖固定于 `vendor/terminal-bench-science/`，并保留原许可证与官方文件锁。上游 commit `62f1ce929901a5bb2c44611d2f9125eed39e4ef9`，冻结补充摘要 `5186118baefe6966a7a63388dc6a59fa9326f229f509d2b0afab2c68a6bd7d3a`。Docker 官方 CI 未 pin Harbor，hosted 分支固定 0.24.0。本项目仍使用 0.28.0，当前 CI 兼容性为未运行。附录的 S1/E1–E4 对应科学准入、权限、版本记录、运行资源、临时目录和持续事件。

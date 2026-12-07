@@ -1,4 +1,5 @@
 """Shared Codex app-server protocol and file receipts for the Mac controller."""
+from copy import deepcopy
 import datetime as dt
 import hashlib
 import json
@@ -87,6 +88,15 @@ DYNAMIC_TOOL = {
         "additionalProperties": False,
     },
 }
+
+
+def dynamic_tool(profile):
+    spec = deepcopy(DYNAMIC_TOOL)
+    spec["inputSchema"]["properties"]["timeout_seconds"]["maximum"] = profile.seconds
+    if profile.docker_network == "bridge":
+        spec["description"] = spec["description"].replace(
+            "Network is unavailable.", "The scientific environment has public network access.")
+    return spec
 
 
 def enumerated_tools(specs):
@@ -318,13 +328,14 @@ class AppServer:
             if (account.get("account") or {}).get("type") != "chatgpt":
                 raise RunError("App-server did not find a signed-in ChatGPT account")
         self.receipt["auth_mode"] = "fixture" if fixture else "chatgpt"
+        spec = dynamic_tool(self.shell.profile) if self.shell is not None else DYNAMIC_TOOL
         params = {
             "model": MODEL, "modelProvider": "openai", "allowProviderModelFallback": False,
             "cwd": "/app", "environments": [], "ephemeral": True,
             "approvalPolicy": "never", "sandbox": "read-only",
             "baseInstructions": "You are solving a scientific task. Use the supplied isolated tool and task instruction.",
-            "developerInstructions": DYNAMIC_TOOL["description"],
-            "dynamicTools": [DYNAMIC_TOOL], "experimentalRawEvents": True,
+            "developerInstructions": spec["description"],
+            "dynamicTools": [spec], "experimentalRawEvents": True,
         }
         if effort:
             params["config"] = {"model_reasoning_effort": effort}

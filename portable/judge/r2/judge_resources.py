@@ -39,13 +39,14 @@ def output_bytes(root):
 class AttemptDeadline:
     """One monotonic deadline for formal control-plane RPC and tool execution."""
 
-    def __init__(self, seconds):
+    def __init__(self, seconds, *, clock=time.monotonic):
+        self.clock = clock
         self.seconds = seconds
-        self.started = time.monotonic()
+        self.started = self.clock()
         self.end = self.started + seconds
 
     def remaining(self, phase):
-        remaining = self.end - time.monotonic()
+        remaining = self.end - self.clock()
         if remaining <= 0:
             raise LearnerLimitExceeded("attempt_wall_clock", {
                 "phase": phase, "limit_seconds": self.seconds,

@@ -1,0 +1,292 @@
+{
+  "official_commit": "62f1ce929901a5bb2c44611d2f9125eed39e4ef9",
+  "checks": [
+    {
+      "name": "Canary strings",
+      "path": "ci_checks/check-canary.sh",
+      "sha256": "77fa129598175c60a26684cc333a07e860773cd994a13c2f49eb923d840b3413",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-canary.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Dockerfile refs",
+      "path": "ci_checks/check-dockerfile-references.sh",
+      "sha256": "28afe5f1a725f8db182e2720daa3a6ff60b80117e2b14f14053603836773c674",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-dockerfile-references.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Dockerfile sanity",
+      "path": "ci_checks/check-dockerfile-sanity.sh",
+      "sha256": "bba3876a1758e2bb0585964cc4c7aa7d7896b7ae5776f4924f097c3158e81aaa",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-dockerfile-sanity.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Dockerfile platform",
+      "path": "ci_checks/check-dockerfile-platform.sh",
+      "sha256": "b27cf738313bceedf48f45d0dc870a9d4ee2f41766b9490ebab38e4d48dc661b",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-dockerfile-platform.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Absolute paths",
+      "path": "ci_checks/check-task-absolute-path.sh",
+      "sha256": "0b67011e67593ea697f7ce0c5ea29bc61cc0ed9b7a6bdf7b71312ae93db2a62f",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-absolute-path.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Test refs",
+      "path": "ci_checks/check-test-file-references.sh",
+      "sha256": "7da991e700288bdbe38bab6a867a4d6cec3f1a2702c0280d9da40615c05f7f46",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-test-file-references.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "test.sh sanity",
+      "path": "ci_checks/check-test-sh-sanity.sh",
+      "sha256": "ebb1a74ca2ce74dc877122a9f64dfc57243b15691d6e39265f4c0c08b8ca650d",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-test-sh-sanity.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task fields",
+      "path": "ci_checks/check-task-fields.sh",
+      "sha256": "bbb711170508b718309d117d0a1e74d47ef1f964e762664f605387f973624cae",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-fields.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task path",
+      "path": "ci_checks/check-task-path.sh",
+      "sha256": "0fbf267e25b79290b7260a1c842f0066e7e18d95ca6e12d35d2413d12e7327c7",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-path.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task structure",
+      "path": "ci_checks/check-task-structure.sh",
+      "sha256": "9041514407ce08e5d82aee3e5fabe594962314592734be3facb67702cbf5004a",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-structure.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task timeout cap",
+      "path": "ci_checks/check-task-timeout.sh",
+      "sha256": "0feee81ab013f84f58867cc80952acc5a38947a0c74d1712a40c33d8f62fe867",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-timeout.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Instruction suffix",
+      "path": "ci_checks/check-instruction-suffix.sh",
+      "sha256": "bffc0c5996449fd95efd4aad6f11f2ead11eb6c647fc22aa5a285f49f21f3cf4",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-instruction-suffix.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "GPU types",
+      "path": "ci_checks/check-gpu-types.sh",
+      "sha256": "bdb15c2ea59be3c8f70efd26de5fccfbbbfb0da337ea1b1a14eff81f7fcf0dbd",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-gpu-types.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task resources",
+      "path": "ci_checks/check-task-resources.sh",
+      "sha256": "6f313db7838cc556a15a8235aff7a0c7e7134a5661bf141f8db3e03bdfe6fbd8",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-resources.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Network policy",
+      "path": "ci_checks/check-allow-internet.sh",
+      "sha256": "fa39c1bf36dc162c53887ab2edc31979d2819d8fc54613de1f34c374f36105d9",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-allow-internet.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Verifier resources",
+      "path": "ci_checks/check-verifier-resources.sh",
+      "sha256": "6fa21b81a3b3646b2cf1b3dff1448c94bf5b5eed1f3ba2af107cd20fb25fc3a9",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-verifier-resources.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task slug length",
+      "path": "ci_checks/check-task-slug.sh",
+      "sha256": "8de1b9758bfc5ffd9bf73013103932a0990ed99c01b0d482b9e1c910619cc0a5",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-slug.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Separate verifier",
+      "path": "ci_checks/check-separate-verifier.sh",
+      "sha256": "45a623ab1ae628442bbdf12e0e55cab1074cd2c5812430c67c2dccd0a4bbca9a",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-separate-verifier.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Verifier tooling baked",
+      "path": "ci_checks/check-verifier-tooling-baked.sh",
+      "sha256": "3dda0253fa895bebb1a7f2ff52821868c7677881413484611a27bc5eefa97bd1",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-verifier-tooling-baked.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Trial network fetch",
+      "path": "ci_checks/check-trial-network-fetch.sh",
+      "sha256": "5d7ddd9544b9983f20eb0d75fe773e2b613529aa2339d559f11a266e90cb2ff2",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-trial-network-fetch.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Pip pinning",
+      "path": "ci_checks/check-pip-pinning.sh",
+      "sha256": "a5622097535ca643a24e3bf8441ef3cc8c89daa451106c48f8c9d2461d65bc6f",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-pip-pinning.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Pytest version pin",
+      "path": "ci_checks/check-pytest-version.sh",
+      "sha256": "2f87437daaf093b4bdef2a2fc48aa6478a244fd262da63ab136e85c322d0c2e3",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-pytest-version.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Nproc usage",
+      "path": "ci_checks/check-nproc.sh",
+      "sha256": "bb3283f31c5288ce9babb32e9ead3c3568174c106f78412dced58df223eb4096",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-nproc.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Compose host binds",
+      "path": "ci_checks/check-compose-host-binds.sh",
+      "sha256": "096f6ef95ca1633018375ca4b7e2aa871c2654e71571b77382ccc9298d022d64",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-compose-host-binds.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Binary reward",
+      "path": "ci_checks/check-binary-reward.sh",
+      "sha256": "3af7b045bf45a378b0c36618406cb039612d344166bec1eabbf67907cd3b7235",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-binary-reward.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    },
+    {
+      "name": "Task README",
+      "path": "ci_checks/check-task-readme.sh",
+      "sha256": "e48a327f1707df48c7aabb917b80ceafe2985587527d943c599cdd6ea8b3f16a",
+      "argv": [
+        "bash",
+        "<fixed-official-base>/ci_checks/check-task-readme.sh",
+        "tasks/life-sciences/biology/spatial-domain"
+      ],
+      "candidate_execution": "not-run"
+    }
+  ],
+  "note": "26 per-task checks extracted from official workflow; separate repo-level rubric consistency and PR/LLM/runtime checks are not replaced by this list"
+}

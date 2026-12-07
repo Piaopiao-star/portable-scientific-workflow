@@ -1,0 +1,680 @@
+{
+  "repository": "harbor-framework/terminal-bench-science",
+  "fixed_git_commit": "62f1ce929901a5bb2c44611d2f9125eed39e4ef9",
+  "downloads": {
+    "api/commit.json": {
+      "url": "https://api.github.com/repos/harbor-framework/terminal-bench-science/git/commits/62f1ce929901a5bb2c44611d2f9125eed39e4ef9",
+      "fetched_at_utc": "2026-12-07T08:22:00.517505+00:00",
+      "bytes": 1553,
+      "sha256": "c5f57731af5e89c65dee063f8a3257fbc8c8899039d835e3a3166fca447bf955",
+      "kind": "github_api"
+    },
+    "api/tree-recursive.json": {
+      "url": "https://api.github.com/repos/harbor-framework/terminal-bench-science/git/trees/0c9f8f85549babd3893a7c504a98f109e1aa6762?recursive=1",
+      "fetched_at_utc": "2026-12-07T08:22:02.637485+00:00",
+      "bytes": 3411811,
+      "sha256": "430bd5a60a9917f3a0782a2db0d17bf252daa477bb9a907bd9fa455eb09e4d5d",
+      "kind": "github_api"
+    },
+    "source/.github/pull_request_template.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/pull_request_template.md",
+      "fetched_at_utc": "2026-12-07T08:22:41.721464+00:00",
+      "bytes": 4655,
+      "sha256": "e254e830ba1ab24086602a087ece536690c2da1a81e2c525096fe030294ea211",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "3278134bd823d5e07ce8493877c5593a3f06d844",
+      "git_mode": "100644"
+    },
+    "source/.github/scripts/scrub_harbor_secrets.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/scrub_harbor_secrets.py",
+      "fetched_at_utc": "2026-12-07T08:22:46.429228+00:00",
+      "bytes": 6696,
+      "sha256": "e560d953530bb481b39cbbacf2efddd768b93650e714d2658530694fd9374615",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "bba23ab051f5a1be6dbf64a77b54423e444fa090",
+      "git_mode": "100644"
+    },
+    "source/.github/scripts/verify_trials.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/verify_trials.py",
+      "fetched_at_utc": "2026-12-07T08:22:48.490798+00:00",
+      "bytes": 28169,
+      "sha256": "6acdff1c330ff490bd3f532fe2ac93fde24ab051f658ddc6da3c5f2268d0015c",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "9092cd0afd31899db2f0dfa416d29b6217f97000",
+      "git_mode": "100644"
+    },
+    "source/.github/workflows/run-trials.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/workflows/run-trials.yml",
+      "fetched_at_utc": "2026-12-07T08:22:51.945879+00:00",
+      "bytes": 126871,
+      "sha256": "a20ea8c111bd4c7c5e453a1a19d327d4327876991c1f4389d684bdee1e42ef43",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "1351cd6c6d25e53a9df124a49c29bccab62b2f42",
+      "git_mode": "100644"
+    },
+    "source/.github/workflows/static-checks.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/workflows/static-checks.yml",
+      "fetched_at_utc": "2026-12-07T08:22:53.315808+00:00",
+      "bytes": 24073,
+      "sha256": "51d8c3a14d1b47793246ec4979bc9888829658cbdad360eab369257805831739",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "6b6420a987ccbceb50dd5f9a1214e5c38ec44420",
+      "git_mode": "100644"
+    },
+    "source/.github/workflows/validate-task.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/workflows/validate-task.yml",
+      "fetched_at_utc": "2026-12-07T08:23:00.309939+00:00",
+      "bytes": 44980,
+      "sha256": "aa784af5245ffff270d8041363085a6588f4307e572fd3e2617c6c3381716863",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "89333cc8eb521845b6e33e8afae929b003090915",
+      "git_mode": "100644"
+    },
+    "source/.github/workflows/verify-trials.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/workflows/verify-trials.yml",
+      "fetched_at_utc": "2026-12-07T08:23:01.499422+00:00",
+      "bytes": 34036,
+      "sha256": "4b136d467936b26b183bfbe8f5493a267032757e05e1421116ff08cda5994814",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "cb4b6fe55eb4f82b488e5324bef843d7f0dc2a9d",
+      "git_mode": "100644"
+    },
+    "source/AGENTS.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/AGENTS.md",
+      "fetched_at_utc": "2026-12-07T08:23:10.903791+00:00",
+      "bytes": 83030,
+      "sha256": "976601c6c6fc5a42c39508042080066b40ceb2d2b3ec6d448d8d542e6619493e",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "89b3ec20118461c706f61488e7cb27195396cb2f",
+      "git_mode": "100644"
+    },
+    "source/CONTRIBUTING.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/CONTRIBUTING.md",
+      "fetched_at_utc": "2026-12-07T08:23:12.483918+00:00",
+      "bytes": 85942,
+      "sha256": "fade35b7318acef909ba40f67f7343874dbbddd6fe2738a3d77ea15c64f1c238",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "5c58281c2902ccf6b0f390f7cab413d0045f799c",
+      "git_mode": "100644"
+    },
+    "source/LICENSE": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/LICENSE",
+      "fetched_at_utc": "2026-12-07T08:23:14.873037+00:00",
+      "bytes": 11351,
+      "sha256": "686163d3c26a71b124dc599a1706f2ed95a427b49250828f9d1b6af5daad5cf4",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "923b73ab1edf7d2e68c8375ef4fde095c9e72af8",
+      "git_mode": "100644"
+    },
+    "source/README.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/README.md",
+      "fetched_at_utc": "2026-12-07T08:23:16.803379+00:00",
+      "bytes": 28051,
+      "sha256": "ccb10101044012f993017d2ea6f6476966f61d3537c590bfb9b9373203271c9e",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "89594276ca88cdf39f7cdc61c29edb6570aec0d9",
+      "git_mode": "100644"
+    },
+    "source/RELEASING.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/RELEASING.md",
+      "fetched_at_utc": "2026-12-07T08:23:20.402190+00:00",
+      "bytes": 4165,
+      "sha256": "57bfa48e93276f5e7bae5d16de7acc72462ca3fa3059de02acbc5046f08a3d71",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "611d652d4474da1e441f0bc5960366303151d2db",
+      "git_mode": "100644"
+    },
+    "source/REVIEWING.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/REVIEWING.md",
+      "fetched_at_utc": "2026-12-07T08:23:22.720721+00:00",
+      "bytes": 31191,
+      "sha256": "85a3b6b07f8f1d4f86e2b4e516c5f479f5264833242a5bec61d95cdd13354112",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "f750e2bfc0ef1e77eb5f3f9d495a813b2d55d250",
+      "git_mode": "100644"
+    },
+    "source/TASK_REVIEW_AUTOMATION.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/TASK_REVIEW_AUTOMATION.md",
+      "fetched_at_utc": "2026-12-07T08:23:24.215531+00:00",
+      "bytes": 143817,
+      "sha256": "f147ecb303b080ff2f8d7001f44539e02f9dad75144add7cce252fceee2e222a",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "efa861f469478af1b3402a643c9e36cd998c49bf",
+      "git_mode": "100644"
+    },
+    "source/ci_checks/check-ai-detection.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-ai-detection.py",
+      "fetched_at_utc": "2026-12-07T08:23:27.358371+00:00",
+      "bytes": 3264,
+      "sha256": "e23603c837da745395b2527463f1828429a6e1e84ec4ef210bcd26dc7d23168c",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "33e297374502e377138b9c2b8b8841a86e4a467e",
+      "git_mode": "100644"
+    },
+    "source/ci_checks/check-allow-internet.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-allow-internet.sh",
+      "fetched_at_utc": "2026-12-07T08:23:30.327705+00:00",
+      "bytes": 8237,
+      "sha256": "fa39c1bf36dc162c53887ab2edc31979d2819d8fc54613de1f34c374f36105d9",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "f76c64c4342c17b9acfde3e3327c232b9d17927a",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-binary-reward.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-binary-reward.py",
+      "fetched_at_utc": "2026-12-07T08:23:33.074709+00:00",
+      "bytes": 26627,
+      "sha256": "6a3c5e11e370110069d9364215bd8f9dc3af9e0dd0a57b12561b66d69e4516e7",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "3c4b465ed537b0964f1c11ea143b889322379699",
+      "git_mode": "100644"
+    },
+    "source/ci_checks/check-binary-reward.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-binary-reward.sh",
+      "fetched_at_utc": "2026-12-07T08:23:34.892899+00:00",
+      "bytes": 323,
+      "sha256": "3af7b045bf45a378b0c36618406cb039612d344166bec1eabbf67907cd3b7235",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "92262ddc975d04868b93529b0bba8a0c05a7c498",
+      "git_mode": "100644"
+    },
+    "source/ci_checks/check-canary.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-canary.sh",
+      "fetched_at_utc": "2026-12-07T08:23:40.304785+00:00",
+      "bytes": 5991,
+      "sha256": "77fa129598175c60a26684cc333a07e860773cd994a13c2f49eb923d840b3413",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "1934e4c16cdde90435779061c83133b6d21b68ec",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-compose-host-binds.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-compose-host-binds.sh",
+      "fetched_at_utc": "2026-12-07T08:23:41.294114+00:00",
+      "bytes": 7494,
+      "sha256": "096f6ef95ca1633018375ca4b7e2aa871c2654e71571b77382ccc9298d022d64",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "da668dfe78f3f334017e1c0b4061b8b2a1da904d",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-dockerfile-platform.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-dockerfile-platform.sh",
+      "fetched_at_utc": "2026-12-07T08:23:43.101605+00:00",
+      "bytes": 2704,
+      "sha256": "b27cf738313bceedf48f45d0dc870a9d4ee2f41766b9490ebab38e4d48dc661b",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "644539171e06d27699d023cb468a1de747a47a48",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-dockerfile-references.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-dockerfile-references.sh",
+      "fetched_at_utc": "2026-12-07T08:23:43.940352+00:00",
+      "bytes": 994,
+      "sha256": "28afe5f1a725f8db182e2720daa3a6ff60b80117e2b14f14053603836773c674",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "4d9bbee5cc7b781ad7c89ad7573f762d9497375f",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-dockerfile-sanity.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-dockerfile-sanity.sh",
+      "fetched_at_utc": "2026-12-07T08:23:49.166625+00:00",
+      "bytes": 1549,
+      "sha256": "bba3876a1758e2bb0585964cc4c7aa7d7896b7ae5776f4924f097c3158e81aaa",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "44cb9ccab8db303bc4efe75077b3103f3115a8ce",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-gpu-types.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-gpu-types.sh",
+      "fetched_at_utc": "2026-12-07T08:23:51.141466+00:00",
+      "bytes": 4451,
+      "sha256": "bdb15c2ea59be3c8f70efd26de5fccfbbbfb0da337ea1b1a14eff81f7fcf0dbd",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "ea04d6d7e3006fe6de394f983aa71dc31b06bf6b",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-instruction-suffix.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-instruction-suffix.sh",
+      "fetched_at_utc": "2026-12-07T08:23:52.083623+00:00",
+      "bytes": 2156,
+      "sha256": "bffc0c5996449fd95efd4aad6f11f2ead11eb6c647fc22aa5a285f49f21f3cf4",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "23021b9db524a7ca531c7d1464acdb90fa393593",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-nproc.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-nproc.sh",
+      "fetched_at_utc": "2026-12-07T08:23:53.891752+00:00",
+      "bytes": 3611,
+      "sha256": "bb3283f31c5288ce9babb32e9ead3c3568174c106f78412dced58df223eb4096",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "467f0a753d55b24aeaa58da529fccba93bcfaa86",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-pip-pinning.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-pip-pinning.sh",
+      "fetched_at_utc": "2026-12-07T08:23:59.340682+00:00",
+      "bytes": 6906,
+      "sha256": "a5622097535ca643a24e3bf8441ef3cc8c89daa451106c48f8c9d2461d65bc6f",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "02420a80ddbf6d899ca47d3e40cebe837ff1e5cf",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-pytest-version.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-pytest-version.sh",
+      "fetched_at_utc": "2026-12-07T08:24:00.347831+00:00",
+      "bytes": 4914,
+      "sha256": "2f87437daaf093b4bdef2a2fc48aa6478a244fd262da63ab136e85c322d0c2e3",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "b94280a1a28a0d949e1f0829fd975f3a389f1140",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-rubric-consistency.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-rubric-consistency.py",
+      "fetched_at_utc": "2026-12-07T08:24:02.424905+00:00",
+      "bytes": 9122,
+      "sha256": "5a6a4748bd0a0e4ba365ded5743c79776353d24e961bd2fad321c18b0b975ed5",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "dbb4935731549d777e0564ef461816b029eb04e1",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-separate-verifier.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-separate-verifier.sh",
+      "fetched_at_utc": "2026-12-07T08:24:03.273643+00:00",
+      "bytes": 6359,
+      "sha256": "45a623ab1ae628442bbdf12e0e55cab1074cd2c5812430c67c2dccd0a4bbca9a",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "b928e39951bfbf9a51227b56057809016244060c",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-similarity.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-similarity.py",
+      "fetched_at_utc": "2026-12-07T08:24:05.265827+00:00",
+      "bytes": 6860,
+      "sha256": "d141aa70fcf2991fc0da9b1b9a75100c2199e6b5e2a6e07425d863a0ec1e9122",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "45714619b6efb2ec3ca6dc7ecd41ee198eb6e458",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-absolute-path.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-absolute-path.sh",
+      "fetched_at_utc": "2026-12-07T08:24:06.153858+00:00",
+      "bytes": 6840,
+      "sha256": "0b67011e67593ea697f7ce0c5ea29bc61cc0ed9b7a6bdf7b71312ae93db2a62f",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "a496c44a22c3b109551c98feef71e7ba0ceec1c5",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-fields.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-fields.sh",
+      "fetched_at_utc": "2026-12-07T08:24:06.989629+00:00",
+      "bytes": 15030,
+      "sha256": "bbb711170508b718309d117d0a1e74d47ef1f964e762664f605387f973624cae",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "669bd89a86ded23781618fe04552f51e154bbffb",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-path.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-path.sh",
+      "fetched_at_utc": "2026-12-07T08:24:07.844041+00:00",
+      "bytes": 6816,
+      "sha256": "0fbf267e25b79290b7260a1c842f0066e7e18d95ca6e12d35d2413d12e7327c7",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "7743bd27b40de224ab4a4b97e1f94cbc2b58ac0a",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-proposal-link.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-proposal-link.py",
+      "fetched_at_utc": "2026-12-07T08:24:08.760981+00:00",
+      "bytes": 6439,
+      "sha256": "aed29b2acd8784835b95deec4b657ca62c897911e33860a07e3ab5b3db471355",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "8fd871a262423eced91db12b29bc8384070d5923",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-readme.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-readme.sh",
+      "fetched_at_utc": "2026-12-07T08:24:09.692431+00:00",
+      "bytes": 14218,
+      "sha256": "e48a327f1707df48c7aabb917b80ceafe2985587527d943c599cdd6ea8b3f16a",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "0305ef88d205a88aacdb77b4dfd68572779fcb22",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-resources.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-resources.sh",
+      "fetched_at_utc": "2026-12-07T08:24:10.578426+00:00",
+      "bytes": 4371,
+      "sha256": "6f313db7838cc556a15a8235aff7a0c7e7134a5661bf141f8db3e03bdfe6fbd8",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "6c3ab1d43511ff5ff77954e72537a31da2d65900",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-slug.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-slug.sh",
+      "fetched_at_utc": "2026-12-07T08:24:11.448385+00:00",
+      "bytes": 1883,
+      "sha256": "8de1b9758bfc5ffd9bf73013103932a0990ed99c01b0d482b9e1c910619cc0a5",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "bcaab8525bf4942a3da523768e0566b200192a1c",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-structure.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-structure.sh",
+      "fetched_at_utc": "2026-12-07T08:24:12.373230+00:00",
+      "bytes": 3711,
+      "sha256": "9041514407ce08e5d82aee3e5fabe594962314592734be3facb67702cbf5004a",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "36370077eb1804393d9efbe50b6cf206141a1d6f",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-task-timeout.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-task-timeout.sh",
+      "fetched_at_utc": "2026-12-07T08:24:13.306386+00:00",
+      "bytes": 4150,
+      "sha256": "0feee81ab013f84f58867cc80952acc5a38947a0c74d1712a40c33d8f62fe867",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "765a6a4a855a7fc2ba9e177350150f248c93fc7f",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-test-file-references.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-test-file-references.sh",
+      "fetched_at_utc": "2026-12-07T08:24:14.783351+00:00",
+      "bytes": 9074,
+      "sha256": "7da991e700288bdbe38bab6a867a4d6cec3f1a2702c0280d9da40615c05f7f46",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "93b90de5dc0bdcfecc867109671889320c68e560",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-test-sh-sanity.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-test-sh-sanity.sh",
+      "fetched_at_utc": "2026-12-07T08:24:15.610546+00:00",
+      "bytes": 4335,
+      "sha256": "ebb1a74ca2ce74dc877122a9f64dfc57243b15691d6e39265f4c0c08b8ca650d",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "2cb95cbf22bdea2f3c602664b26652a8a301edd0",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-trial-network-fetch.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-trial-network-fetch.sh",
+      "fetched_at_utc": "2026-12-07T08:24:17.213650+00:00",
+      "bytes": 5549,
+      "sha256": "5d7ddd9544b9983f20eb0d75fe773e2b613529aa2339d559f11a266e90cb2ff2",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "66fb33820707eb6d6420075fd6b112f7adebf9f7",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-verifier-output.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-verifier-output.py",
+      "fetched_at_utc": "2026-12-07T08:24:18.304393+00:00",
+      "bytes": 8942,
+      "sha256": "8f641fc42deea133067d7ca5fd546037558c44577cf51b3174d2b0566022b381",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "f1a9450f5b2d88378295bedb51eb499ef5ce2a80",
+      "git_mode": "100644"
+    },
+    "source/ci_checks/check-verifier-resources.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-verifier-resources.sh",
+      "fetched_at_utc": "2026-12-07T08:24:21.538478+00:00",
+      "bytes": 4261,
+      "sha256": "6fa21b81a3b3646b2cf1b3dff1448c94bf5b5eed1f3ba2af107cd20fb25fc3a9",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "9e4c3602ec2c3c307e49f22a52cb401e5c13e36c",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/check-verifier-tooling-baked.sh": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/check-verifier-tooling-baked.sh",
+      "fetched_at_utc": "2026-12-07T08:24:24.703088+00:00",
+      "bytes": 7086,
+      "sha256": "3dda0253fa895bebb1a7f2ff52821868c7677881413484611a27bc5eefa97bd1",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "5b864428f88747720bc90bc1657aba2f676b8bbc",
+      "git_mode": "100755"
+    },
+    "source/ci_checks/resource-exceptions.txt": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/resource-exceptions.txt",
+      "fetched_at_utc": "2026-12-07T08:24:25.968279+00:00",
+      "bytes": 1817,
+      "sha256": "289ba21009b66b7a3c6e060ed9770ff130f13d210db0e777ae30d68f4481f1a6",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "ccef7f06baec6876261ada04589fa92b7b563f93",
+      "git_mode": "100644"
+    },
+    "source/ci_checks/rubric_review.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/ci_checks/rubric_review.py",
+      "fetched_at_utc": "2026-12-07T08:24:27.768894+00:00",
+      "bytes": 26569,
+      "sha256": "2302810cbcb537fcc8e8f6ebd30d0fb91eeb6cfd01a0db455c9384565f6028f3",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "44a6ea2625910a4d587da4698d64c0b997f6b2fd",
+      "git_mode": "100755"
+    },
+    "source/task-hint-template.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/task-hint-template.md",
+      "fetched_at_utc": "2026-12-07T08:24:29.486363+00:00",
+      "bytes": 2443,
+      "sha256": "8b064888a9908eef74b2234e63e79b740f60004279ed259357de8b4eb21d2756",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "9222f096409fa6033b0f75bd504b3fd814ed0520",
+      "git_mode": "100644"
+    },
+    "source/task-readme-template.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/task-readme-template.md",
+      "fetched_at_utc": "2026-12-07T08:24:30.359407+00:00",
+      "bytes": 5091,
+      "sha256": "bc5cb9acb268fbb8e18650b525c89ab082e099978386735819e34eaebbf8cd90",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "6d2b620f5c62e9f7dc44fccbb1100d6e39b89bba",
+      "git_mode": "100644"
+    },
+    "source/task-template.toml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/task-template.toml",
+      "fetched_at_utc": "2026-12-07T08:24:31.796489+00:00",
+      "bytes": 5942,
+      "sha256": "09db8ff33b26498263f6bceec906bf5d2c480cbd742816d5ef0a2aef632c1ca1",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "d4e08b95773b9d511aedc038d852d08844e0c14e",
+      "git_mode": "100644"
+    },
+    "source/tools/task-readme/README.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tools/task-readme/README.md",
+      "fetched_at_utc": "2026-12-07T08:24:34.192272+00:00",
+      "bytes": 4151,
+      "sha256": "7902de38d60c5469cb6fcbb7c9cf7e29ec36f54b6629783278e8bf2d39f68f34",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "126539561f75f65d82a99dc52ed83e145316f9bf",
+      "git_mode": "100644"
+    },
+    "source/tools/task-readme/generate.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tools/task-readme/generate.py",
+      "fetched_at_utc": "2026-12-07T08:24:36.121243+00:00",
+      "bytes": 15829,
+      "sha256": "e1c6408b4cb7ed0e1d58a946435c1d0ebc9cb33c73ce4bbf446c05b1e076fa97",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "64d10e8528fe0bbf40df6621468af215e803cd95",
+      "git_mode": "100755"
+    },
+    "source/.github/reviewer-pool.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/reviewer-pool.yml",
+      "fetched_at_utc": "2026-12-07T08:25:24.221370+00:00",
+      "bytes": 5787,
+      "sha256": "b868f5d4288976bdca06684d59ba8143e7549c42dac7f80b47a69257ecf302af",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "a0cfaa6097c7738965f9441d7e9aa565cc83562c",
+      "git_mode": "100644"
+    },
+    "source/.github/llm-config.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/llm-config.yml",
+      "fetched_at_utc": "2026-12-07T08:25:26.033644+00:00",
+      "bytes": 39013,
+      "sha256": "14eab5644ba235d206c40f2664a010635cd52aca3bbdcf8c3e0c67d21f6c3f30",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "a9bd522252aaf70e771bedc836ef70bffc3b294e",
+      "git_mode": "100644"
+    },
+    "source/.github/scripts/prune_oracle_jobs.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/prune_oracle_jobs.py",
+      "fetched_at_utc": "2026-12-07T08:25:27.074305+00:00",
+      "bytes": 5137,
+      "sha256": "0c0d75f5e9a7efa089649f66e578b07663d40f9ee87905a7f001c4f4e19c1d3f",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "b51775c1d3be477ce5b2e8b165cee5d7007ecfc6",
+      "git_mode": "100755"
+    },
+    "source/.github/scripts/merge_harbor_jobs_for_hub.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/merge_harbor_jobs_for_hub.py",
+      "fetched_at_utc": "2026-12-07T08:25:28.097788+00:00",
+      "bytes": 10521,
+      "sha256": "cd7bcef349c604108d9b4969783cda2ff42bef1a7a6fd9e7b2adaa63b97c9a60",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "604a1cf765b500322f02cc502e88c0d330c2ba6c",
+      "git_mode": "100644"
+    },
+    "source/.github/scripts/upload_to_harbor_hub.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/upload_to_harbor_hub.py",
+      "fetched_at_utc": "2026-12-07T08:25:29.247519+00:00",
+      "bytes": 21383,
+      "sha256": "9ef1e2fb80f0a3eee0ae88a75cd6cbbbc0147fe7dee1e2a3f9d1e31a2605f498",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "6aab742faf3bc2aaf2b11724d2c1e5c9c6cf129e",
+      "git_mode": "100755"
+    },
+    "source/.github/scripts/hub_share.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/hub_share.py",
+      "fetched_at_utc": "2026-12-07T08:25:30.261667+00:00",
+      "bytes": 11123,
+      "sha256": "1a078482e7b42e7f67343706c849073e71e8cbe9749e25a1c9788fe00cab2da5",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "fd112c542eb7152fd8b6002db87ba7ab3d609d1f",
+      "git_mode": "100644"
+    },
+    "source/rubrics/task-implementation.toml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/rubrics/task-implementation.toml",
+      "fetched_at_utc": "2026-12-07T08:25:33.222098+00:00",
+      "bytes": 96418,
+      "sha256": "682de2255bbfcf061b9576f5edd75934c8b0f3a4a78098f7ca6d7ae9cdd18ee9",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "0b7ad50e61321d178b2e20aae57a55a74a6a464d",
+      "git_mode": "100644"
+    },
+    "source/rubrics/trial-analysis.toml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/rubrics/trial-analysis.toml",
+      "fetched_at_utc": "2026-12-07T08:25:34.713364+00:00",
+      "bytes": 39144,
+      "sha256": "388214ace9c00b55b3c43034858b21c824fe85102f3e6774e6e969ca7a68924e",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "fc3aea6f1dcb8be1f518fd60e4da4c279e6674fe",
+      "git_mode": "100644"
+    },
+    "source/.github/scripts/detect_pr_tasks.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/detect_pr_tasks.py",
+      "fetched_at_utc": "2026-12-07T08:29:40.948828+00:00",
+      "bytes": 5365,
+      "sha256": "869ab29715fea6a56fe3689bed43099b718abc85291237012ce4c5e301c8d335",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "f53af5a51349184ebe0b6326acf3957b58a064c1",
+      "git_mode": "100644"
+    },
+    "source/.github/scripts/task_field.py": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/scripts/task_field.py",
+      "fetched_at_utc": "2026-12-07T08:29:40.958168+00:00",
+      "bytes": 3514,
+      "sha256": "e1348f5d19e074c2deee2b4df9ab410de4013ec9db9502dcbd41f3eb23b40864",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "c908c3043128d2aeeeb00ed1d0e106e8f23015ed",
+      "git_mode": "100755"
+    },
+    "source/.github/workflows/run-oracle.yml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/.github/workflows/run-oracle.yml",
+      "fetched_at_utc": "2026-12-07T08:29:41.657412+00:00",
+      "bytes": 30889,
+      "sha256": "6127a804c81cc1b9efe8f9d6e827e7d23d92f81ddd16dddda6767d9948537c6d",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "ac2862ffba7bad993ed668a1dae995a8cd474851",
+      "git_mode": "100644"
+    },
+    "source/docs/EXAMPLES.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/docs/EXAMPLES.md",
+      "fetched_at_utc": "2026-12-07T08:29:41.658530+00:00",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "git_mode": "100644"
+    },
+    "source/rubrics/author-fit.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/rubrics/author-fit.md",
+      "fetched_at_utc": "2026-12-07T08:29:41.889641+00:00",
+      "bytes": 9830,
+      "sha256": "7d4fd8e65e5e72945f6b4bf5e961b0e8c013de46da87f6cd3c5ec6a9c127e97b",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "5e9545730ff57de550a294c9eea9ddaf892fc31d",
+      "git_mode": "100644"
+    },
+    "source/tasks/README.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/README.md",
+      "fetched_at_utc": "2026-12-07T08:29:41.911635+00:00",
+      "bytes": 2535,
+      "sha256": "26c8ee97932681a497273fa53bac1ce2ce0d2b7a0a45f1908c3c93d8caf5c4cb",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "a48498bb1ca7f28dc9acf4024578b2aabc1319d5",
+      "git_mode": "100644"
+    },
+    "source/tasks/dataset.toml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/dataset.toml",
+      "fetched_at_utc": "2026-12-07T08:29:42.408369+00:00",
+      "bytes": 14797,
+      "sha256": "5e3826e41f2ad9015080b2e0b602955209c5af7b74119a16b80868f211c40861",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "d0d5c86318e9a68c9bb85d783e042b13095343df",
+      "git_mode": "100644"
+    },
+    "source/tasks/life-sciences/neuroscience/eeg-erp-recovery/README.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/life-sciences/neuroscience/eeg-erp-recovery/README.md",
+      "fetched_at_utc": "2026-12-07T08:29:42.710532+00:00",
+      "bytes": 17794,
+      "sha256": "2d128f1eef1b9a2dc060537d8ba1730cff64324794643c4d1b189c6ad382cb5f",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "f50a9e3ce9d79fd7b5ed4dd20d4d2d99f4837c50",
+      "git_mode": "100644"
+    },
+    "source/tasks/life-sciences/neuroscience/eeg-erp-recovery/authoring/README.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/life-sciences/neuroscience/eeg-erp-recovery/authoring/README.md",
+      "fetched_at_utc": "2026-12-07T08:29:43.019488+00:00",
+      "bytes": 24733,
+      "sha256": "d52c22ab7cf8143bc3710f151e563e412595751de7b0abd02e4324f6910257d6",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "6370fee14ab9ff77d93ed58d3836413bc2d1c997",
+      "git_mode": "100644"
+    },
+    "source/tasks/life-sciences/neuroscience/eeg-erp-recovery/authoring/provenance/README.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/life-sciences/neuroscience/eeg-erp-recovery/authoring/provenance/README.md",
+      "fetched_at_utc": "2026-12-07T08:29:43.165756+00:00",
+      "bytes": 6964,
+      "sha256": "0a4457596cbcc44f3117252eb1f6753ed35a3dbeb1810882fa52d04f5e08c075",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "f415c4f0a762cbbc1bd903822ab0fab0f544084a",
+      "git_mode": "100644"
+    },
+    "source/tasks/life-sciences/neuroscience/eeg-erp-recovery/instruction.md": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/life-sciences/neuroscience/eeg-erp-recovery/instruction.md",
+      "fetched_at_utc": "2026-12-07T08:29:43.667225+00:00",
+      "bytes": 10837,
+      "sha256": "edef7b6b0ac3658b62321ecee3fac376be5b643495d5d08decccb6e9ab8130bc",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "2ac8d09258aba91965934bf33f5144e080847ee4",
+      "git_mode": "100644"
+    },
+    "source/tasks/life-sciences/neuroscience/eeg-erp-recovery/task.toml": {
+      "url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench-science/62f1ce929901a5bb2c44611d2f9125eed39e4ef9/tasks/life-sciences/neuroscience/eeg-erp-recovery/task.toml",
+      "fetched_at_utc": "2026-12-07T08:29:43.670593+00:00",
+      "bytes": 2864,
+      "sha256": "a111fa0c12f90666d861acd0611cb992ef73f2b3294f9fe1e40326ed45b68cff",
+      "kind": "fixed_git_blob",
+      "git_blob_sha1": "c1e9531b0e13817b8d2dab84b7f4d67815adb36f",
+      "git_mode": "100644"
+    }
+  },
+  "official_committed_at": "2026-12-07T00:27:45Z",
+  "fixed_git_tree": "0c9f8f85549babd3893a7c504a98f109e1aa6762",
+  "tree_file_count": 8397
+}
