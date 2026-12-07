@@ -23,10 +23,23 @@ PROJECT_KEY = "com.docker.compose.project"
 SERVICE_KEY = "com.docker.compose.service"
 SIDECAR = "harbor-docker-egress-control-sidecar"
 CID = re.compile(r"[a-f0-9]{64}")
+IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+HARBOR_DOCKER = "environments/docker/"
+SIDECAR_ASSETS = "harbor-docker-egress-control-sidecar/"
+STATIC_COMPOSE = {
+    "docker-compose-build.yaml": "e363cbb606a6a2b9781b8e7c26fb31a83140536d4d55c4a3cb937e3d176b762f",
+    "docker-compose-egress-control.yaml": "6a7e63d3cdad6d7be919d110e536b8dbc52b871d0ee3a5195d65cbd0e5e36ca6",
+}
+SIDECAR_CONTENT = {
+    "/opt/egress-sidecar/entrypoint.sh": "2e225ed745eb5976f93afd52d91c844b954b5f6f45373fb70c4c509e36d1e069",
+    "/opt/egress-sidecar/gost.yaml": "78c18e58efbc7c8e226cb311e2a4cf3863d5a2f3e54b3bf15a0ea4b885345290",
+    "/usr/local/bin/network-policy": "ff1cacfb95e17cda3668f389176ae54e5e4139cff12ee54b4d745722ad0ff0b2",
+}
+
 ORACLE_COMMAND = re.compile(r"bash -c \(/solution/solve\.sh\) > /logs/agent/oracle\.txt 2>&1")
 VERIFIER_COMMAND = re.compile(r"bash -c \(/tests/test\.sh\) > /logs/verifier/test-stdout\.txt 2>&1")
 KERNEL_PROBE = """
-import json, os, sys
+import hashlib, json, os, sys, time
 from pathlib import Path
 cg = Path("/sys/fs/cgroup")
 limits = {key: (cg/key).read_text().strip() for key in (
@@ -40,9 +53,18 @@ for name in ("/task", "/tests", "/tests/truth", "/tests/test.sh", "/submission/o
              "/run/docker.sock", "/var/run/docker.sock", "/state/auth.json", "/root/.codex", "/home/solver/.codex"):
     paths[name] = {"present":os.path.lexists(name),"readable":os.access(name,os.R_OK),
                    "executable":os.access(name,os.X_OK)}
+content = {}
+for name in globals().get("VISIBLE_FILES", ()):
+    file = Path(name)
+    until = time.monotonic() + 2
+    while not file.is_file() and time.monotonic() < until:
+        time.sleep(0.05)
+    if not file.is_symlink() and file.is_file():
+        with file.open("rb") as stream:
+            content[name] = hashlib.file_digest(stream, "sha256").hexdigest()
 print(json.dumps({"uid":os.getuid(),"gid":os.getgid(),"limits":limits,"verifier_tls":fixed,"verifier_requests":matrix,
                   "netns":os.readlink("/proc/self/ns/net"),"membership":Path("/proc/self/cgroup").read_text().strip(),
-                  "public_https":fixed,"paths":paths}))
+                  "public_https":fixed,"paths":paths,"content":content}))
 """
 
 
@@ -162,22 +184,83 @@ def probes_match(row, probe, role, *, public, sidecars, expected, user, oracle=F
         return host["network_mode"] not in {"host", "none"} and pinned_public(probe)
     if not pair_ok:
         return False
-    return policy_for_probe(row, probe, sidecars)
+    return pair_ok
 
 
-def policy_for_probe(row, probe, sidecars):
+def native_policy_text(resolver):
+    # Match the ordered Harbor 0.28 kernel table emitted by the pinned network-policy script.
+    protocol = "ip" if ipaddress.ip_address(resolver).version == 4 else "ip6"
+    def dns(action):
+        return [f"{protocol} daddr {resolver} {transport} dport 53 {action}" for transport in ("udp", "tcp")]
+    return ["table inet gost_egress {", "chain output {", "type nat hook output priority dstnat; policy accept;",
+            "meta mark 0x0001bf52 return", "fib daddr type local return", *dns("return"),
+            "meta l4proto tcp redirect to :12345", "}", "chain egress {",
+            "type filter hook output priority filter; policy accept;", "meta mark 0x0001bf52 accept",
+            "fib daddr type local accept", *dns("accept"), "ip protocol icmp accept",
+            "ip6 nexthdr ipv6-icmp accept", "meta l4proto != tcp reject", "}", "}"]
+
+
+def sidecar_policy_valid(row, active, context):
+    host = row["host"]
+    if (host["privileged"] or row["mounts"] or host["devices"] or host["device_requests"]
+            or host["pid_mode"] or host["ipc_mode"] not in {"", "private"}
+            or host["port_bindings"] or host["binds"]
+            or set(host["cap_add"] or []) != {"NET_ADMIN", "NET_RAW"}
+            or host["network_mode"] not in {"bridge", row["project"] + "_default"}
+            or row["user"] not in {"", "0", "root", "0:0"}
+            or row["compose"]["static"].get("docker-compose-egress-control.yaml") != STATIC_COMPOSE["docker-compose-egress-control.yaml"]):
+        return False
+    digest = row["image_id"]
+    if (not IMAGE_ID.fullmatch(digest) or row["image"]["id"] != digest
+            or row["image"]["lookup_id"] != digest or row["image"]["ref"] != context["sidecar_ref"]
+            or (row["image"]["os"], row["image"]["architecture"]) != ("linux", "arm64")
+            or not row["image"]["base_layers"] or row["image"]["layers"][:len(row["image"]["base_layers"])] != row["image"]["base_layers"]
+            or active["content"] != SIDECAR_CONTENT or active["allowlist"] != ""):
+        return False
+    resolver = active["resolver"]
+    if resolver != "127.0.0.11":
+        return False
+    rules = [line.strip().replace("ip6 nexthdr icmpv6 accept", "ip6 nexthdr ipv6-icmp accept")
+             for line in active["rules"].splitlines() if line.strip()]
+    return rules == native_policy_text(resolver)
+
+
+def native_image_valid(row, context, role):
+    from .integrity import HASH
+
+    img = row["image"]
+    if (not IMAGE_ID.fullmatch(row["image_id"]) or img["id"] != row["image_id"]
+            or img["lookup_id"] != row["image_id"] or (img["os"], img["architecture"]) != ("linux", "arm64")
+            or img["ref"].split(":")[0] != "hb__" + row["project"] or not img["layers"]
+            or not all(IMAGE_ID.fullmatch(item) for item in img["layers"]) or row["mounts"]
+            or row["host"]["binds"] or row["host"]["pid_mode"] or row["host"]["port_bindings"]
+            or row["host"]["cap_add"]):
+        return False
+    files = row["compose"]
+    if (files["engine"] != context["engine"] or files["task_context"] != context["task_context"]
+            or files["dockerfile_sha256"] != context["dockerfile_sha256"] or files["instruction_sha256"] != context["instruction_sha256"]
+            or files["static"].get("docker-compose-build.yaml") != STATIC_COMPOSE["docker-compose-build.yaml"]
+            or set(files["static"]) - STATIC_COMPOSE.keys()
+            or any(STATIC_COMPOSE[key] != digest for key, digest in files["static"].items())
+            or not files["generated"] or not all(HASH.fullmatch(value) for value in files["generated"].values())
+            or not all(re.fullmatch(r"(?:docker-compose[-_][a-z-]+|compose)\.json", name) for name in files["generated"])):
+        return False
+    return True
+
+
+def policy_for_probe(row, probe, sidecars, context):
     host = row["host"]
     if host["network_mode"] == "none":
         return True
     prefix, _, sidecar_id = host["network_mode"].partition(":")
     sidecar = sidecars.get(sidecar_id)
     active = probe.get("sidecar_policy") or {}
-    return bool(prefix == "container" and sidecar and sidecar["netns"] == probe["netns"]
-                and active.get("container_id") == sidecar_id
-                and "mode: controlled egress" in active.get("show", "")
-                and "(empty: deny all controlled TCP egress)" in active.get("show", "")
-                and "table inet gost_egress" in active.get("rules", "")
-                and "hook output" in active["rules"] and "redirect to" in active["rules"])
+    if prefix != "container" or not sidecar:
+        return False
+    holder, kernel = sidecar
+    return (holder["project"] == row["project"] and kernel["netns"] == probe["netns"]
+            and active["container_id"] == sidecar_id and sidecar_policy_valid(holder, active, context))
+
 
 
 def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
@@ -197,6 +280,9 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
         if (not raw["stream_open"] or raw["errors"] or not raw["temporary_files_observed"]
                 or not raw["inspections"] or any(value is not False for value in raw["residual"].values())):
             return {"status": "evidence_incomplete", "reason": "observer/temp/cleanup evidence missing"}
+        contract = subject.get("native_contract")
+        if not contract or raw.get("engine") != contract["engine"]:
+            return {"status": "evidence_incomplete", "reason": "missing independently frozen native build and content contract"}
         if not all(re.fullmatch(r"tmp/[^/]+/[^/]+\.json", x) for x in raw["temporary_files_observed"]):
             raise Invalid("temporary observations escaped attempt-local TMPDIR")
         events = [parse(line) for line in (root / "docker-events.jsonl").read_text().splitlines()]
@@ -210,7 +296,7 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
             if path not in raw["artifacts"] or probe_path not in raw["artifacts"]:
                 return {"status": "evidence_incomplete", "reason": "bound inspect or kernel probe missing"}
             row, probe = read(root / path), read(root / probe_path)
-            attrs = {PROJECT_KEY: row["project"], SERVICE_KEY: row["service"]}
+            attrs = {PROJECT_KEY: row["project"], SERVICE_KEY: row["service"], "image": row["image"]["ref"]}
             role = contexts.get(row["project"])
             if (not role or row["container_id"] != cid or not any(
                     ev["Actor"]["ID"] == cid and ev["Action"] == "start" and all(
@@ -218,7 +304,7 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
                 raise Invalid("Docker inspect is not associated with the recorded trial start")
             if row["service"] == SIDECAR:
                 if role == "verifier" or profile.harbor_network != "public":
-                    sidecars[cid] = probe
+                    sidecars[cid] = (row, probe)
             elif row["service"] == "main" and role not in by_role:
                 by_role[role] = (cid, row, probe)
             else:
@@ -239,6 +325,10 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
             expected = (profile.cpus, profile.memory_bytes) if learner else (
                 profile.verifier_cpus, profile.verifier_memory_bytes)
             user = {"solver", "1000", "1000:1000"} if learner else {"", "root", "0", "0:0"}
+            if (not native_image_valid(row, contract, role)
+                    or probe["content"] != contract[role]
+                    or ("output_content" in contract and not learner and probe.get("output_content") != contract["output_content"])):
+                return {"status": "policy_failed", "reason": role + " force-build identity, mount or role content"}
             pair_ok = False
             if not learner or profile.harbor_network != "public":
                 paired = probe.get("pair") or {}
@@ -267,7 +357,7 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
                             <= paired.get("container_after_utc", 0) + 2):
                     return {"status": "evidence_incomplete", "reason": role + " control exec did not finish", "control": control}
                 result = validate_pair_set(paired, expected_context=expected_context,
-                                           policy_active=policy_for_probe(row, probe, sidecars))
+                                           policy_active=policy_for_probe(row, probe, sidecars, contract))
                 if result != "passed":
                     return {"status": result, "reason": role + " control pair set", "control": control,
                             "service_observation": public_observation(probe)}
@@ -287,7 +377,10 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
                         "reason": "actual Oracle solve entry execution was not observed as successful",
                         "oracle_exec": solution}
         return {"status": "passed", "exec": outcomes[0], "oracle_exec": solution,
-                "native_public_service": public_observation(by_role["learner"][2])}
+                "native_public_service": public_observation(by_role["learner"][2]),
+                "sidecar_limits": {cid: {name: holder["host"][name] for name in
+                                          ("ram_limit_bytes", "memory_plus_swap_limit_bytes", "cpu_nanos")}
+                                   for cid, (holder, _) in sidecars.items()}}
     except (OSError, KeyError, TypeError, ValueError) as error:
         return {"status": "evidence_incomplete", "reason": str(error)}
 
@@ -309,7 +402,7 @@ class DockerEventConnection(http.client.HTTPConnection):
 
 
 @contextmanager
-def observe(job, root, env, *, subject):
+def observe(job, root, env, *, subject, task):
     """A successful Engine HTTP handshake precedes Harbor; observers have bounded shutdown."""
     stream = root / "docker-events.jsonl"
     captured = root / "inspect"
@@ -319,7 +412,7 @@ def observe(job, root, env, *, subject):
     done = threading.Event()
     ended = threading.Event()
     conn = response = engine_socket = reader = timer = None
-    stream_open = False
+    stream_open, engine = False, None
     options = {"env": env, "text": True, "timeout": 8, "capture_output": True}
 
     def watch():
@@ -337,24 +430,64 @@ def observe(job, root, env, *, subject):
             raise Invalid(f"Docker {args[0]} returned {result.returncode}: {result.stderr[:300]}")
         return result.stdout
 
+    def capture_compose(paths):
+        from .integrity import inventory
+
+        static, generated = {}, {}
+        for value in paths.split(","):
+            path = Path(value)
+            if path.name in STATIC_COMPOSE and path.parent.name == "docker":
+                if path.name in static:
+                    raise Invalid("duplicate locked native Compose source")
+                static[path.name] = sha(path)
+            elif (path.is_absolute() and path.is_relative_to(tmp) and len(path.relative_to(tmp).parts) == 2
+                  and re.fullmatch(r"(?:docker-compose[-_][a-z-]+|compose)\.json", path.name)):
+                if path.name in generated:
+                    raise Invalid("duplicate native Compose overlay")
+                generated[path.name] = sha(path)
+            else:
+                raise Invalid("unapproved native Compose source")
+        return {"static": static, "generated": generated, "engine": engine,
+                "task_context": identity(inventory(task / "environment")),
+                "dockerfile_sha256": sha(task / "environment/Dockerfile"),
+                "instruction_sha256": sha(task / "instruction.md")}
+
     def inspect(cid, project, service, role):
         try:
             info = parse(docker("inspect", "--format", "{{json .}}", cid))
             host = info["HostConfig"]
             if info["Id"] != cid or info["Config"]["Labels"].get(PROJECT_KEY) != project:
                 raise Invalid("inspected container changed identity")
+            image_ref = info["Config"]["Image"]
+            exact, = parse(docker("image", "inspect", info["Image"]))
+            tagged, = parse(docker("image", "inspect", image_ref))
+            build = {"id": exact["Id"], "lookup_id": tagged["Id"], "ref": image_ref,
+                     "os": exact["Os"], "architecture": exact["Architecture"], "layers": exact["RootFS"]["Layers"]}
+            if service == SIDECAR:
+                from .judge.public_boundary import NFT_IMAGE, image_identity
+
+                base, = parse(docker("image", "inspect", NFT_IMAGE))
+                image_identity(base)
+                build["base_layers"] = base["RootFS"]["Layers"]
+            labels = info["Config"]["Labels"]
+            compose = capture_compose(labels["com.docker.compose.project.config_files"])
             write(captured / (cid + ".json"), {
                 "container_id": cid, "project": project, "service": service, "user": info["Config"]["User"],
-                "image_id": info["Image"], "mounts": info["Mounts"], "host": {
+                "image_id": info["Image"], "image": build, "compose": compose, "mounts": info["Mounts"], "host": {
                     "ram_limit_bytes": host["Memory"], "memory_plus_swap_limit_bytes": host["MemorySwap"],
                     "cpu_nanos": host["NanoCpus"], "network_mode": host["NetworkMode"],
                     "privileged": host["Privileged"], "devices": host["Devices"],
                     "device_requests": host["DeviceRequests"], "cap_add": host["CapAdd"],
+                    "pid_mode": host["PidMode"], "ipc_mode": host["IpcMode"],
+                    "port_bindings": host["PortBindings"], "binds": host["Binds"],
                 }})
             if service == "main":
                 selector = ["--user", "solver"] if role == "learner" else []
                 needs_pair = role == "verifier" or subject["profile"]["definition"]["harbor_network"] != "public"
-                script = (python_inspect.getsource(pinned_tls) + "\n" + python_inspect.getsource(pinned_request)
+                roles = subject["native_contract"]
+                files = {**roles[role], **(roles.get("output_content", {}) if role == "verifier" else {})}
+                script = (f"VISIBLE_FILES={sorted(files)!r}\n"
+                          + python_inspect.getsource(pinned_tls) + "\n" + python_inspect.getsource(pinned_request)
                           + "\n" + python_inspect.getsource(request_batch) + "\n" + KERNEL_PROBE)
                 if needs_pair:
                     def process_identity():
@@ -383,9 +516,15 @@ def observe(job, root, env, *, subject):
                         labels = linked_info["Config"]["Labels"]
                         if labels.get(PROJECT_KEY) != project or labels.get(SERVICE_KEY) != SIDECAR:
                             raise Invalid("verifier network references a foreign policy container")
-                        probe["sidecar_policy"] = {"container_id": linked,
-                            "show": docker("exec", linked, "network-policy", "show"),
-                            "rules": docker("exec", linked, "network-policy", "rules")}
+                        reported = docker("exec", linked, "sha256sum", *SIDECAR_CONTENT).splitlines()
+                        content = {path: digest for digest, path in (line.split() for line in reported)}
+                        resolvers = [line.split()[1] for line in docker("exec", linked, "cat", "/etc/resolv.conf").splitlines()
+                                     if line.startswith("nameserver ")]
+                        if len(resolvers) != 1:
+                            raise Invalid("unknown native sidecar resolver set")
+                        probe["sidecar_policy"] = {"container_id": linked, "resolver": resolvers[0], "content": content,
+                            "allowlist": docker("exec", linked, "cat", "/opt/egress-sidecar/allowlist.txt"),
+                            "rules": docker("exec", linked, "nft", "list", "table", "inet", "gost_egress")}
                     after = process_identity()
                     trial_name = next((item.name for item in job.iterdir() if project_role(project, item) == role), None)
                     probe["pair"] = {"method": METHOD, "nonce": nonce, "pins": pins, "pins_sha256": identity(pins),
@@ -403,6 +542,9 @@ def observe(job, root, env, *, subject):
                     probe.update(pin=pin, pin_sha256=identity(pin))
             else:
                 probe = {"netns": docker("exec", cid, "readlink", "/proc/self/ns/net").strip()}
+            if service == "main" and role == "verifier" and "output_content" in roles:
+                output = roles["output_content"]
+                probe["output_content"] = {k: probe["content"].pop(k) for k in output}
             write(captured / (cid + ".probe.json"), probe)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             failures.append(f"live {service} {cid}: {error}")
@@ -440,6 +582,9 @@ def observe(job, root, env, *, subject):
 
     stream.touch(exist_ok=False)
     try:
+        engine = docker("info", "--format", "{{.ID}}").strip()
+        if engine != subject["docker_engine_id"]:
+            raise Invalid("native observer opened a different Docker engine")
         docker_host = env["DOCKER_HOST"]
         if not docker_host.startswith("unix:///"):
             raise Invalid("Harbor live events require the same local Unix Engine socket")
@@ -486,5 +631,5 @@ def observe(job, root, env, *, subject):
                 failures.append("cleanup probe: " + str(error))
         artifacts = {p.relative_to(root).as_posix(): sha(p) for p in [stream, *sorted(captured.glob("*.json"))]}
         write(root / "observer.json", {"producer": "docker_engine_live_observer_v2", "subject": subject,
-              "stream_open": stream_open, "errors": failures, "inspections": sorted(inspections),
+              "stream_open": stream_open, "engine": engine, "errors": failures, "inspections": sorted(inspections),
               "tempdir": str(tmp), "residual": residual, "artifacts": artifacts, "temporary_files_observed": sorted(observed_tmp)})

@@ -4,34 +4,48 @@
 
 ## 最短复现
 
-Mac arm64 需要 Git、shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码、官方静态检查及数据准备，四个 Docker 阶段各返回 exit 3。
+Mac arm64 需要 Git、shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码、官方静态检查及数据准备，依赖 Docker 的阶段在运行边界前返回 exit 3。
 
 ```sh
 ./scripts/bootstrap --profile macos-arm64 --runtime-root .runtime
 export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 ./scripts/check --suite source --evidence evidence-local/source
-./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --phase prepare --run-root runs/repro
+mkdir -p .private
+(umask 077 && .runtime/venv/bin/python -c 'import secrets; print(secrets.token_hex(16))' > .private/repro-seed.hex)
+r() { ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro "$@"; }
+r --phase prepare --seed-file .private/repro-seed.hex
+./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro-second-prepare --phase prepare --seed-file .private/repro-seed.hex
+.runtime/venv/bin/python -c 'import json; from pathlib import Path; a,b=[json.loads(Path(f"runs/{n}/frozen/seal.json").read_text()) for n in ("repro","repro-second-prepare")]; assert all(a[k]==b[k] for k in ("task","private","hashes","data"))'
 ./scripts/workflow export-task --run runs/repro --output runs/repro-export
-./scripts/check --suite official \
-  --task-root runs/repro-export/tasks/life-sciences/biology/spatial-domain \
-  --official-root vendor/terminal-bench-science --evidence evidence-local/official
-./scripts/reproduce --example spatial-domain --phase build --run-root runs/repro
-./scripts/reproduce --example spatial-domain --phase fixture --run-root runs/repro
-./scripts/reproduce --example spatial-domain --phase public-boundary-fixture --run-root runs/repro
-./scripts/reproduce --example spatial-domain --phase baselines --run-root runs/repro
-./scripts/reproduce --example spatial-domain --phase frozen-output-ingest --run-root runs/repro
-./scripts/reproduce --example spatial-domain --phase comparator --run-root runs/repro
-./scripts/reproduce --example spatial-domain --phase comparator-ingest --run-root runs/repro
-./scripts/workflow archive --run runs/repro --delivery-root runs/repro-delivery
+official_exit=0
+r --phase official > evidence-local/official.stdout || official_exit=$?
+test "$official_exit" -eq 1 && .runtime/venv/bin/python -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/official.stdout || exit 1
+r --phase helper
+r --phase build
+r --phase fixture
+r --phase public-boundary-fixture
+r --phase baselines
+r --phase frozen-output-ingest
+r --phase comparator
+r --phase comparator-ingest
+./scripts/workflow archive --run runs/repro --delivery-root runs/repro-delivery > evidence-local/archive.stdout
+official_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/official.stdout)
+archive_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["manifest_sha256"])' < evidence-local/archive.stdout)
+./scripts/workflow verify-archive --archive-root runs/repro-delivery --expected-manifest-sha256 "$archive_sha"
 ./scripts/check --suite release --evidence evidence-local/release
-./scripts/package-release --version v0.2.0 --output dist/candidate --repro-run-root runs/repro
+for candidate in dist/candidate-first dist/candidate-second; do
+  ./scripts/package-release --version v0.2.0 --output "$candidate" --evidence-root evidence-local --repro-run-root runs/repro --official-receipt-sha256 "$official_sha" --delivery-archive-root runs/repro-delivery --delivery-manifest-sha256 "$archive_sha"
+done
+for asset in portable-scientific-workflow-v0.2.0.tar.gz CANDIDATE.json SHA256SUMS; do
+  cmp "dist/candidate-first/$asset" "dist/candidate-second/$asset"
+done
 ```
 
 默认题目 profile 是 `official-tbs-62f1ce92`。旧离线题用 `--profile legacy-r2-7200-offline` 从全新 run 开始。已经封存的 run 拒绝不同 profile。Bootstrap 的参数选择宿主平台。官方草稿检查和通用流程的 `validate-official` 预期 exit 1，须核验 `RESULT.json` 显示 `user_author_draft`、`official_static_pass=false` 与 `technical_structure=passed_with_author_draft` 后才继续验收静态结构。其余失败留存原样输出并阻断。当前官方仓库、作者和发布状态在 [VALIDATION.md](VALIDATION.md)。
 
 `prepare` 下载并核验 29 个固定原站对象，生成公开输入、独立私有真值及可信任务封存，同时运行科学错误和合法等价控制。重复运行用新的 `--run-root`。可从私有路径传 `--seed-file` 固定 128 位十六进制种子。在同一锁和数值环境内，同一原站输入、种子重复生成相同内容。默认生成新种子并记录 commitment。新任务使用独立的 task identity，历史任务有自己的冻结摘要。
 
-`build` 从固定基础镜像和本次公开上下文重新构建，按本次镜像 ID 导出并审计各解码层和合并文件系统。可复用基础镜像缓存，每次重建候选的任务层。全新且经过审计的构建回执才允许后续阶段。 `fixture` 使用 loopback 的合成 Responses 测试真实 app-server 和容器边界，覆盖 API 停滞、两次工具调用共享截止时间、后代清理、聚合 OOM、输出超限、链接及认证协议。 `baselines` 依次运行 Harbor ALL lint、Oracle 和 Nop，核对 Harbor 0.28.0 实际 agent、任务 checksum、trial 目录、有效完成时间、`reward_valid=true`、trial/step 无异常，以及 Oracle=1、Nop=0。 `frozen-output-ingest` 另存本次 Oracle 的输出，以官方 Harbor trial 加项目适配器导入数据，核验导入前后字节和 reward=1。该路径不会执行模型或运行提交源码。
+`helper` 校验固定 registry digest 的 Linux arm64 辅助镜像和本次 Docker engine。冷启动只拉取固定制品，已验证缓存透明记录。 `build` 从固定基础镜像和本次公开上下文重新构建，按本次镜像 ID 导出并审计各解码层和合并文件系统。可复用基础镜像缓存，每次重建候选的任务层。全新且经过审计的构建回执才允许后续阶段。 `fixture` 使用封闭网络与 loopback 的合成 Responses 测试真实 app-server 和容器边界。联网策略另由 `public-boundary-fixture` 测试，覆盖 API 停滞、两次工具调用共享截止时间、后代清理、聚合 OOM、输出超限、链接及认证协议。 `baselines` 依次运行 Harbor ALL lint、Oracle 和 Nop，核对 Harbor 0.28.0 实际 agent、任务 checksum、trial 目录、有效完成时间、`reward_valid=true`、trial/step 无异常，以及 Oracle=1、Nop=0。 `frozen-output-ingest` 另存本次 Oracle 的输出，以官方 Harbor trial 加项目适配器导入数据，核验导入前后字节和 reward=1。该路径不会执行模型或运行提交源码。
 
 源码包发布入口要求独立 Git checkout 且状态干净。下载源码 tar 后可运行其余复现命令，打包时使用对应 commit 的干净 Git 副本。版本候选、校验和和源码包写到 `--output`。修复候选使用独立输出目录，旧版本包保留原处。
 
@@ -73,7 +87,7 @@ mkdir -p evidence-local
 | Lead | 领域和问题 | `research.md`、`sources.json`、`plan.md` |
 | Builder | 已冻结计划 | `handoff.md`、`scientific-controls.json`，并在可信工作区填充 `draft/task/` 与 `private/` |
 | Judge | 指令、本次审计镜像、只读公开输入 | 独立容器产生 `submission/output/`；控制器产生线程、模型、用量、提交清单和隔离回执 |
-| Reviewer | 完整冻结计划、任务、独立分数、真实 Judge/验收证据 | `review.md`、`decision.json` |
+| Reviewer | 完整冻结计划、任务、独立分数、真实 Judge/验收证据 | hard-review 的 `review.md`、`decision.json`，科学准入的 `review.md`、`analysis.json` |
 
 手动模式中，将角色包交给本机或信任的执行者，在新的 Codex 会话中按指定模型实际运行。交回原始本机 rollout 的路径、完成 turn ID 和产物目录，导入器核验 session provider、实际 `turn_context.model` 与 `effort`、完成事件及线程独立性。它保留原始证据哈希和脱敏字段。未取得 launch 层的有效配置记为 `unknown`。原始 rollout 由操作者在可信本机读取和保存，不能使用自行拼写的 JSON 冒充真实会话。只有包导出时状态只表示已导出。
 
@@ -97,12 +111,13 @@ Builder 在自己的可信工作区编写标准 Harbor 任务。任务放在 `dr
 ```sh
 ./scripts/workflow freeze-task --run runs/new-domain
 ./scripts/workflow validate-official --run runs/new-domain
+./scripts/workflow prepare-helper --run runs/new-domain
 ./scripts/workflow build --run runs/new-domain
 ./scripts/workflow accept --run runs/new-domain --runtime-root .runtime
 ./scripts/workflow public-export --run runs/new-domain
 ./scripts/workflow fixture-public --run runs/new-domain
 
-# 正式 Judge 入口。当前 public 隔离 gate 在传输前返回 blocked。
+# 正式 Judge 入口。正式 Judge 要求同 run 工程与公网边界证据，并在使用认证之前进行一次新鲜的 live 边界检查。
 ./scripts/workflow judge --run runs/new-domain --runtime-root .runtime --auth-file '<现有本机账号文件>'
 ./scripts/workflow score --run runs/new-domain --runtime-root .runtime
 ./scripts/workflow status --run runs/new-domain
@@ -116,6 +131,14 @@ hard 需要实际运行一个新 Reviewer 并附有效 approve。使用可核验
 ./scripts/workflow role-export --role Reviewer --run runs/new-domain
 ./scripts/workflow archive --run runs/new-domain
 ./scripts/workflow revision --run runs/new-domain --reason '<返工理由>'
+```
+
+官方 profile 的科学准入使用 Reviewer 的独立 `scientific-admission` 阶段。先有本次冻结任务的实际模型及独立评分、科学控制、来源与工程证据，再导出审读输入。实际 Reviewer 在新根线程完成，科学阶段和 hard-review 分别核验；同一线程不可复用。已知 HumanPilot 恢复风险优先阻断，未知数据在缺审读或证据时为 pending。科学有效性、已观察校准、技术轴和官方提交流程分别记录。
+
+```sh
+./scripts/workflow scientific-review-export --run runs/new-domain
+./scripts/workflow role-attest --request runs/new-domain/scientific-review-request/request.json --artifacts '<审读产物目录>'
+./scripts/workflow scientific-review-import --run runs/new-domain --artifacts '<审读产物目录>' --rollout '<完整单轮Reviewer rollout>' --turn-id '<真实turn ID>'
 ```
 
 ## 文件、安全边界、错误恢复
@@ -133,7 +156,7 @@ hard 需要实际运行一个新 Reviewer 并附有效 approve。使用可核验
 
 官方 learner 配置为 28,800 秒完整墙钟及公开网络。旧 profile 为 7,200 秒及 offline。一次截止时间覆盖初始化 RPC、API 等待、模型思考、全部动态工具调用和封存校验。分配 4 CPU、聚合内存 8 GiB、swap 0、无 GPU，提交总量 1 GiB、公开输入至多 2 GiB。项目独立 runner 使用非 root、只读 rootfs 和公开挂载、capabilities 全丢弃；只挂载本次提交、输出别名和 scratch 可写。每次按唯一标签和精确容器 ID 回收，记录残留。验证器独立 120 秒、2 CPU、2 GiB。同一个 runtime 的 Oracle、Nop 和 ingest 通过锁串行执行。
 
-Engine fixture 使用本 run 专用的 IPv4 HTTPS 命名空间。旧 offline 用 Docker `network=none`。公网模型入口需要同 run 无模型证据及新建正式命名空间的实时验证。本候选尚未在 Mac 完成动态验收。项目 Judge 原轨迹是 Codex JSON-RPC JSONL，Harbor 原生轨迹和 job 按原格式保存。可用 `workflow native-analysis-input` 对真正的 Harbor 模型 trial 和 ATIF 文件核对外部摘要并生成本地 analyze argv，该命令不启动模型。模型 trial 与官方 LLM 质量/轨迹分析仍待实跑，认证原位使用。
+合成 Engine fixture 用 Docker `network=none`。默认公网 fixture 使用本 run 专用 IPv4 TCP/UDP 命名空间，固定公共 resolver 独占 DNS 53，禁止 IPv6 和非公网目的。公网模型入口需要同 run 无模型证据及新建正式命名空间的实时验证。本候选尚未在 Mac 完成动态验收。项目 Judge 原轨迹是 Codex JSON-RPC JSONL，Harbor 原生轨迹和 job 按原格式保存。可用 `workflow native-analysis-input` 对真正的 Harbor 模型 trial 和 ATIF 文件核对外部摘要并生成本地 analyze argv，该命令不启动模型。模型 trial 与官方 LLM 质量/轨迹分析仍待实跑，认证原位使用。
 
 Harbor 0.28.0 的原生 no-network 保留 DNS、ICMP 和本地 TCP 透明代理语义；sidecar 的 NET_ADMIN/NET_RAW 和缺少独立资源上限属于 Harbor 边界。主容器资源限制不涵盖宿主/控制器和 sidecar。Harbor 的内存上限和 MemorySwap 分别报告 RAM 与 RAM+swap 合计，实际使用未知时写 unknown。独立 runner 的 swap=0 与 Harbor 默认原生基线分开。每项 Harbor trial 使用 run-owned 临时目录并捕获存活期 Docker 事件，证据不足时保留 unknown。Docker Desktop 下配置的 storage_mb 以及提交字节门槛不构成实时磁盘 quota。镜像审计覆盖这次导出的可解码 tar 层、固定摘要和合并文件系统，并比对已知完整文件指纹。没有证明改写内容、片段、编码到其它文件的数据、第三方基础层信任与一切外部信息渠道均安全。
 

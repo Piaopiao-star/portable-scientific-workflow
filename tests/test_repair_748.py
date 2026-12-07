@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import io
+import pathlib
 import json
 from pathlib import Path
 import shutil
@@ -304,8 +305,18 @@ class NetworkAndModeTests(unittest.TestCase):
         for plan, matrix_result, pinned_calls, matrix_calls in cases:
             fixed = Mock(return_value={"connected": True})
             matrix = Mock(return_value=matrix_result)
-            with patch.object(sys, "argv", ["trusted-kernel-probe", json.dumps(plan)]), redirect_stdout(io.StringIO()) as output:
+            filesystem = {"/proc/self/cgroup": "0::/fixture", "/sys/fs/cgroup/memory.max": "1",
+                          "/sys/fs/cgroup/cpu.max": "1000 1000"}
+            def path_read(path, *args, **kwargs):
+                return filesystem[str(path)]
+
+            with (patch.object(sys, "argv", ["trusted-kernel-probe", json.dumps(plan)]),
+                  patch.object(pathlib.Path, "is_file", lambda path: str(path) in filesystem),
+                  patch.object(pathlib.Path, "read_text", path_read),
+                  patch("os.readlink", return_value="net:[42]") as netns,
+                  redirect_stdout(io.StringIO()) as output):
                 exec(KERNEL_PROBE, {"pinned_tls": fixed, "request_batch": matrix})
+            netns.assert_called_once_with("/proc/self/ns/net")
             row = json.loads(output.getvalue())
             self.assertEqual(matrix_calls, matrix.call_count)
             self.assertEqual(pinned_calls, fixed.call_count)
@@ -337,8 +348,12 @@ class ObserverChainTests(unittest.TestCase):
             (root / "inspect").mkdir()
             profile = PROFILES[OFFICIAL]
             trial = "Task__Abc"
-            key = {"agent_selector": "nop", "output_identity": "a" * 64}
-            from portable.harbor_observer import SIDECAR, VERIFIER_COMMAND
+            from portable.harbor_observer import SIDECAR, SIDECAR_CONTENT, STATIC_COMPOSE, native_policy_text
+
+            contract = {"engine": "test-engine", "task_context": "a"*64, "dockerfile_sha256": "b"*64,
+                        "instruction_sha256": "c"*64, "sidecar_ref": "test-helper",
+                        "learner": {"/task/public.txt": "a"*64}, "verifier": {"/tests/test.sh": "b"*64}}
+            key = {"agent_selector": "nop", "output_identity": "a"*64, "native_contract": contract}
             learner, verifier, sidecar = "a"*64, "b"*64, "c"*64
             pin = synthetic_pins()[0]
             fixed = {"host":pin["host"], "sni":pin["host"], "ip":pin["ip"], "peer":pin["ip"], "port":443,
@@ -352,11 +367,21 @@ class ObserverChainTests(unittest.TestCase):
                     (learner, "task__abc__env", "main", "solver", 4, 8 * 1024**3, "bridge"),
                     (verifier, "task__abc__verifier__trial", "main", "", 2, 2 * 1024**3, "container:"+sidecar),
                     (sidecar, "task__abc__verifier__trial", SIDECAR, "", 0, 0, "bridge")):
+                image_id = "sha256:"+cid
+                image_ref = contract["sidecar_ref"] if cid == sidecar else "hb__"+name
+                layers = ["sha256:"+"d"*64, "sha256:"+"e"*64]
+                image = {"id":image_id,"lookup_id":image_id,"ref":image_ref,"os":"linux","architecture":"arm64","layers":layers}
+                if cid == sidecar:
+                    image["base_layers"] = layers[:1]
+                compose = {**{field:contract[field] for field in ("engine","task_context","dockerfile_sha256","instruction_sha256")},
+                           "static":dict(STATIC_COMPOSE),"generated":{"docker-compose-resources.json":"e"*64}}
                 write(root / "inspect" / (cid+".json"), {"project":name,"service":service,"user":user,"mounts":[],
-                      "container_id":cid,"host":{"network_mode":net,"ram_limit_bytes":mem,
+                      "container_id":cid,"image_id":image_id,"image":image,"compose":compose,
+                      "host":{"network_mode":net,"ram_limit_bytes":mem,
                       "cpu_nanos":cpus*10**9,"memory_plus_swap_limit_bytes":mem*2,
-                      "devices":[],"device_requests":[],"privileged":False}})
-                events.append({"Action":"start","Actor":{"ID":cid,"Attributes":{PROJECT_KEY:name,SERVICE_KEY:service}},
+                      "devices":[],"device_requests":[],"privileged":False,"binds":[],"pid_mode":"",
+                      "ipc_mode":"private","port_bindings":{},"cap_add":["NET_ADMIN","NET_RAW"] if cid==sidecar else []}})
+                events.append({"Action":"start","Actor":{"ID":cid,"Attributes":{PROJECT_KEY:name,SERVICE_KEY:service,"image":image_ref}},
                                "timeNano":1})
                 paths = dict(absent)
                 for name in (["/task"] if cid == learner else ["/tests","/tests/test.sh","/submission/output"]):
@@ -364,19 +389,17 @@ class ObserverChainTests(unittest.TestCase):
                 probe = {"uid":1000 if cid == learner else 0,"gid":1000 if cid == learner else 0,
                          "limits":{"cpu.max":f"{cpus*100000} 100000","memory.max":str(mem)},
                          "membership":"0::/","netns":"net:[18]","paths":paths,
-                         "pin":pin,"pin_sha256":identity(pin),"public_https":{"connected":False}}
+                         "pin":pin,"pin_sha256":identity(pin),"public_https":{"connected":False},
+                         "content":contract["learner" if cid==learner else "verifier"]}
                 if cid == verifier:
                     nonce = "e" * 32
                     context = {"subject_sha256":identity(key),"trial":trial,"container_id":verifier,"role":"verifier",
                                "method":METHOD,"observer_policy_sha256":observer_policy_digest(),"nonce":nonce}
                     probe.update(pair=synthetic_pairs(context),
-                                 sidecar_policy={"container_id":sidecar,"show":"mode: controlled egress\n(empty: deny all controlled TCP egress)",
-                                                 "rules":"table inet gost_egress hook output redirect to"})
+                                 sidecar_policy={"container_id":sidecar,"content":SIDECAR_CONTENT,"allowlist":"",
+                                                 "resolver":"127.0.0.11","rules":"\n".join(native_policy_text("127.0.0.11"))})
                 if cid == learner:
                     probe["verifier_tls"] = fixed
-                if cid == sidecar:
-                    probe.update(show="mode: controlled egress\n(empty: deny all controlled TCP egress)",
-                                 rules="table inet gost_egress hook output redirect to")
                 write(root / "inspect" / (cid+".probe.json"), probe)
             for i, action in enumerate(("exec_create: python verified eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                                         "exec_start: python verified eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","exec_die"),2):
@@ -392,7 +415,7 @@ class ObserverChainTests(unittest.TestCase):
             def record(extra=None):
                 artifacts = {p.relative_to(root).as_posix():sha(p) for p in [stream,*root.glob("inspect/*")]}
                 write(root/"observer.json", {"producer":"docker_engine_live_observer_v2","subject":key,
-                      "stream_open":True,"errors":[],"temporary_files_observed":["tmp/mock/docker-compose-resources.json"],
+                      "stream_open":True,"engine":"test-engine","errors":[],"temporary_files_observed":["tmp/mock/docker-compose-resources.json"],
                       "inspections":[learner,verifier,sidecar],"residual":{learner:False,verifier:False,sidecar:False},
                       "artifacts":artifacts,**(extra or {})})
             def emit(rows, extra=None):
@@ -401,6 +424,21 @@ class ObserverChainTests(unittest.TestCase):
                 return engineering_evidence(root, trial=trial, profile=profile, subject=key,
                                             expected_sha=sha(root/"observer.json"))
             self.assertEqual(emit(events)["status"],"passed")
+            for cid, file_suffix, deform in (
+                    (sidecar, ".json", lambda row: {**row, "mounts":[{"Source":"/private","Destination":"/logs","RW":True}]}),
+                    (sidecar, ".json", lambda row: {**row, "host":{**row["host"],"privileged":True}}),
+                    (learner, ".json", lambda row: {**row, "image_id":"sha256:"+"0"*64}),
+                    (learner, ".probe.json", lambda row: {**row, "content":{"/task/public.txt":"0"*64}}),
+                    (verifier, ".probe.json", lambda row: {**row, "sidecar_policy":{
+                        **row["sidecar_policy"], "rules":row["sidecar_policy"]["rules"].replace("meta mark 0x0001bf52 return",
+                                                                                              "ip protocol tcp accept\nmeta mark 0x0001bf52 return")}}),
+            ):
+                path = root / "inspect" / (cid+file_suffix)
+                unchanged = read(path)
+                write(path,deform(unchanged))
+                self.assertNotEqual(emit(events)["status"],"passed")
+                write(path,unchanged)
+
             self.assertEqual(emit(events[:-1])["status"],"evidence_incomplete")
             self.assertEqual(emit(events,{"errors":["early stream termination"]})["status"],"evidence_incomplete")
             self.assertEqual(emit(events,{"residual":{learner:None,verifier:False,sidecar:False}})["status"],"evidence_incomplete")

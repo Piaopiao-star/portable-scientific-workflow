@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 from .acceptance import baselines, ingest, trial_result, verify_baselines_receipt
 from .images import ROOT, docker_ready, fresh_build, verified_build
@@ -70,6 +71,38 @@ def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL):
     return result
 
 
+def register(run, seal, phase, relative):
+    from .readiness import subject
+    from .integrity import HASH
+
+    path = run / "reproduction.json"
+    binding = subject(seal, run.name)
+    record = read(path) if path.is_file() else {"schema": 1, "producer": "portable_reproduction_controller",
+                                               "subject": binding, "proofs": {}}
+    if (record["subject"] != binding or record["producer"] != "portable_reproduction_controller" or record["schema"] != 1
+            or phase in record["proofs"] or not all(HASH.fullmatch(value) for value in record["proofs"].values())):
+        raise Invalid("Reproduction record does not match this frozen run or already has that phase")
+    checksum = sha(run / relative)
+    record["proofs"][phase] = checksum
+    write(path, record)
+    return checksum
+
+
+def validate_official(run, task, seal, runtime):
+    from .delivery import export_task
+    from .official import VENDOR, check_official, verify_official_receipt
+
+    with TemporaryDirectory(dir=run.parent) as scratch:
+        export = export_task(run, Path(scratch) / "export")
+        destination = run / "official-validation/0001/checks"
+        result = check_official(Path(export["task_root"]), VENDOR, destination, runtime)
+    checksum = sha(destination / "RESULT.json")
+    verify_official_receipt(destination, seal, task, run.name, checksum)
+    register(run, seal, "technical_structure", "official-validation/0001/checks/RESULT.json")
+    return {**result, "official_receipt_sha256": checksum}
+
+
+
 def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     if phase == "prepare":
         return prepare(run, runtime, seed_file, profile_name=profile_name)
@@ -79,6 +112,8 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     if preparation["task_identity"] != seal["task_identity"] or (
             preparation.get("profile") != seal.get("profile")):
         raise Invalid("example preparation receipt differs from the task freeze")
+    if phase == "official":
+        return validate_official(run, task, seal, runtime)
     if phase == "comparator":
         if profile.name != OFFICIAL:
             raise Invalid("comparator belongs to the official profile")
@@ -90,15 +125,31 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
         check_seal(run)
         return {**read(run / "comparator/RESULT.json"), "profile": profile.receipt(), "source": seal["source"]}
     engine_id = docker_ready()
+    from .judge.public_boundary import prepare_helper, verify_helper
+
+    if phase == "helper":
+        return prepare_helper(run, seal, run.name, engine_id)
     if phase == "build":
-        return fresh_build(task, seal, run / "build")
+        if profile.name == OFFICIAL:
+            verify_helper(run / "public-helper.json", seal, run.name, engine_id, live=True)
+        result = fresh_build(task, seal, run / "build")
+        if profile.name == OFFICIAL:
+            register(run, seal, "build", "build/receipt.json")
+        return result
     build = verified_build(task, seal, run / "build")
     if build.get("docker_engine_id") != engine_id:
         raise Invalid("current Docker engine differs from the audited build receipt")
     if phase == "public-boundary-fixture":
         from .judge.public_fixture import exercise
 
-        return exercise(task / "environment/public", seal, build, run.name, run / "public-boundary-fixture")
+        from .judge.public_fixture import verify_public_fixture
+
+        helper = verify_helper(run / "public-helper.json", seal, run.name, engine_id, live=True)
+        result = exercise(task / "environment/public", seal, build, run.name, run / "public-boundary-fixture")
+        digest = sha(run / "public-boundary-fixture/RESULT.json")
+        verify_public_fixture(run / "public-boundary-fixture", seal, run.name, digest, build, helper_image=helper["image"]["id"])
+        register(run, seal, "network_isolation", "public-boundary-fixture/RESULT.json")
+        return result
     if phase == "fixture":
         interpreter = component_python(runtime)
         subprocess.run([str(interpreter), "-B", "-m", "portable.judge.fixture", str(run / "fixture"),
@@ -109,12 +160,23 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
                        env={**os.environ, "PORTABLE_CODEX_BIN": str(component_codex(runtime)),
                             "PORTABLE_AUTH_WORK_ROOT": str(runtime)})
         result = {"status": "passed", "run_kind": "no_model_fixture", "image_id": build["image_id"],
+                  "synthetic_transport_network": "none",
                   "profile": profile.receipt(), "source": seal["source"],
                   "fixture_sha256": sha(run / "fixture/RESULT.json")}
         write(run / "fixture.json", result)
         return result
     if phase == "baselines":
-        return baselines(run, runtime, run / "acceptance", engine_id=engine_id)
+        if profile.name == OFFICIAL:
+            from .official import verify_official_receipt
+
+            proof = read(run / "reproduction.json")["proofs"]
+            verify_official_receipt(run / "official-validation/0001/checks", seal, task, run.name, proof["technical_structure"])
+            verify_helper(run / "public-helper.json", seal, run.name, engine_id, live=True)
+        result = baselines(run, runtime, run / "acceptance", engine_id=engine_id)
+        if profile.name == OFFICIAL:
+            verify_baselines_receipt(run / "acceptance", seal, run.name, sha(run / "acceptance/receipt.json"))
+            register(run, seal, "runtime_reproduction", "acceptance/receipt.json")
+        return result
     if phase == "comparator-ingest":
         if profile.name != OFFICIAL:
             raise Invalid("comparator score belongs to the official profile")

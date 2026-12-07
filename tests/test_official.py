@@ -38,7 +38,7 @@ class ProfileTests(unittest.TestCase):
             from_seal({"profile": malformed})
         offline = (OFFICIAL_TASK.parents[3] / "portable/judge/probe.py").read_text()
         self.assertEqual(probe_source(offline, network="none"), offline)
-        self.assertIn("https://example.com/", probe_source(offline, network="bridge"))
+        self.assertIn("request_web(BOUNDARY_PIN)", probe_source(offline, network="bridge"))
         compile(probe_source(offline, network="bridge"), "public boundary probe", "exec")
         with self.assertRaises(Invalid):
             probe_source(offline, network="host")

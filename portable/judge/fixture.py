@@ -284,6 +284,11 @@ def main():
             for name in ("private-answer", "auth-sentinel"):
                 (root / name).write_text(secrets.token_hex(24))
 
+            # Synthetic deadline/OOM controls use the exact image with a closed network.
+            # The distinct official public-boundary-fixture owns the live public proof.
+            from portable.profiles import LEGACY, PROFILES
+
+            isolated_build = {**build, "profile": PROFILES[LEGACY].receipt()}
             cases = [
                 ("full-production-config", lambda: full_attempt(target / "full", root, [
                     "set -eu; test -r /task/public.txt; test -z \"${CODEX_HOME-}\"; "
@@ -291,15 +296,15 @@ def main():
                     "printf tool-state >/work/state; printf '#!/bin/bash\\n' >run.py; chmod +x run.py",
                     "set -eu; test \"$(cat /work/state)\" = tool-state; mkdir output/nested; "
                     "echo synthetic >output/nested/result; cmp output/nested/result /output/nested/result",
-                ], build=build, codex=args.codex_bin)),
-                ("memory-aggregate", lambda: isolated(target / "memory", public, memory_check, build=build, memory=80 * 1024**2)),
-                ("orphan-and-timeout", lambda: isolated(target / "cleanup", public, cleanup_check, build=build)),
-                ("output-exact-and-over", lambda: isolated(target / "output", public, output_check, build=build)),
-                ("output-freeze-invalid", lambda: isolated(target / "link", public, freeze_link, build=build)),
-                ("api-partial-stall", lambda: full_attempt(target / "api-stall", root, [], build=build, codex=args.codex_bin, seconds=3, stall=True,
+                ], build=isolated_build, codex=args.codex_bin)),
+                ("memory-aggregate", lambda: isolated(target / "memory", public, memory_check, build=isolated_build, memory=80 * 1024**2)),
+                ("orphan-and-timeout", lambda: isolated(target / "cleanup", public, cleanup_check, build=isolated_build)),
+                ("output-exact-and-over", lambda: isolated(target / "output", public, output_check, build=isolated_build)),
+                ("output-freeze-invalid", lambda: isolated(target / "link", public, freeze_link, build=isolated_build)),
+                ("api-partial-stall", lambda: full_attempt(target / "api-stall", root, [], build=isolated_build, codex=args.codex_bin, seconds=3, stall=True,
                                                           fail_reason="attempt_wall_clock")),
                 ("absolute-two-tools", lambda: full_attempt(target / "two-tools", root,
-                   ["sleep 1.1; echo first", "sleep 12"], build=build, codex=args.codex_bin, seconds=5, fail_reason="attempt_wall_clock")),
+                   ["sleep 1.1; echo first", "sleep 12"], build=isolated_build, codex=args.codex_bin, seconds=5, fail_reason="attempt_wall_clock")),
                 ("partial-json-rpc", lambda: partial_json_rpc(target / "partial-rpc")),
             ]
             if from_seal(build).name == OFFICIAL:

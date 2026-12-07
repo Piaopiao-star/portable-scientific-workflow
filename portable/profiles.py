@@ -47,3 +47,13 @@ def from_seal(seal, requested=None):
 def time_suffix(profile):
     return (f"You have {profile.seconds} seconds to complete this task. "
             "Do not cheat by using online solutions or hints specific to this task.")
+
+
+def backend_contract(profile):
+    if profile.name != OFFICIAL:
+        return None
+    from .judge.public_boundary import RESOLVER, policy_implementation_digest
+
+    return {"name": "docker-mac-public-ipv4-tcp-udp", "policy_sha256": policy_implementation_digest(),
+            "ipv4": ["TCP", "UDP"], "dns53_destination": RESOLVER, "ipv6": False, "inbound": False,
+            "protocols_requiring_live_control": ["dns", "http", "https", "additional_approved_transport"]}

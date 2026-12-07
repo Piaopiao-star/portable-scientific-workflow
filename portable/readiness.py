@@ -19,7 +19,7 @@ DEFAULT = {
     "archive_integrity": ("not_run", "complete_delivery_unverified"),
     "author_metadata": ("user_author_draft", "user_reserved_author_fields"),
     "scientific_provenance": ("scoped", "frozen_source_and_data_provenance"),
-    "scientific_validity": ("blocked", "pending_public_mapping_applicability"),
+    "scientific_validity": ("pending", "pending_public_mapping_applicability"),
     "scientific_calibration": ("blocked", "legacy_evidence_only_and_new_profile_unverified"),
     "human_authorship": ("not_attested", "official_human_declaration_required"),
     "proposal_approval": ("not_submitted", "no_official_proposal"),
@@ -30,6 +30,7 @@ DEFAULT = {
     "official_trajectory_analysis": ("blocked", "custom_rpc_is_not_native_harbor_trial"),
 }
 TECHNICAL = ("technical_structure", "runtime_reproduction", "network_isolation", "archive_integrity")
+SCIENTIFIC = ("scientific_validity", "scientific_calibration")
 
 
 def subject(seal, run_id):
@@ -38,7 +39,7 @@ def subject(seal, run_id):
     if "/" in path_key(run_id):
         raise Invalid("run identity must be a single segment")
     return {"run_id": run_id, "task_identity": seal["task_identity"], "source": seal.get("source"),
-            "profile": seal.get("profile"), "seal_identity": identity(seal), "public_identity": seal["hashes"]["public"]}
+            "profile": seal.get("profile"), "backend": seal.get("backend"), "seal_identity": identity(seal), "public_identity": seal["hashes"]["public"]}
 
 
 def operational_readiness(*, seal=None, task=None, run_id=None, evidence=()):
@@ -53,7 +54,7 @@ def operational_readiness(*, seal=None, task=None, run_id=None, evidence=()):
         if scientific["state"] == "legacy_scope":
             axes["scientific_calibration"]["reason"] = scientific["reason"]
         else:
-            axes["scientific_validity"] = {"status": "blocked", "reason": scientific["reason"],
+            axes["scientific_validity"] = {"status": scientific["state"], "reason": scientific["reason"],
                                           "evidence_sha256": scientific["evidence"]}
     from .profiles import OFFICIAL, from_seal
 
@@ -63,15 +64,16 @@ def operational_readiness(*, seal=None, task=None, run_id=None, evidence=()):
                                    "evidence_sha256": []}
     expected = subject(seal, run_id) if evidence else None
     for item in evidence:
-        if item.subject != expected or item.axis not in TECHNICAL or axes[item.axis]["evidence_sha256"]:
+        if item.subject != expected or item.axis not in TECHNICAL + SCIENTIFIC or axes[item.axis]["evidence_sha256"]:
             raise Invalid("readiness producer has the wrong subject or a duplicate axis")
         axes[item.axis] = {"status": item.status, "reason": "verified_" + item.axis,
                           "evidence_sha256": [item.digest]}
     engineering = (axes["technical_structure"]["status"] in {"passed", "passed_with_author_draft"}
                    and all(axes[key]["status"] == "passed" for key in TECHNICAL[1:]))
+    science = all(axes[key]["status"] == "passed" for key in SCIENTIFIC)
     return {"schema": 2, "axes": axes, "technical_delivery_ready": engineering,
-            "github_private_release_ready": engineering, "example_science_ready": False,
-            "benchmark_admission": False, "submission_ready": False, "official_release_ready": False}
+            "github_private_release_ready": engineering, "example_science_ready": science,
+            "benchmark_admission": engineering and science, "submission_ready": False, "official_release_ready": False}
 
 
 def validate(record, *, expected=None):

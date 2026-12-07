@@ -93,6 +93,10 @@ def build_accept_export(run, state, command, runtime):
     require(state, states[command])
     task, seal, proof = frozen(run, state)
     if command == "build":
+        if from_seal(seal).name == OFFICIAL:
+            from .judge.public_boundary import verify_helper
+
+            verify_helper(run / "public-helper.json", seal, state["id"], docker_ready(), live=True)
         result = fresh_build(task, seal, run / "build")
         proof["build"] = inventory(run / "build")
         move(run, state, "image_audited", proof=proof)
@@ -135,12 +139,15 @@ def public_fixture(run, state):
     build = verified_build(task, seal, run / "build")
     if docker_ready() != build["docker_engine_id"]:
         raise Blocked("Public fixture needs the same audited local engine")
+    from .judge.public_boundary import verify_helper
+
+    helper = verify_helper(run / "public-helper.json", seal, state["id"], build["docker_engine_id"], live=True)
     root = run / "public-boundary-fixture"
     root.mkdir(mode=0o700, exist_ok=True)
     destination = root / f"{len(list(root.iterdir())) + 1:04d}"
     result = exercise(run / "public/input-tree", seal, build, state["id"], destination)
     digest = sha(destination / "RESULT.json")
-    verify_public_fixture(destination, seal, state["id"], digest, build)
+    verify_public_fixture(destination, seal, state["id"], digest, build, helper_image=helper["image"]["id"])
     state["public_boundary_fixture"] = {"attempt": destination.name, "sha256": digest}
     write(run / "state.json", state)
     return {**result, "receipt_sha256": digest}
@@ -161,13 +168,15 @@ def judge(run, state, runtime, auth_file):
     if official:
         from .integrity import path_key
         from .judge.public_fixture import verify_public_fixture
+        from .judge.public_boundary import verify_helper
 
+        helper = verify_helper(run / "public-helper.json", seal, state["id"], engine_id, live=True)
         require_official(run, state, task, seal)
         step = path_key(gate["attempt"])
         if "/" in step:
             raise Invalid("public fixture attempt must be local to this run")
         authorized = verify_public_fixture(run / "public-boundary-fixture" / step, seal, state["id"],
-                                           gate["sha256"], build)
+                                           gate["sha256"], build, helper_image=helper["image"]["id"])
     args = SimpleNamespace(public_dir=run / "public/input-tree", instruction=run / "public/instruction.md",
                            destination=run / "judge", codex_bin=component_codex(runtime),
                            auth_file=auth_file, build=build, seal=seal, effort="high", public_authorization=authorized,

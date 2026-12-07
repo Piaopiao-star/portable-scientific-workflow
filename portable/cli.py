@@ -40,7 +40,7 @@ def workflow_cli(args):
     attest.add_argument("--request", required=True, type=Path)
     attest.add_argument("--artifacts", required=True, type=Path)
     for command in ("init", "status", "role-export", "role-import", "orca-dispatch", "freeze-plan",
-                    "freeze-task", "validate-official", "build", "accept", "public-export", "export-task", "fixture-public", "judge", "score", "revision", "archive"):
+                    "freeze-task", "validate-official", "prepare-helper", "scientific-review-export", "scientific-review-import", "build", "accept", "public-export", "export-task", "fixture-public", "judge", "score", "revision", "archive"):
         op = commands.add_parser(command)
         config_run(op)
         if command == "init":
@@ -52,6 +52,10 @@ def workflow_cli(args):
             op.add_argument("--delivery-root", type=Path)
         if command in {"role-export", "role-import", "orca-dispatch"}:
             role_option(op)
+        if command == "scientific-review-import":
+            op.add_argument("--artifacts", required=True, type=Path)
+            op.add_argument("--rollout", required=True, type=Path)
+            op.add_argument("--turn-id", required=True)
         if command == "role-import":
             for param in ("request", "artifacts", "rollout"):
                 op.add_argument(f"--{param}", required=True, type=Path)
@@ -113,6 +117,18 @@ def workflow_cli(args):
             return workflow.seal_task(run, state)
         if command == "validate-official":
             return live.validate_official(run, state, opts.runtime_root.resolve())
+        if command in {"scientific-review-export", "scientific-review-import"}:
+            from .scientific_review import export_review, import_review
+
+            if command == "scientific-review-export":
+                return export_review(run, state)
+            return import_review(run, state, opts.artifacts, opts.rollout, opts.turn_id)
+        if command == "prepare-helper":
+            from .images import docker_ready
+            from .judge.public_boundary import prepare_helper
+
+            _, seal, _ = workflow.frozen(run, state)
+            return prepare_helper(run, seal, state["id"], docker_ready())
         if command in {"build", "accept", "public-export"}:
             return live.build_accept_export(run, state, command, opts.runtime_root.resolve())
         if command == "export-task":
@@ -130,7 +146,7 @@ def workflow_cli(args):
         delivery.safe_target(opts.delivery_root, run)
         if state["state"] in {"easy", "hard_approved"}:
             task, seal, _ = workflow.frozen(run, state)
-            if not workflow.scientific_example_excluded(task, seal):
+            if not workflow.scientific_example_excluded(task, seal, run=run, state=state):
                 workflow.archive(run, state)
         return delivery.deliver(run, state, opts.delivery_root)
 
@@ -147,7 +163,7 @@ def run_cli(entry, args):
     if entry == "reproduce":
         parser.add_argument("--example", choices=("spatial-domain",), required=True)
         parser.add_argument("--profile", choices=PROFILES, default=OFFICIAL)
-        parser.add_argument("--phase", choices=("prepare", "build", "fixture", "public-boundary-fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"), required=True)
+        parser.add_argument("--phase", choices=("prepare", "official", "helper", "build", "fixture", "public-boundary-fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest"), required=True)
         config_run(parser, "--run-root")
         config_runtime(parser)
         parser.add_argument("--seed-file", type=Path, help="Local seed file for prepare only")

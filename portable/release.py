@@ -17,18 +17,30 @@ OFFICIAL_PROFILE = "official-tbs-62f1ce92"
 MAC_RUNTIME = ["--runtime-root", ".runtime"]
 MAC_REPRO = ["./scripts/reproduce", "--example", "spatial-domain", "--profile", OFFICIAL_PROFILE,
              "--run-root", "runs/repro", *MAC_RUNTIME, "--phase"]
+MAC_PACKAGE = ["./scripts/package-release", "--version", "v0.2.0", "--repro-run-root", "runs/repro",
+               "--evidence-root", "evidence-local", "--official-receipt-sha256", "<OFFICIAL_RECEIPT_SHA256>",
+               "--delivery-archive-root", "runs/repro-delivery", "--delivery-manifest-sha256",
+               "<DELIVERY_MANIFEST_SHA256>", *MAC_RUNTIME, "--output"]
 MAC_VALIDATION = [
     ["./scripts/bootstrap", "--profile", "macos-arm64", *MAC_RUNTIME],
     ["./scripts/check", "--suite", "source", "--evidence", "evidence-local/source", *MAC_RUNTIME],
-    [*MAC_REPRO, "prepare"],
+    [*MAC_REPRO, "prepare", "--seed-file", "<LOCAL_SEED_FILE>"],
+    ["./scripts/reproduce", "--example", "spatial-domain", "--profile", OFFICIAL_PROFILE, "--run-root",
+     "runs/repro-second-prepare", *MAC_RUNTIME, "--phase", "prepare", "--seed-file", "<LOCAL_SEED_FILE>"],
+    [".runtime/venv/bin/python", "-c",
+     'import json; from pathlib import Path; a,b=[json.loads(Path(f"runs/{n}/frozen/seal.json").read_text()) for n in ("repro","repro-second-prepare")]; assert all(a[k]==b[k] for k in ("task","private","hashes","data"))'],
     ["./scripts/workflow", "export-task", "--run", "runs/repro", "--output", "runs/repro-export", *MAC_RUNTIME],
-    ["./scripts/check", "--suite", "official", "--evidence", "evidence-local/official",
-     "--task-root", "runs/repro-export/tasks/life-sciences/biology/spatial-domain",
-     "--official-root", "vendor/terminal-bench-science", *MAC_RUNTIME],
-    *[[*MAC_REPRO, phase] for phase in ("build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest", "public-boundary-fixture")],
+    [*MAC_REPRO, "official"],
+    *[[*MAC_REPRO, phase] for phase in ("helper", "build", "fixture", "public-boundary-fixture", "baselines",
+                                       "frozen-output-ingest", "comparator", "comparator-ingest")],
     ["./scripts/workflow", "archive", "--run", "runs/repro", "--delivery-root", "runs/repro-delivery", *MAC_RUNTIME],
+    ["./scripts/workflow", "verify-archive", "--archive-root", "runs/repro-delivery", "--expected-manifest-sha256",
+     "<DELIVERY_MANIFEST_SHA256>", *MAC_RUNTIME],
     ["./scripts/check", "--suite", "release", "--evidence", "evidence-local/release", *MAC_RUNTIME],
-    ["./scripts/package-release", "--version", "v0.2.0", "--output", "dist/candidate-mac", *MAC_RUNTIME],
+    [*MAC_PACKAGE, "dist/candidate-mac-first"],
+    [*MAC_PACKAGE, "dist/candidate-mac-second"],
+    *[["cmp", "dist/candidate-mac-first/" + name, "dist/candidate-mac-second/" + name]
+      for name in ("portable-scientific-workflow-v0.2.0.tar.gz", "CANDIDATE.json", "SHA256SUMS")],
 ]
 FORBIDDEN = re.compile(rb"/(?:Users/[^/\s]+|home/luchengxuan|private/tmp/pp-mac-)|orca_session_id:[0-9a-f]{8}-|"
                        rb"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{40,}\.")
@@ -206,7 +218,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
             data = read(path)
             checks[key] = {"status": "reported_unverified", "reported_status": data.get("status"),
                            "receipt_sha256": sha(path)}
-    for phase in ("prepare", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest", "public-boundary-fixture"):
+    for phase in ("prepare", "official", "helper", "build", "fixture", "baselines", "frozen-output-ingest", "comparator", "comparator-ingest", "public-boundary-fixture"):
         path = repro_run_root / "phase-status" / f"{phase}.json"
         if path.is_file():
             phase_receipt = read(path)
@@ -224,7 +236,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
             checks[key] = {"status": proof.get("status", "passed" if proof.get("reward") == 1 else "failed"),
                            "receipt_sha256": sha(path), "scope": "retained lab-dev evidence"}
     from .official import UPSTREAM, verify_official_receipt
-    from .readiness import TECHNICAL, VerifiedEvidence, operational_readiness, subject
+    from .readiness import SCIENTIFIC, TECHNICAL, VerifiedEvidence, operational_readiness, subject
 
     from .workflow import check_seal
     from .scientific_policy import assessment
@@ -237,7 +249,9 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
         task, seal = check_seal(repro_run_root)
         if seal.get("source", {}).get("source_tree_sha256") != source_tree_hash:
             task = seal = None
-    official = evidence_root / "official"
+    official = repro_run_root / "official-validation/0001/checks"
+    if not official.is_dir():
+        official = evidence_root / "official"
     if official_receipt_sha256 is not None:
         if seal is None:
             raise Invalid("official evidence needs the same-source frozen reproduction run")
@@ -253,10 +267,10 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
         archived = verify_archive(delivery_archive_root, delivery_manifest_sha256)
         if archived["subject"] != subject(seal, repro_run_root.name):
             raise Invalid("candidate archive and reproduction run are not the same subject")
-        for axis in TECHNICAL:
+        for axis in TECHNICAL + SCIENTIFIC:
             row = archived["readiness"]["axes"][axis]
             known = next((item for item in evidence if item.axis == axis), None)
-            if row["evidence_sha256"]:
+            if row["evidence_sha256"] and (axis in TECHNICAL or row["reason"] == "verified_" + axis):
                 digest, = row["evidence_sha256"]
                 if known and (known.digest != digest or known.status != row["status"]):
                     raise Invalid("candidate and archive proofs for one axis disagree")
@@ -274,11 +288,16 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
               "source_tree_sha256": source_tree_hash, "archive": {"path": archive.name,
               "bytes": archive.stat().st_size, "sha256": sha(archive)}, "allowlist": payload,
               "checks": checks, "official_upstream": UPSTREAM, "task_profile": OFFICIAL_PROFILE,
+              "runner_backend": seal.get("backend") if seal else None,
               "readiness": operational_readiness(seal=seal, task=task, run_id=repro_run_root.name, evidence=evidence),
               "appendix_sha256": "5186118baefe6966a7a63388dc6a59fa9326f229f509d2b0afab2c68a6bd7d3a",
               "official_ci_compatibility": "not_run", "upstream_ci_resolution": "docker_unpinned",
               "tested_harbor_versions": [],
               "mac_validation_argv": MAC_VALIDATION,
+              "mac_validation_inputs": {
+                  "LOCAL_SEED_FILE": "new private 32-lowercase-hex seed reused for the second prepare; compare task inventories/hashes/data before building",
+                  "OFFICIAL_RECEIPT_SHA256": "reproduce official's stdout official_receipt_sha256; exact author draft exits 1",
+                  "DELIVERY_MANIFEST_SHA256": "workflow archive's stdout manifest_sha256, preserved outside the archive"},
               "formal_judge": "not-run by release validation"}
     write(output / "CANDIDATE.json", result)
     (output / "SHA256SUMS").write_text(f"{sha(archive)}  {archive.name}\n"

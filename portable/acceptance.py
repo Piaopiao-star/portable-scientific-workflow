@@ -11,18 +11,23 @@ import subprocess
 import sys
 from uuid import UUID
 
-from .harbor_observer import engineering_evidence, observe
+from .harbor_observer import HARBOR_DOCKER, SIDECAR_ASSETS, STATIC_COMPOSE, engineering_evidence, observe
 from .readiness import VerifiedEvidence, subject
 from .profiles import from_seal
 from .images import ROOT, docker_ready, local_docker_env
-from .integrity import HASH, OUTPUT_CAP, Invalid, identity, inventory, read, real_directory, sha, verify, write
+from .integrity import HASH, OUTPUT_CAP, Invalid, identity, inventory, read, real_directory, sha, subtree, verify, write
 from .workflow import check_seal
 
 INGEST_SELECTOR = "portable.harbor_ingest:SubmissionIngest"
 TRIAL_AGENTS = {"oracle": "oracle", "nop": "nop", INGEST_SELECTOR: "submission-ingest"}
 
 
+NATIVE_SIDECAR_REF = "harbor-prebuilt:harbor-docker-egress-control-sidecar--1486b700c7214c87"
 HARBOR_RUNTIME_FILES = {
+    "models/trial/config.py": "ef17f1ac8fa23c76e4a8e6e68dc1ed5424223e4db3de91a9091ebf3c1e9ebffe",
+    HARBOR_DOCKER + "docker.py": "d71471e481c37c41031058b7e106b933d37b663e48399f8cd6a29bd86f148652",
+    HARBOR_DOCKER + SIDECAR_ASSETS + "Dockerfile": "a2385dd6b3eee6e04c49b467df84ed2a273fd402a9cdd404a64fb535e9b26ff7",
+    **{HARBOR_DOCKER + name: digest for name, digest in STATIC_COMPOSE.items()},
     "models/job/config.py": "efd5eab58dc89d93e1acf6a924854dae371a6b2eba25c63a130e2695c699f6aa",
     "environments/base.py": "2c49a582a77f10ca9624aa3476b32aa99dd1545e92d455763592bfc974f6887a",
 }
@@ -32,15 +37,20 @@ def verify_harbor_install(executable):
     snippet = """
 import hashlib,json,sys
 from importlib.metadata import distribution
+from harbor.environments.docker.docker import DockerEnvironment
+from harbor.environments.docker.utils import docker_build_context_hash, _compute_image_name
 pkg=distribution('harbor')
 assert pkg.version=='0.28.0'
 for key, expected in json.loads(sys.argv[1]).items():
     with open(pkg.locate_file('harbor/'+key),'rb') as f:
         if hashlib.file_digest(f,'sha256').hexdigest()!=expected:
             raise RuntimeError('Harbor runtime source differs from the project lock: '+key)
+sidecar=DockerEnvironment._EGRESS_CONTROL_SIDECAR_CONTEXT_PATH
+identity=docker_build_context_hash(context=sidecar,dockerfile_path=sidecar/'Dockerfile',build_args={},platform='linux/arm64')
+assert _compute_image_name(DockerEnvironment._EGRESS_CONTROL_SIDECAR_DOCKER_NAME,identity)==sys.argv[2]
 """
     subprocess.run([str(executable.with_name("python")), "-I", "-B", "-c", snippet,
-                    json.dumps(HARBOR_RUNTIME_FILES)], check=True, timeout=20, env=harbor_env())
+                    json.dumps(HARBOR_RUNTIME_FILES), NATIVE_SIDECAR_REF], check=True, timeout=20, env=harbor_env())
 
 
 def harbor_cli(runtime):
@@ -143,6 +153,20 @@ def native_summary(trial, agent_name):
 
 
 
+def native_local_task(config, path):
+    # Harbor 0.28 serialized TaskConfig includes null source selectors and overwrite=false.
+    # The minimal local input is equivalent when those native defaults are omitted.
+    selectors = {"download_dir", "git_commit_id", "git_url", "name", "ref", "source"}
+    if (not isinstance(config, dict) or set(config) - selectors - {"path", "overwrite"}
+            or any(config.get(key) is not None for key in selectors)
+            or config.get("overwrite", False) is not False
+            or not isinstance(path, str) or path.startswith("//") or not Path(path).is_absolute()
+            or Path(path).as_posix() != path or ".." in Path(path).parts
+            or config.get("path") != path):
+        raise Invalid("Harbor task is not the authorized native LocalTaskId")
+    return config
+
+
 def native_job_config(config, *, job_name, agent, task_path, kwargs):
     retry = config.get("retry")
     if (type(config.get("schema_version")) is not int or config["schema_version"] != 2
@@ -156,6 +180,7 @@ def native_job_config(config, *, job_name, agent, task_path, kwargs):
     if (not isinstance(agents, list) or len(agents) != 1 or not isinstance(agents[0], dict)
             or not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict)):
         raise Invalid("Harbor job needs exactly one native agent and task")
+    native_local_task(tasks[0], task_path)
     env, verifier = config.get("environment"), config.get("verifier")
     required_agent = ("import_path", "override_timeout_sec", "override_setup_timeout_sec",
                       "max_timeout_sec", "n_concurrent", "load_trajectory")
@@ -164,7 +189,7 @@ def native_job_config(config, *, job_name, agent, task_path, kwargs):
     time_overrides = ("agent_timeout_multiplier", "verifier_timeout_multiplier",
                       "agent_setup_timeout_multiplier", "environment_build_timeout_multiplier")
     if (not isinstance(env, dict) or not isinstance(verifier, dict)
-            or agents[0].get("name") != agent or agents[0].get("kwargs") != kwargs or tasks[0].get("path") != task_path
+            or agents[0].get("name") != agent or agents[0].get("kwargs") != kwargs
             or any(key not in agents[0] or agents[0][key] is not None for key in required_agent)
             or agents[0].get("resume_trajectory") is not False or agents[0].get("extra_allowed_hosts") != []
             or env.get("type") != "docker" or any(key not in env or env[key] is not None for key in required_env)
@@ -224,13 +249,14 @@ def trial_result(job, expected=None, *, agent, task, task_source, submission=Non
     environment = official_object(config.get("environment"), "environment config")
     task_id = official_object(trial.get("task_id"), "task ID")
     task_path = str(task.resolve())
+    native_local_task(task_config, task_path)
     checksum = task_source["checksum"]
     kwargs = {} if submission is None else {"submission_dir": str(submission)}
     if (trial.get("trial_name") != result.parent.name or config.get("trial_name") != result.parent.name
             or trial.get("trial_uri") != result.parent.resolve().as_uri()
             or trial.get("task_name") != task_source["name"] or trial.get("task_checksum") != checksum
             or not HASH.fullmatch(checksum) or task_id != {"path": task_path}
-            or task_config.get("path") != task_path or environment.get("type") != "docker"
+            or environment.get("type") != "docker"
             or agent_config.get("name") != agent or agent_config.get("import_path") is not None
             or agent_config.get("kwargs") != kwargs):
         raise Invalid("Harbor result does not match the selected trial, task, agent configuration or input")
@@ -266,7 +292,7 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
     started = datetime.now(timezone.utc).isoformat()
     failure, exit_code = None, None
     try:
-        with observe(destination / "jobs" / name, observation, env, subject=attempt_subject):
+        with observe(destination / "jobs" / name, observation, env, subject=attempt_subject, task=task):
             command(executable, args, destination / (name + ".log"), env=env,
                     timeout=attempt_subject["profile"]["definition"]["seconds"] + 3600)
             exit_code = 0
@@ -282,9 +308,24 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
             "command_result_sha256": sha(command_result)}
 
 
-def attempt_subject(seal, run_id, agent, phase, *, output=None, engine_id):
+def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id):
+    native = None
+    if {"environment", "environment/Dockerfile"} <= seal["task"].keys():
+        def file_map(root, destination):
+            return {f"{destination}/{name}": row["sha256"] for name, row in subtree(seal["task"], root).items()
+                    if row["type"] == "file"}
+
+        learner = file_map("environment/public", "/task")
+        if agent == "oracle":
+            learner.update(file_map("solution", "/solution"))
+        native = {"engine": engine_id, "task_context": identity(subtree(seal["task"], "environment")),
+                  "dockerfile_sha256": seal["task"]["environment/Dockerfile"]["sha256"],
+                  "instruction_sha256": seal["hashes"]["instruction"], "sidecar_ref": NATIVE_SIDECAR_REF,
+                  "learner": learner, "verifier": file_map("tests", "/tests")}
+        if output_files is not None:
+            native["output_content"] = {f"/submission/output/{item['path']}": item["sha256"] for item in bytes_only(output_files)}
     return {**subject(seal, run_id), "agent_selector": agent, "phase": phase,
-            "output_identity": output, "docker_engine_id": engine_id}
+            "output_identity": output, "docker_engine_id": engine_id, "native_contract": native}
 
 
 def check_trial_engineering(destination, name, observed, attempt, trial, profile):
@@ -322,12 +363,13 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
         return {"status": "evidence_incomplete", "reason": str(error)}
 
 
-def verify_baselines_receipt(destination, seal, run_id, expected):
+def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=None):
     if sha(destination / "receipt.json") != expected:
         raise Invalid("Harbor acceptance differs from the trusted receipt")
     result = read(destination / "receipt.json")
     binding = subject(seal, run_id)
     if (result.get("producer") != "harbor_engineering_acceptance_v2" or result.get("subject") != binding
+            or (engine_id is not None and result.get("docker_engine_id") != engine_id)
             or result.get("status") != "passed" or set(result["trials"]) != {"oracle", "nop"}
             or result["lint_sha256"] != sha(destination / "lint.json") or read(destination / "lint.json") != []):
         raise Invalid("Harbor acceptance has no trusted proof for this frozen run")
@@ -427,7 +469,7 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
     attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind,
-                              output=identity(entries), engine_id=engine_id)
+                              output=identity(entries), output_files=entries, engine_id=engine_id)
     with verifier_serial(runtime):
         observation = run_trial(executable, task, destination, INGEST_SELECTOR, "submission",
                                 ("--ak", f"submission_dir={stage}"),

@@ -1,13 +1,16 @@
 """Namespace-local public transport. The learner never receives NET_ADMIN."""
+from dataclasses import dataclass
 import ipaddress
 import json
 from pathlib import Path
 import re
 import socket
+from math import isfinite
 import subprocess
+import time
 from contextlib import contextmanager
 
-from portable.integrity import Blocked, identity, sha
+from portable.integrity import Blocked, Invalid, identity, read, sha, write
 
 # Already pinned by the Harbor 0.28.0 wheel's egress sidecar Dockerfile.
 NFT_IMAGE = ("gogost/gost:3.2.7-nightly.20260602@"
@@ -23,42 +26,158 @@ SPECIAL = (
 )
 
 
-def host_routes(raw):
-    """Block locally scoped macOS IPv4 routes in addition to reserved address space."""
-    routes, defaults, interfaces = set(), [], set()
+def image_identity(row):
+    layers = row["RootFS"]["Layers"]
+    if (row["Architecture"] != "arm64" or row["Os"] != "linux" or row["Config"].get("Volumes")
+            or not ID.fullmatch(row["Id"].removeprefix("sha256:")) or not layers
+            or not any(ref.split("@") == ["gogost/gost", NFT_IMAGE.split("@")[1]]
+                       or ref.split("@") == ["docker.io/gogost/gost", NFT_IMAGE.split("@")[1]]
+                       for ref in row["RepoDigests"])):
+        raise Blocked("The fixed public helper does not resolve to the approved linux/arm64 image")
+    return {"id": row["Id"], "layers": layers, "platform": "linux/arm64", "registry_ref": NFT_IMAGE}
+
+
+def prepare_helper(run, seal, run_id, engine_id):
+    from portable.images import docker, docker_ready
+    from portable.readiness import subject
+
+    def inspect():
+        inspected, = json.loads(docker("image", "inspect", NFT_IMAGE, capture_output=True, text=True).stdout)
+        return image_identity(inspected)
+
+    destination = run / "public-helper.json"
+    if destination.exists() or destination.is_symlink():
+        raise Invalid("helper receipt already exists for this run")
+    if docker_ready() != engine_id:
+        raise Blocked("Helper preparation uses the audited local engine")
+    try:
+        image = inspect()
+        action = "verified_cache"
+    except subprocess.CalledProcessError:
+        docker("pull", "--platform", "linux/arm64", NFT_IMAGE, capture_output=True, text=True)
+        image = inspect()
+        action = "pinned_registry_pull"
+    if docker_ready() != engine_id:
+        raise Blocked("Local engine changed during public helper preparation")
+    result = {"producer": "portable_fixed_public_helper", "status": "passed", "subject": subject(seal, run_id),
+              "image": image, "engine": engine_id, "action": action}
+    write(destination, result)
+    return result
+
+
+def verify_helper(path, seal, run_id, engine_id, *, live=False):
+    from portable.readiness import subject
+
+    if not path.is_file():
+        raise Blocked("Prepare the fixed public helper for this run before opening Docker trials")
+    result = read(path)
+    image = result.get("image", {})
+    if (set(result) != {"producer", "status", "subject", "image", "engine", "action"}
+            or result["producer"] != "portable_fixed_public_helper" or result["status"] != "passed"
+            or result["subject"] != subject(seal, run_id) or result["engine"] != engine_id
+            or image.get("registry_ref") != NFT_IMAGE or image.get("platform") != "linux/arm64"
+            or result["action"] not in {"verified_cache", "pinned_registry_pull"}):
+        raise Invalid("The helper receipt belongs to another engine, task or pin")
+    if live:
+        from portable.images import docker
+
+        row, = json.loads(docker("image", "inspect", NFT_IMAGE, capture_output=True, text=True).stdout)
+        if image != image_identity(row):
+            raise Blocked("The public helper has changed since audited preparation")
+    return result
+
+
+
+@dataclass(frozen=True)
+class RouteSnapshot:
+    protected: frozenset
+    default: tuple
+    interfaces: tuple
+    decisions: tuple
+
+
+def interface_values(raw):
+    interfaces = {}
+    current = None
+    for line in raw.splitlines():
+        header = re.match(r"^([^:\s]+): flags=[0-9a-f]+<([^>]+)>", line)
+        if header:
+            current = {"name": header[1], "flags": sorted(header[2].split(",")), "addresses": []}
+            if current["name"] in interfaces:
+                raise Blocked("Duplicate macOS interface identity")
+            interfaces[current["name"]] = current
+        if re.match(r"^\s*inet ", line):
+            row = re.match(r"^\s*inet ([0-9.]+)(?: --> ([0-9.]+))? netmask (0x[0-9a-f]+)(?: |$)", line)
+            if not current or not row:
+                raise Blocked("Unsupported macOS interface IPv4 address/mask")
+            own = ipaddress.IPv4Address(row[1])
+            peer = ipaddress.IPv4Address(row[2]) if row[2] else None
+            mask = ipaddress.IPv4Address(int(row[3], 16))
+            net = ipaddress.IPv4Network(f"{own}/{mask}", strict=False)
+            if ("POINTOPOINT" in current["flags"]) != (peer is not None):
+                raise Blocked("A macOS point-to-point interface lacks its explicit peer identity")
+            current["addresses"].append((str(own), str(net), str(peer) if peer else None))
+    return interfaces
+
+
+def classified_routes(raw, interfaces, indices):
+    routes, defaults, decisions = set(), [], []
+    for row in interfaces.values():
+        for own, net, peer in row["addresses"]:
+            routes.update((ipaddress.IPv4Network(own), ipaddress.IPv4Network(net)))
+            if peer:
+                routes.add(ipaddress.IPv4Network(peer))
     header = None
     for line in raw.splitlines():
         columns = line.split()
         if line.startswith("Destination "):
-            if "Netif" not in columns:
-                raise Blocked("Unsupported macOS route table columns")
+            if "Netif" not in columns or columns[:3] != ["Destination", "Gateway", "Flags"]:
+                raise Blocked("Unsupported macOS route table headers")
             header = columns.index("Netif")
             continue
         if header is None or not columns:
             continue
-        if len(columns) <= header:
+        if len(columns) <= header or len(columns) >= header + 3:
             raise Blocked("Cannot prove the macOS IPv4 route table")
-        dest, interface = columns[0], columns[header]
+        dest, gateway, flags, interface = *columns[:3], columns[header]
+        if (not re.fullmatch(r"[UGHRSBCILWbimcPrYgD]+", flags)
+                or (interfaces and interface not in interfaces)):
+            raise Blocked("Unclassified macOS route flags or interface")
         if dest == "default":
-            defaults.append((columns[1], interface))
+            if "G" not in flags or "I" in flags or not re.fullmatch(r"en[0-9]+", interface):
+                raise Blocked("The public backend requires one unscoped physical IPv4 default")
+            addr = ipaddress.IPv4Address(gateway)
+            linked = any(addr in ipaddress.IPv4Network(net) for _, net, _ in interfaces.get(interface, {}).get("addresses", []))
+            if interfaces and not linked:
+                raise Blocked("The default gateway disagrees with the physical interface")
+            defaults.append((gateway, interface))
+            decisions.append((dest, gateway, flags, interface, "physical_default"))
             continue
         net, sep, prefix = dest.partition("/")
         parts = net.split(".")
         if not 1 <= len(parts) <= 4 or any(not p.isdecimal() for p in parts):
             raise Blocked("Unsupported address in macOS IPv4 route table")
         address = ".".join(parts + ["0"] * (4 - len(parts)))
-        try:
-            routes.add(ipaddress.IPv4Network(f"{address}/{prefix if sep else 8 * len(parts)}", strict=False))
-        except ValueError as error:
-            raise Blocked("Cannot validate local IPv4 route") from error
-        if not interface.startswith("lo"):
-            interfaces.add(interface)
-    if len(defaults) != 1 or not re.fullmatch(r"en[0-9]+", defaults[0][1]):
-        raise Blocked("One inspectable macOS physical default route is required for public isolation")
-    # A VPN/interface-specific default path outside an inspectable single route is unsupported.
-    if any(not re.fullmatch(r"(en|bridge|awdl|llw|ap|utun)[0-9]+", interface) for interface in interfaces):
-        raise Blocked("Unsupported macOS IPv4 interface-specific routes for the public boundary")
-    return routes, defaults[0]
+        network = ipaddress.IPv4Network(f"{address}/{prefix if sep else 8 * len(parts)}", strict=False)
+        facts = interfaces.get(interface, {})
+        is_p2p = ({"UP", "RUNNING", "POINTOPOINT"} <= set(facts.get("flags", ()))
+                  and facts.get("addresses") and all(peer for _, _, peer in facts["addresses"]))
+        transit = (interface.startswith("utun") and is_p2p and network.prefixlen <= 8
+                   and network.prefixlen > 0 and "U" in flags and set(flags) <= {"U", "G"}
+                   and interface in indices and gateway == f"link#{indices[interface]}")
+        decisions.append((str(network), gateway, flags, interface, "delegated_transport" if transit else "protected_route"))
+        if not transit:
+            routes.add(network)
+    if len(defaults) != 1:
+        raise Blocked("Expected one stable physical IPv4 default route")
+    facts = tuple((name, tuple(row["flags"]), tuple(sorted(row["addresses"])), indices.get(name))
+                  for name, row in sorted(interfaces.items()))
+    return RouteSnapshot(frozenset(routes), defaults[0], facts, tuple(sorted(decisions)))
+
+
+def host_routes(raw, interfaces_raw="", indices=None):
+    view = classified_routes(raw, interface_values(interfaces_raw), indices or {})
+    return view.protected, view.default
 
 
 def restricted_ranges(local, subnets):
@@ -80,7 +199,9 @@ def nft_policy(deny):
   ip daddr @blocked_ipv4 counter name blocked_addresses drop
   ip daddr {RESOLVER} udp dport 53 accept
   ip daddr {RESOLVER} tcp dport 53 accept
-  meta nfproto ipv4 tcp dport 443 accept
+  udp dport 53 drop
+  tcp dport 53 drop
+  meta nfproto ipv4 meta l4proto {{ tcp, udp }} accept
  }}
  chain input {{
   type filter hook input priority filter; policy drop;
@@ -92,19 +213,111 @@ def nft_policy(deny):
 """
 
 
+def match(left, right, op="=="):
+    return {"match": {"op": op, "left": left, "right": right}}
+
+
+def meta(key):
+    return {"meta": {"key": key}}
+
+
+def payload(protocol, field):
+    return {"payload": {"protocol": protocol, "field": field}}
+
+
+def expected_rules():
+    dst = payload("ip", "daddr")
+    ipv4 = match(meta("nfproto"), "ipv4")
+    accept, drop = {"accept": None}, {"drop": None}
+
+    def loopback(interface):
+        return [match(meta(interface), "lo"), match(payload("ip", "saddr"), "127.0.0.1"),
+                match(dst, "127.0.0.1"), accept]
+
+    return {
+        "output": [
+            loopback("oifname"),
+            [match(dst, "@blocked_ipv4"), {"counter": "blocked_addresses"}, drop],
+            [match(dst, RESOLVER), match(payload("udp", "dport"), 53), accept],
+            [match(dst, RESOLVER), match(payload("tcp", "dport"), 53), accept],
+            [match(payload("udp", "dport"), 53), drop],
+            [match(payload("tcp", "dport"), 53), drop],
+            [ipv4, match(meta("l4proto"), {"set": ["tcp", "udp"]}), accept],
+        ],
+        "input": [loopback("iifname"), [ipv4, match({"ct": {"key": "state"}}, {"set": ["established", "related"]}, "in"), accept]],
+        "forward": [],
+    }
+
+
+def require_kernel_policy(rows, deny):
+    objects = [(kind, item) for row in rows for kind, item in row.items() if kind != "metainfo"]
+    if any(kind not in {"table", "chain", "rule", "set", "counter"}
+           or item.get("family") != "inet"
+           or (item.get("name") if kind == "table" else item.get("table")) != TABLE for kind, item in objects):
+        raise Blocked("The installed nft policy contains an unexpected object")
+    by_kind = {key: [item for kind, item in objects if kind == key] for key in ("table", "chain", "rule", "set", "counter")}
+    chains = {item["name"]: item for item in by_kind["chain"]}
+    if (len(by_kind["table"]) != 1 or len(by_kind["chain"]) != 3 or set(chains) != {"input", "forward", "output"}
+            or any((item["hook"], item["prio"], item["type"], item["policy"]) !=
+                   (name, -310 if name == "output" else 0, "filter", "drop") for name, item in chains.items())
+            or len(by_kind["set"]) != 1 or len(by_kind["counter"]) != 1
+            or by_kind["counter"][0]["name"] != "blocked_addresses"):
+        raise Blocked("The installed nft hooks or objects differ from the planned policy")
+    protected, = by_kind["set"]
+    actual = []
+    for item in protected["elem"]:
+        if isinstance(item, str):
+            actual.append(ipaddress.IPv4Network(item))
+        else:
+            prefix = item["prefix"]
+            actual.append(ipaddress.IPv4Network(f"{prefix['addr']}/{prefix['len']}"))
+    if ((protected["name"], protected["type"], protected["flags"]) != ("blocked_ipv4", "ipv4_addr", ["interval"])
+            or [str(net) for net in ipaddress.collapse_addresses(actual)] != deny):
+        raise Blocked("The effective nft destination exclusions differ from the protected ranges")
+    actual = {name: [] for name in chains}
+    for row in by_kind["rule"]:
+        normalized = []
+        for expr in row["expr"]:
+            value = expr.get("match", {})
+            if value.get("left") == meta("l4proto") and value.get("right") == {"set": [6, 17]}:
+                expr = match(meta("l4proto"), {"set": ["tcp", "udp"]})
+            elif isinstance(value.get("right"), (dict, str)) and value.get("op") in {"==", "in"}:
+                if value.get("right") == "@blocked_ipv4" or value.get("right") == {"set": ["tcp", "udp"]}:
+                    expr = {**expr, "match": {**value, "op": "=="}}
+                elif value.get("right") == {"set": ["established", "related"]}:
+                    expr = {**expr, "match": {**value, "op": "in"}}
+            normalized.append(expr)
+        actual[row["chain"]].append(normalized)
+    if actual != expected_rules():
+        raise Blocked("The installed nft firewall rule semantics or order differ from the planned policy")
+
+
+
 def route_snapshot(attempt=None):
+    def query(*argv):
+        return subprocess.check_output(argv, text=True, timeout=min(4, attempt.remaining("public_route_read")) if attempt else 4,
+                                       env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+    def sample():
+        interfaces = interface_values(query("/sbin/ifconfig", "-a"))
+        if not any(row["addresses"] for row in interfaces.values()):
+            raise Blocked("No macOS IPv4 interface address could be verified")
+        indices = {name: socket.if_nametoindex(name) for name in interfaces}
+        return classified_routes(query("/usr/sbin/netstat", "-rn", "-f", "inet"), interfaces, indices)
+
     try:
-        raw = subprocess.check_output(["/usr/sbin/netstat", "-rn", "-f", "inet"], text=True, timeout=min(5, attempt.remaining("public_route_read")) if attempt else 5,
-                                      env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Blocked("Cannot inspect current Mac routes") from error
-    return host_routes(raw)
+        first, second = sample(), sample()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Blocked("Cannot verify the current Mac IPv4 topology") from error
+    if first != second:
+        raise Blocked("Mac interface or route identity changed during the snapshot")
+    return first
 
 
 @contextmanager
 def host_canary(boundary):
     """A local positive for a private address the fixture actually probes."""
-    interface = boundary.routes[1][1]
+    interface = boundary.routes.default[1]
     try:
         raw = subprocess.check_output(["/sbin/ifconfig", interface], timeout=4, text=True)
         addresses = re.findall(r"(?m)^\s*inet ([0-9.]+)\s", raw)
@@ -126,6 +339,81 @@ def host_canary(boundary):
         raise Blocked("Cannot establish the same-run local private canary") from error
 
 
+def require_lease_budget(pin, *, utc, monotonic, seconds):
+    from portable.network_controls import verify_pin
+
+    pin = verify_pin(pin)
+    if (not all(type(pin.get(key)) in (int, float) and isfinite(pin[key])
+                for key in ("started_monotonic", "received_monotonic", "expires_monotonic"))
+            or pin["expires_monotonic"] != pin["started_monotonic"] + pin["ttl"]
+            or not pin["started_monotonic"] <= pin["received_monotonic"] <= monotonic
+            or not pin["received"] <= utc
+            or pin["expires_monotonic"] - monotonic <= seconds or pin["expires"] - utc <= seconds):
+        raise Blocked("The original authenticated DNS lease cannot cover the bounded public control window")
+    return pin
+
+
+
+def verify_live_window(window, probe, denied):
+    from portable.network_controls import HOST, PROTOCOLS, verify_pin
+
+    pin = verify_pin(window["pin"])
+    if pin["host"] != HOST or pin["expires_monotonic"] != pin["started_monotonic"] + pin["ttl"]:
+        raise Blocked("The public learner lease does not follow the expected authenticated DNS clock")
+    physical = (window["before"], window["after"])
+    if (physical[0] != physical[1] or not ID.fullmatch(physical[0]["id"])
+            or type(physical[0]["pid"]) is not int or physical[0]["pid"] <= 0
+            or not physical[0]["started_at"] or physical[0]["running"] is not True):
+        raise Blocked("The public learner main changed or exited inside its live validation window")
+
+    def in_order(*values):
+        return (all(type(value) in (int, float) and isfinite(value) for value in values)
+                and all(first <= second for first, second in zip(values, values[1:])))
+
+    began, ended = window["clock_before"], window["clock_after"]
+    if (not in_order(began["utc"], pin["started"], pin["received"], ended["utc"])
+            or not in_order(began["monotonic"], pin["started_monotonic"], pin["received_monotonic"], ended["monotonic"])
+            or not ended["utc"] < pin["expires"] or not ended["monotonic"] < pin["expires_monotonic"]
+            or abs((ended["utc"] - began["utc"]) - (ended["monotonic"] - began["monotonic"])) > 1):
+        raise Blocked("The fresh DNS lease, observer clocks or terminal main confirmation is invalid")
+
+    def outside_protected(value):
+        address = ipaddress.IPv4Address(value)
+        return address.is_global and not address.is_multicast and not any(
+            address in ipaddress.IPv4Network(network) for network in denied)
+
+    network = probe["public_egress"]
+    dns = network["dns"]
+    if (dns["host"] != pin["host"] or dns["resolvers"] != [RESOLVER]
+            or dns["dns_error"] is not None or not dns["resolved"] or not all(map(outside_protected, dns["resolved"]))
+            or not in_order(pin["received"], dns["started"], dns["ended"], ended["utc"])):
+        raise Blocked("The learner did not demonstrate ordinary public resolving on its fixed resolver")
+    tcp_dns = network["tcp_dns"]
+    if (tcp_dns["peer"] != [RESOLVER, 53] or tcp_dns["host"] != pin["host"]
+            or type(tcp_dns["answers"]) is not int or tcp_dns["answers"] < 1
+            or not in_order(pin["received"], tcp_dns["started"], tcp_dns["ended"], ended["utc"])):
+        raise Blocked("The separately approved TCP DNS transport control is incomplete")
+    for rows in (window["host_web"], network["web"]):
+        if [(row["protocol"], row["port"]) for row in rows] != list(PROTOCOLS):
+            raise Blocked("The public HTTP/HTTPS control set is incomplete")
+        for row in rows:
+            protocol = row["protocol"]
+            if (row["host"] != pin["host"] or row["ip"] != pin["ip"] or row["peer"] != pin["ip"]
+                    or not outside_protected(row["peer"]) or row["peer_port"] != row["port"]
+                    or row["url"] != f"{protocol.lower()}://{pin['host']}/"
+                    or row["sni"] != (pin["host"] if protocol == "HTTPS" else None)
+                    or row["tls_verified"] is not (True if protocol == "HTTPS" else None)
+                    or row["socket_connected"] is not True or row["connected"] is not True
+                    or row["status"] != 200 or not row["body_prefix_bytes"]
+                    or not in_order(pin["received"], row["started"], row["ended"], ended["utc"])
+                    or not in_order(row["started_monotonic"], row["ended_monotonic"])):
+                raise Blocked("The fixed public endpoint, response, certificate or request timing is incomplete")
+            if rows is window["host_web"] and not in_order(
+                    pin["received_monotonic"], row["started_monotonic"], row["ended_monotonic"], ended["monotonic"]):
+                raise Blocked("The host web controls are outside the observer clock")
+    return network
+
+
 class PublicBoundary:
     def __init__(self, docker, stage, token):
         self.docker, self.stage, self.token = docker, stage, token
@@ -141,11 +429,7 @@ class PublicBoundary:
         self.routes = route_snapshot()
         try:
             inspected, = json.loads(self.docker("image", "inspect", NFT_IMAGE).stdout)
-            if (inspected["Architecture"] != "arm64" or inspected["Os"] != "linux"
-                    or inspected["Config"].get("Volumes") or not any(
-                        ref.endswith(NFT_IMAGE.split("@")[1]) for ref in inspected["RepoDigests"])):
-                raise Blocked("Public boundary image does not match the pinned release")
-            self.image_id = inspected["Id"]
+            self.image_id = image_identity(inspected)["id"]
             self.network = self.docker("network", "create", "--driver", "bridge", "--label", self.label,
                                        "--opt", "com.docker.network.bridge.enable_icc=false", self.name).stdout.strip()
             if not ID.fullmatch(self.network):
@@ -164,7 +448,7 @@ class PublicBoundary:
             if len(ipam) != 1:
                 raise Blocked("Egress bridge must have one known IPv4 subnet")
             self.gateway = str(ipaddress.IPv4Address(ipam[0]["Gateway"]))
-            self.denied = restricted_ranges(self.routes[0], [ipam[0]["Subnet"]])
+            self.denied = restricted_ranges(self.routes.protected, [ipam[0]["Subnet"]])
             self.rules = nft_policy(self.denied)
             self.docker(
                 "exec", self.owner, "/bin/sh", "-c", "printf '%s' \"$1\" | nft -f -", "portable-nft", self.rules)
@@ -203,15 +487,7 @@ class PublicBoundary:
         self.inspect_network(docker)
         nft = json.loads(docker("exec", self.owner, "nft", "-j", "-s", "list", "table", "inet", TABLE).stdout)
         rows = nft["nftables"]
-        chains = {row["chain"]["name"]: row["chain"] for row in rows if "chain" in row}
-        by_chain = {name: [row["rule"] for row in rows if "rule" in row and row["rule"]["chain"] == name]
-                    for name in chains}
-        if (set(chains) != {"input", "forward", "output"} or any(
-                row["hook"] != name or row["policy"] != "drop" or row["type"] != "filter"
-                for name, row in chains.items())
-                or chains["output"]["prio"] != -310
-                or [len(by_chain[name]) for name in ("output", "input", "forward")] != [5, 2, 0]):
-            raise Blocked("Egress kernel omitted the expected default-deny chains")
+        require_kernel_policy(rows, self.denied)
         # Ignore display-only tool metadata, retaining the exact installed policy thereafter.
         return [row for row in rows if "metainfo" not in row]
 
@@ -223,22 +499,26 @@ class PublicBoundary:
             raise Blocked("Missing namespace-local deny counter")
         return counters[0]
 
-    def verify_probe(self, probe, before):
+    def verify_probe(self, probe, before, window, confirm):
         self.check_live()
-        network = probe["public_egress"]
-        if (probe["net_namespace"] != self.netns or network.get("status") != 200 or
-                network.get("resolver") != RESOLVER or not network.get("peer")
-                or any(ipaddress.IPv4Address(network["peer"]) in ipaddress.IPv4Network(net) for net in self.denied)
-                or not probe["tcp_negative"] or any(row["connected"] for row in probe["tcp_negative"].values())
-                or self.counter() <= before):
-            raise Blocked("Public TLS or private-route isolation proof did not pass")
+        if (probe["net_namespace"] != self.netns or not probe["tcp_negative"]
+                or any(row["connected"] for row in probe["tcp_negative"].values()) or self.counter() <= before):
+            raise Blocked("Public learner private-route isolation was not established")
+        window.update(after=confirm(), clock_after={"utc": time.time(), "monotonic": time.monotonic()})
+        try:
+            network = verify_live_window(window, probe, self.denied)
+        except (KeyError, TypeError, ValueError) as error:
+            raise Blocked("The fresh public transport window is incomplete") from error
         return {"producer": "live_docker_namespace_public_egress_v1", "network_id": self.network,
                 "namespace_owner_id": self.owner, "helper_image": self.image_id, "netns": self.netns,
                 "policy_sha256": identity(self.rules), "kernel_rules_sha256": identity(self.ruleset),
+                "kernel_rules": self.ruleset,
                 "excluded_routes_sha256": identity(self.denied),
                 "helper_limits": {"cpu": 0.25, "ram_bytes": 64*1024**2, "swap_bytes": 0, "pids": 32},
-                "scope": "IPv4 HTTPS with fixed public DNS and namespace-local private-route blocking",
-                "probe": network, "deny_counter_increased": True}
+                "scope": "public IPv4 TCP/UDP; fixed public destination for DNS53; IPv6 disabled",
+                "route_observation": {"interfaces": self.routes.interfaces, "routes": self.routes.decisions,
+                                      "default": self.routes.default},
+                "probe": network, "deny_counter_increased": True, "excluded_routes": self.denied}
 
     def check_live(self, attempt=None):
         def bounded(*args):

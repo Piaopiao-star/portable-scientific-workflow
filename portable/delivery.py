@@ -20,7 +20,7 @@ RAW_COMPONENTS = ("prepare.json", "prepare.log", "scientific-controls", "scienti
                   "scientific-equivalence", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
                   "acceptance", "oracle-replay", "public", "judge", "score", "score-attempts",
                   "roles", "plan", "phase-status", "state.json", "config.json", "archive.json",
-                  "revisions", "official-validation", "public-boundary-fixture")
+                  "revisions", "official-validation", "public-boundary-fixture", "public-helper.json", "reproduction.json", "scientific-review-request")
 
 
 def safe_target(output, run):
@@ -186,7 +186,7 @@ def deliver(run, state, output):
     if "/" in run_id:
         raise Invalid("run identity must be one safe segment")
     accepted = (state["state"] == "archived" and state.get("archive") in {"easy", "bench_output"}
-                and not scientific_example_excluded(task, seal))
+                and not scientific_example_excluded(task, seal, run=run, state=state))
     stage = state["state"]
     outcome = state["archive"] if accepted else "invalid" if stage.endswith("_invalid") else "incomplete"
     destination.mkdir(mode=0o700)
@@ -267,11 +267,6 @@ def verify_archive(root, expected):
     verify(task_path, seal["task"], cap=CAP)
     if profile.name == OFFICIAL:
         taxonomy_permissions(root, task_path)
-    if record["outcome"] in {"easy", "bench_output"}:
-        from .workflow import scientific_example_excluded
-
-        if scientific_example_excluded(task_path, seal):
-            raise Invalid("public-label-recovery example cannot have an accepted archive")
     for name, entry in members.items():
         path_key(name)
         observed_row = observed[name]
@@ -301,6 +296,12 @@ def verify_archive(root, expected):
             raise Invalid(f"archive original provenance mismatch at {name}")
     raw = root / record["seal_path"]
     raw = raw.parent
+    if record["outcome"] in {"easy", "bench_output"}:
+        from .workflow import scientific_example_excluded
+
+        if scientific_example_excluded(task_path, seal, run=raw,
+                                       state=read(raw / "state.json") if (raw / "state.json").is_file() else None):
+            raise Invalid("scientific evidence cannot admit this accepted archive")
     validate_readiness(record["readiness"], expected=archive_readiness(raw, task_path, seal, run_id))
     readiness = archive_readiness(raw, task_path, seal, run_id, verified_archive=expected)
     return {"status": "passed", "readiness": readiness, "manifest_sha256": expected, "task_identity": seal["task_identity"],
@@ -310,31 +311,70 @@ def verify_archive(root, expected):
 def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     from .official import verify_official_receipt
     from .acceptance import verify_baselines_receipt
+    from .images import verified_build
+    from .judge.public_boundary import verify_helper
+    from .judge.public_fixture import verify_public_fixture
 
     collected = []
-    state_path = raw / "state.json"
     binding = subject(seal, run_id)
+    state_path, reproduction = raw / "state.json", raw / "reproduction.json"
+    official = runtime = network = build_hash = state = None
     if state_path.is_file():
+        if reproduction.exists():
+            raise Invalid("private delivery mixes workflow and standalone controller records")
         state = read(state_path)
         if state.get("id") != run_id or state.get("task_identity") != seal["task_identity"]:
             raise Invalid("archived run state does not match the task")
         recorded = state.get("official_validation")
         if recorded:
-            path = raw / "official-validation" / path_key(recorded["attempt"]) / "checks"
-            collected.append(verify_official_receipt(path, seal, task, run_id, recorded["sha256"]))
+            official = (raw / "official-validation" / path_key(recorded["attempt"]) / "checks", recorded["sha256"])
         acceptance = (state.get("proof") or {}).get("acceptance")
-        if acceptance and seal.get("profile", {}).get("definition", {}).get("name") == OFFICIAL:
-            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id,
-                                                      acceptance["receipt.json"]["sha256"]))
+        if acceptance and from_seal(seal).name == OFFICIAL:
+            runtime = acceptance["receipt.json"]["sha256"]
         public_gate = state.get("public_boundary_fixture")
         if public_gate:
-            from .judge.public_fixture import verify_public_fixture
+            network = (raw / "public-boundary-fixture" / path_key(public_gate["attempt"]), public_gate["sha256"])
+        build_hash = (state.get("proof") or {}).get("build", {}).get("receipt.json", {}).get("sha256")
+    elif reproduction.is_file():
+        entry = read(reproduction)
+        proofs = entry.get("proofs")
+        if (set(entry) != {"schema", "producer", "subject", "proofs"} or entry["schema"] != 1
+                or entry["producer"] != "portable_reproduction_controller" or entry["subject"] != binding
+                or not isinstance(proofs, dict) or set(proofs) - {"technical_structure", "runtime_reproduction", "network_isolation", "build"}
+                or not all(HASH.fullmatch(value) for value in proofs.values())):
+            raise Invalid("Standalone reproduction does not match the frozen archive subject")
+        if "technical_structure" in proofs:
+            official = (raw / "official-validation/0001/checks", proofs["technical_structure"])
+        runtime = proofs.get("runtime_reproduction")
+        if "network_isolation" in proofs:
+            network = (raw / "public-boundary-fixture", proofs["network_isolation"])
+        build_hash = proofs.get("build")
 
-            location = raw / "public-boundary-fixture" / path_key(public_gate["attempt"])
-            build = read(raw / "build/receipt.json")
-            if (state.get("proof") or {}).get("build", {}).get("receipt.json", {}).get("sha256") != sha(raw / "build/receipt.json"):
-                raise Invalid("archived image receipt does not match the run proof")
-            collected.append(verify_public_fixture(location, seal, run_id, public_gate["sha256"], build))
+    if official:
+        location, checksum = official
+        collected.append(verify_official_receipt(location, seal, task, run_id, checksum))
+    if network or runtime:
+        if not build_hash or sha(raw / "build/receipt.json") != build_hash:
+            raise Invalid("archived image receipt does not match the run proof")
+        build = verified_build(task, seal, raw / "build")
+        engine = build["docker_engine_id"]
+        helper = verify_helper(raw / "public-helper.json", seal, run_id, engine)
+        if not official:
+            raise Invalid("Runtime or network cannot precede this task's official checks")
+        if runtime:
+            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id, runtime, engine_id=engine))
+        if network:
+            location, checksum = network
+            collected.append(verify_public_fixture(location, seal, run_id, checksum, build,
+                                                  helper_image=helper["image"]["id"]))
+    if state and state.get("scientific_review"):
+        from .scientific_review import verified_review
+
+        reviewed = verified_review(raw, task, state, seal)
+        if reviewed:
+            collected.append(VerifiedEvidence("scientific_validity", "passed" if reviewed["verdict"] == "approve" else "blocked",
+                                              reviewed["proof_sha256"], binding))
+            collected.append(VerifiedEvidence("scientific_calibration", "passed", reviewed["proof_sha256"], binding))
     if verified_archive:
         collected.append(VerifiedEvidence("archive_integrity", "passed", verified_archive, binding))
     return operational_readiness(seal=seal, task=task, run_id=run_id, evidence=collected)

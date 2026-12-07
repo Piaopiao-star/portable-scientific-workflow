@@ -740,10 +740,10 @@
           "type": "boolean"
         },
         "example_science_ready": {
-          "const": false
+          "type": "boolean"
         },
         "benchmark_admission": {
-          "const": false
+          "type": "boolean"
         },
         "submission_ready": {
           "const": false
@@ -765,6 +765,7 @@
         "status": {
           "enum": [
             "not_run",
+            "pending",
             "passed",
             "failed",
             "blocked",

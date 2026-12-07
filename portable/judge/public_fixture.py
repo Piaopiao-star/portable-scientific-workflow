@@ -1,19 +1,26 @@
 """No-model fixture and controller-bound authorization for public Judge attempts."""
 import shutil
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from portable.integrity import Blocked, Invalid, read, sha, subtree, verify, write
-from portable.profiles import OFFICIAL, from_seal
-from portable.network_controls import verify_pin
+from portable.profiles import OFFICIAL, backend_contract, from_seal
 from portable.readiness import VerifiedEvidence, subject
 
-from .public_boundary import policy_implementation_digest
+from .public_boundary import nft_policy, policy_implementation_digest, require_kernel_policy, verify_live_window
+
+
+def require_cleanup(cleanup):
+    if (cleanup.get("residual_ids") != [] or set(cleanup.get("public_boundary", {})) != {"containers", "networks"}
+            or any(row.get("remaining") != [] for row in cleanup["public_boundary"].values())):
+        raise Blocked("Public fixture cleanup could not prove absence of owned containers and networks")
 
 
 def exercise(public, seal, build, run_id, destination):
     from .local_judge import DockerShell
 
-    if from_seal(seal).name != OFFICIAL or build["task_identity"] != seal["task_identity"]:
+    if (from_seal(seal).name != OFFICIAL or build["task_identity"] != seal["task_identity"]
+            or seal.get("backend") != backend_contract(from_seal(seal))):
         raise Invalid("public fixture requires this official run's audited image")
     captured = subject(seal, run_id)
     manifest = subtree(seal["task"], "environment/public")
@@ -33,8 +40,11 @@ def exercise(public, seal, build, run_id, destination):
                 if "public_transport" not in proof:
                     raise Blocked("No effective public namespace proof was produced")
                 write(destination / "boundary.json", proof)
+            require_cleanup(shell.cleanup)
             verify(public, manifest)
     except BaseException as error:
+        if shell is not None and getattr(shell, "boundary", {}) and not (destination / "boundary.json").exists():
+            write(destination / "boundary-incomplete.json", shell.boundary)
         write(destination / "RESULT.json", {"status": "blocked", "subject": captured, "reason": str(error),
               "cleanup": shell.cleanup if shell else {}})
         raise
@@ -46,31 +56,38 @@ def exercise(public, seal, build, run_id, destination):
     return result
 
 
-def verify_public_fixture(directory, seal, run_id, expected, build):
+def verify_public_fixture(directory, seal, run_id, expected, build, *, helper_image=None):
     binding = subject(seal, run_id)
     try:
+        if seal.get("backend") != backend_contract(from_seal(seal)):
+            raise Invalid("the frozen backend is stale or missing")
         if sha(directory / "RESULT.json") != expected:
             raise Invalid("fixture digest changed")
         result = read(directory / "RESULT.json")
+        require_cleanup(result["cleanup"])
         if (result["producer"] != "portable_public_no_model_fixture_v1" or result["status"] != "passed"
                 or result["subject"] != binding or result["policy_source"] != policy_implementation_digest()
                 or result["image_id"] != build["image_id"] or result["docker_engine_id"] != build["docker_engine_id"]
                 or result["boundary_sha256"] != sha(directory / "boundary.json")
-                or result["full_attempt_seconds"] != from_seal(seal).seconds
-                or result["cleanup"]["residual_ids"] != []
-                or set(result["cleanup"]["public_boundary"]) != {"containers", "networks"}
-                or any(row["remaining"] != [] for row in result["cleanup"]["public_boundary"].values())):
+                or result["full_attempt_seconds"] != from_seal(seal).seconds):
             raise Invalid("fixture subject, policy, image, resources or cleanup do not match")
         data = read(directory / "boundary.json")
         proof = data["public_transport"]
-        pin = verify_pin(data["public_dns_pin"])
-        allowed = data["public_host_control"]
+        from portable.integrity import identity
+
+        window = data["public_live_window"]
+        network = verify_live_window(window, data["probe"], proof["excluded_routes"])
+        require_kernel_policy(proof["kernel_rules"], proof["excluded_routes"])
         if (proof["producer"] != "live_docker_namespace_public_egress_v1"
-                or proof["netns"] != data["probe"]["net_namespace"]
-                or proof["probe"] != data["probe"]["public_egress"] or proof["probe"]["status"] != 200
-                or allowed.get("peer") != pin["ip"] or allowed.get("status") != 200 or not allowed.get("tls_verified")
-                or proof["probe"].get("peer") != pin["ip"] or not proof["probe"].get("tls_verified")
-                or not pin["received"] <= allowed["started"] <= allowed["ended"] <= proof["probe"]["started"] <= proof["probe"]["ended"] < pin["expires"]
+                or (helper_image is not None and proof["helper_image"] != helper_image)
+                or proof["excluded_routes_sha256"] != identity(proof["excluded_routes"])
+                or proof["policy_sha256"] != identity(nft_policy(proof["excluded_routes"]))
+                or proof["kernel_rules_sha256"] != identity(proof["kernel_rules"])
+                or window["before"]["id"] != data["container"]["id"]
+                or result["cleanup"]["matched_ids"] != [data["container"]["id"]]
+                or result["cleanup"]["public_boundary"]["containers"]["selected"] != [proof["namespace_owner_id"]]
+                or result["cleanup"]["public_boundary"]["networks"]["selected"] != [proof["network_id"]]
+                or proof["netns"] != data["probe"]["net_namespace"] or proof["probe"] != network
                 or proof["host_canary"].get("host_positive") is not True
                 or proof["host_canary"].get("learner_denied") is not True
                 or data["container"]["image"] != build["image_id"]

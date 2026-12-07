@@ -72,6 +72,7 @@ portable/reproduce.py
 portable/runtime.py
 portable/scientific_equivalence.py
 portable/scientific_policy.py
+portable/scientific_review.py
 portable/task_modes.py
 portable/workflow.py
 schemas/official-v1.json
@@ -102,6 +103,7 @@ tasks/life-sciences/biology/spatial-domain/tests/test_outputs.py
 tasks/life-sciences/biology/spatial-domain/tests/verify.py
 tests/test_official.py
 tests/test_repair_748.py
+tests/test_repair_e48.py
 tests/test_stage_b.py
 tests/test_workflow.py
 vendor/terminal-bench-science/.github/pull_request_template.md

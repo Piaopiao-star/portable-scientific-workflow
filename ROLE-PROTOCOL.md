@@ -18,3 +18,11 @@ Lead、Builder、Reviewer 与 run 控制器共享可信交接边界。Reviewer �
 `workflow validate-official` 从本次封存任务独立运行固定 26 项及 rubric checker。检查结果及原始命令、脚本、日志摘要保留在本 run，控制器将结果摘要写入可信状态。官方空白作者恰好造成 7+1 项预期例外时，命令保留 exit 1 并报告 `user_author_draft`，工程结构可继续。 `accept`、`public-export` 与模型入口重核同一证据。任意 JSON 的 ready 字段不能推进状态。
 
 `workflow fixture-public` 对本次审计镜像、实际公开视图和 Docker Engine 运行无模型探针。控制器绑定测量原件、policy 源和独立资源清理。只有已绑定记录及正式容器的第二次实时探针均满足时，`workflow judge` 才能准备 host-only 模型传输。实际模型时段仍独立计划。科学归档另需科学准入，已知泄漏和未审核来源均阻断。
+
+## Reviewer 任务阶段
+
+仍只配置四个角色。Reviewer 的 hard-review 保留原协议。官方科学准入使用同模型和工作量、另一条独立根线程，并从以下输入重新验证数据与网络适用范围。先取得本次冻结任务的实际独立 Judge、评分和工程证据，再审读科学准入，避免先审后才可收集校准的循环。
+
+`scientific-review-export` 绑定封存来源、plan、config、实际 backend 和任务。Builder 在可信区封存 `authoring/evidence/admission/` 中的三类真实控制清单及对应原始文件。键分别是 `comparator`、`public_answer_recovery`、`scorer_sensitivity`，每个 JSON 含 `kind`、`status=completed`、`public_identity`、`truth_identity`、非空方法 `method` 和 `artifacts`，其中 artifacts 使用完整的任务内相对路径和已冻结 SHA256。所有原件须另外核查可发布范围，可信私有证据使用私有归档。
+
+Reviewer 输出 `review.md` 和 `analysis.json`。后者绑定候选输入的 `context_sha256`、`outcome=approve|reject|rework`、实际 `calibration.judge` 与 `calibration.score` 摘要，以及三类 `controls` 的 `method`、相对输入 `evidence` 和 `conclusion=supported|failed|inconclusive`。批准若遗漏原始附件或有失败/未定控制，生产消费者拒绝。工作流核对独立 turn、输出、原件和技术证据后，才能分别确认科学有效性和已观察校准。已知 HumanPilot 风险在审读之前阻断。

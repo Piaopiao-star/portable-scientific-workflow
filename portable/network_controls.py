@@ -197,13 +197,21 @@ def request_batch(pins):
         return list(pool.map(lambda row: pinned_request(*row), rows))
 
 
+def request_web(pin):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(pinned_request, pin, *target) for target in (("HTTP", 80), ("HTTPS", 443))]
+        return [job.result() for job in pending]
+
+
 def _bounded_host_control(operation, value):
     # Normal socket timeouts bound an idle socket, not a peer that sends slowly.
     program = (
         "import json, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
-        "from portable.network_controls import _issue_pin, request_batch, pinned_tls\n"
-        "call = {'dns': _issue_pin, 'matrix': request_batch, 'tls': pinned_tls}[sys.argv[2]]\n"
+        "from portable.network_controls import _issue_pin, request_batch, request_web, pinned_tls\n"
+        "call = {'dns': _issue_pin, 'matrix': request_batch, 'tls': pinned_tls, 'web': request_web}[sys.argv[2]]\n"
         "print(json.dumps(call(json.loads(sys.argv[3]))))"
     )
     try:
@@ -224,6 +232,10 @@ def issue_pin(host=HOST):
 
 def host_request_batch(pins):
     return _bounded_host_control("matrix", pins)
+
+
+def host_request_web(pin):
+    return _bounded_host_control("web", pin)
 
 
 def host_pinned_tls(pin):

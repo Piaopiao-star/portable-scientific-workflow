@@ -9,7 +9,7 @@
 | 科学 validity | 新公开查询输入可恢复公开标注，科学准入阻断。风险审计与 comparator 分开 |
 | 作者 / 人类编写 / 提案 / 官方 review | 作者草稿，人工声明未提供，官方提案与 review 未提交 |
 | 数据分发 | 原站锁支持本地准备，官方数据镜像与再分发未满足 |
-| 新 Docker / 正式模型 | 新 Mac 复验待独立排期。正式公网控制器隔离未验证；模型试验和官方 LLM 轨迹分析未运行 |
+| 新 Docker / 正式模型 | 新 Mac 复验待独立排期。正式公网控制器隔离与 Mac 动态适用性未验证；模型试验和官方 LLM 轨迹分析未运行 |
 | 官方 CI 兼容性 | `official_ci_compatibility=not_run` 和 `upstream_ci_resolution=docker_unpinned`。官方 hosted 分支的 0.24.0 与本项目 0.28.0 独立 |
 | 发布状态 | `submission_ready=false`，`official_release_ready=false`。工具私有交付与示例科学准入独立 |
 
@@ -23,4 +23,8 @@ Mac 由可信操作者在新根按 README 执行，串行使用已有本机 Dock
 - Native Harbor 0.28 的 JobConfig schema 2 和 TrialResult schema 1 分层校验。实际单样本、一并发、零重试及任务、agent、防覆盖与执行 argv 绑定。官方 reward 与 verifier 实际 exec、Tmp 根、工程结果分开。合法原生空挂载仍需验证可见文件和工件传输。在 Linux 无 Docker 时不报告动态通过。
 - 新 `reproduce --phase public-boundary-fixture` 在已审镜像上运行无模型公网和宿主负控。Mac 另核验真实文件跨 owner、三种 umask、Oracle/独立 verifier 实际原始 exec 及完整清理。受限历史空间诊断只作适用性证据。
 - Harbor observer 使用固定 example.com 与 www.iana.org，按新鲜 DNS A 记录、HTTP/80 与 HTTPS/443 形成四个同期配对。通过认证的 dns.google 回复需匹配 Question/CNAME，窗口用同一宿主观察器单调时钟约束最早 TTL，且核对真实 peer、Host/SNI、TLS 及准确 verifier PID/容器身份。每个窗口最多两次 DNS、四次宿主请求、四次 verifier 请求，无备用域名或隐式重试。命名服务可达与真实 peer 地址分类单列。遇到 TUN 的 198.18 合成地址保持 non-global。若同期正控或可用的已固定目的地缺失，证据不足，既不判泄漏也不判通关。
-- 正式公网 Judge 的候选路径是每 run 专用 bridge、仅当前辅助容器能管理共享 netns、实际 learner 仍独立 PID/cgroup 且没有 capability。nft 默认拒绝，IPv4 仅开放经保护范围过滤的 TCP/443 和一个固定公开 DNS 的 TCP/UDP 53。Docker 内嵌 DNS、IPv6 对外、其它端口、非公网/本机和已知局域路由均阻断。探针用认证 DNS 固定的 HTTPS 目的地校验 SNI/证书、实测 peer 及同一实际 Mac canary 的允许端与拒绝端。检查检测到本机路由或内核规则变化时终止尝试。绑定 per-run 准入回执和正式新容器实时测量，畸形或缺失证据关闭 gate。当前动态行为待 Mac 与独审，不能从宿主服务连通或外部空间工程报告推断已就绪。
+- 正式公网 Judge 的 backend 是每 run 专用 bridge 和共享 netns 的 IPv4 TCP/UDP，固定公共 resolver 独占目的端口 53，无公开入站监听与 IPv6 路径。所有保留/metadata/宿主地址/别名/point-to-point peer/LAN/bridge 拒绝先于通用允许。用 ifconfig 与 netstat 复核具体接口、受保护前缀及 split-default transit。观察器多次读取、比较规范化快照，路由变化或无法分类失效。有界采样存在间隔，由内核 nft 对目的地址持续实施策略。控制器先核实初始 nft 语义和顺序，再以实测规则指纹复核。
+- G1 在实际 learner 验域名解析、按新鲜认证 DNS 固定 IP 的 HTTP 与 HTTPS、额外的固定 resolver TCP DNS、同窗口真实宿主 canary 及其余私网负控。相同观察器从认证 DNS 获取到实际终点 main 确认执行 UTC/单调时钟期限检查。剩余租约装不下计划时直接留证阻断，结束等于或晚于最短 TTL 不通过。无备用域名、重置 TTL 或隐式重试。源空间 r4 短残余 TTL 导致缺证的原始报告只作工程适用性参考。本项目 Mac 确实连通和安全的范围由本次动态结果决定。
+- 官方运行、静态、网络和归档各技术轴从受信 controller 阶段原件重验。cold helper、真实 Engine、实际运行来源及 optional 私有交付摘要独立绑定。外置归档摘要通过可信操作者输出固定，本地记录无法替代签名。本机可信操作者和控制器路径在威胁边界之外。四技术轴通过不会产生科学或官方提交流程的声明。
+- Reviewer 科学准入是独立阶段，保留冻结研究来源、科学控制、真实 Judge/评分、Review turn 与具体证据指向。未知 pending、已知恢复 blocked 和真实审读结论分列。科学有效性与校准分别判定。已有示例阻断不受 Reviewer 决议影响。
+- 使用同一个新私有 seed 重新 prepare 两次，逐项对比 task/private/hashes/data。固定 comparator 在需要新 seed 的官方当次任务上按原方法执行一次，再独立纯 output ingest。复用只允许 data/truth/selection/output 字节等价的证据，历史 0 不映射到新种子或新官方运行。

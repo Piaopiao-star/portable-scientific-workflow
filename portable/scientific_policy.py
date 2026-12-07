@@ -26,6 +26,8 @@ def assessment(seal):
     return {"state": "pending", "reason": "pending_public_mapping_applicability", "evidence": []}
 
 
-def prevents_admission(seal):
-    # No approval producer for new public scientific calibration belongs to this dispatch.
-    return from_seal(seal).name == OFFICIAL
+def prevents_admission(seal, *, decision=None):
+    state = assessment(seal)["state"]
+    if state == "legacy_scope":
+        return False
+    return state == "blocked" or not decision or decision["verdict"] != "approve"

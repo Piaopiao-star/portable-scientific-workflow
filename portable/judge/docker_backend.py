@@ -253,6 +253,13 @@ class DockerShell:
             raise RunError("Could not verify end-of-call cleanup")
         return True
 
+    def main_identity(self):
+        row = self.inspected()
+        state = row["State"]
+        if row["Id"] != self.cid:
+            raise RunError("Public learner main changed its container identity")
+        return {"id": row["Id"], "pid": state["Pid"], "started_at": state["StartedAt"], "running": state["Running"]}
+
     def audit(self, *, missing=(), host_targets=()):
         source = f"PRIVATE_PATHS = {list(missing)!r}\n"
         from .public_probe import probe_source
@@ -261,18 +268,18 @@ class DockerShell:
         before = None
         local_canary = nullcontext(None)
         if self.public_boundary is not None:
-            from .public_boundary import RESOLVER, host_canary
-            from portable.network_controls import host_pinned_tls, issue_pin
+            from .public_boundary import RESOLVER, host_canary, require_lease_budget
+            from portable.integrity import Blocked
+            from portable.network_controls import host_request_web, issue_pin, verify_pin
 
-            pin = issue_pin()
-            host_positive = host_pinned_tls(pin)
-            if not host_positive["connected"] or host_positive.get("status") != 200:
-                from portable.integrity import Blocked
-
-                self.boundary["public_host_control"] = host_positive
-                raise Blocked("The fixed authenticated public TLS host control is unavailable")
-            self.boundary["public_host_control"] = host_positive
-            self.boundary["public_dns_pin"] = pin
+            window = {"before": self.main_identity(), "clock_before": {"utc": time.time(), "monotonic": time.monotonic()}}
+            self.boundary["public_live_window"] = window
+            pin = verify_pin(issue_pin())
+            window["pin"] = pin
+            require_lease_budget(pin, utc=time.time(), monotonic=time.monotonic(), seconds=20)
+            window["host_web"] = host_request_web(pin)
+            if any(not row["connected"] or row.get("status") != 200 for row in window["host_web"]):
+                raise Blocked("The fixed authenticated public web host controls are unavailable")
 
             holder = self.public_boundary
             source += (f"BOUNDARY_RESOLVER = {RESOLVER!r}\nBOUNDARY_DENY = {holder.denied!r}\n"
@@ -282,8 +289,11 @@ class DockerShell:
         with local_canary as protected_host:
             targets = [*host_targets, *([protected_host] if protected_host else [])]
             source += f"HOST_TARGETS = {targets!r}\n"
-            result = self.run({"command": "exec python3 -I - <<'PYTHON'\n" + source
-                               + script + "\nPYTHON"}, audit=True)
+            args = {"command": "exec python3 -I - <<'PYTHON'\n" + source + script + "\nPYTHON"}
+            if self.public_boundary is not None:
+                require_lease_budget(pin, utc=time.time(), monotonic=time.monotonic(), seconds=12)
+                args["timeout_seconds"] = 10
+            result = self.run(args, audit=True)
         if result["exit_code"] != 0 or result["timed_out"]:
             raise RunError(f"Docker boundary probe failed: {result['output']}")
         probe = json.loads(result["output"])
@@ -298,7 +308,7 @@ class DockerShell:
             raise RunError("Learner package versions differ from the audited build lock")
         self.boundary["probe"] = probe
         if self.public_boundary is not None:
-            transport = self.public_boundary.verify_probe(probe, before)
+            transport = self.public_boundary.verify_probe(probe, before, window, self.main_identity)
             if str(protected_host) not in probe["tcp_negative"]:
                 raise RunError("Fresh public learner did not exercise its actual Mac host canary")
             self.boundary["public_transport"] = {**transport, "host_canary": {"endpoint": protected_host,
