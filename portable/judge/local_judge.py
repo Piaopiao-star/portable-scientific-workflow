@@ -251,6 +251,8 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
             if shell is not None:
                 if "boundary_evidence_sha256" not in receipt:
                     write_json(receipt_dir / "boundary-incomplete.json", shell.boundary)
+                if shell.public_boundary is not None:
+                    receipt["route_history"]=shell.public_boundary.route_history.receipt()
                 receipt["docker"] = {"id": shell.cid, "label": shell.token, "removed": shell.removed,
                                      "last_observed_state": shell.last_status, "cleanup": shell.cleanup}
                 write_json(receipt_dir / "docker-commands.json", shell.commands)

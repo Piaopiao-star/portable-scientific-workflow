@@ -1,10 +1,14 @@
 """Namespace-local public transport. The learner never receives NET_ADMIN."""
+import base64
 from dataclasses import dataclass, field, replace
+import gzip
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 from math import isfinite
 import subprocess
@@ -13,7 +17,7 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 from portable.evidence_origin import CONTROLLER, current, evidence_origin, require_origin
-from portable.integrity import Blocked, Invalid, encoded, identity, inventory, read, real_directory, regular, sha, write
+from portable.integrity import Blocked, Invalid, encoded, identity, inventory, parse, read, real_directory, regular, sha, write
 from portable.network_controls import HOST_CLOCK, clock_sample, time_span
 
 # Already pinned by the Harbor 0.28.0 wheel's egress sidecar Dockerfile.
@@ -27,6 +31,7 @@ ROUTE_CAPTURE = "mac-ipv4-route-observation-v1"
 ROUTE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 ROUTE_COMMANDS = {"ifconfig": ("/sbin/ifconfig", "-a"), "netstat": ("/usr/sbin/netstat", "-rn", "-f", "inet")}
 ROUTE_STEPS = (*ROUTE_COMMANDS, "ifindex")
+ROUTE_HISTORY_NAME = "tool-route-observations.jsonl.gz"
 ID = re.compile(r"[0-9a-f]{64}")
 SPECIAL = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -121,15 +126,18 @@ def interface_values(raw):
     interfaces = {}
     current = None
     for line in raw.splitlines():
-        header = re.match(r"^([^:\s]+): flags=[0-9a-f]+<([^>]+)>", line)
+        header = re.match(r"^([^:\s]+): flags=([0-9a-f]+)<([^>]*)>", line)
         if header:
-            current = {"name": header[1], "flags": sorted(header[2].split(",")), "addresses": []}
+            flags = header[3].split(",") if header[3] else []
+            if not flags and int(header[2],16)!=0:
+                raise Blocked("Nonzero macOS interface flags have no decoded names")
+            current = {"name": header[1], "flags": sorted(flags), "addresses": []}
             if current["name"] in interfaces:
                 raise Blocked("Duplicate macOS interface identity")
             interfaces[current["name"]] = current
         if re.match(r"^\s*inet ", line):
             row = re.match(r"^\s*inet ([0-9.]+)(?: --> ([0-9.]+))? netmask (0x[0-9a-f]+)(?: |$)", line)
-            if not current or not row:
+            if not current or not current["flags"] or not row:
                 raise UnsupportedTopology("Unsupported macOS interface IPv4 address/mask")
             own = ipaddress.IPv4Address(row[1])
             peer = ipaddress.IPv4Address(row[2]) if row[2] else None
@@ -169,7 +177,8 @@ def classified_routes(raw, interfaces, indices):
         if len(columns) <= header or len(columns) >= header + 3:
             raise Blocked("Cannot prove the macOS IPv4 route table")
         dest, gateway, flags, interface = *columns[:3], columns[header]
-        if (not re.fullmatch(r"[UGHRSBCILWbimcPrYgD]+", flags) or interface not in interfaces or "U" not in flags):
+        if (not re.fullmatch(r"[UGHRSBCILWbimcPrYgD]+", flags) or interface not in interfaces
+                or not interfaces[interface]["flags"] or "U" not in flags):
             raise UnsupportedTopology("Unclassified macOS route flags, state or interface")
         parsed.append((dest, gateway, flags, interface))
     if header is None:
@@ -395,7 +404,7 @@ def route_json(path, value):
 
 
 def route_opener(path, flags):
-    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 
 
 def route_error(error):
@@ -443,14 +452,20 @@ def route_step(folder, index, step, attempt):
             primary.add_note(f"Route step evidence separately failed: {error}")
 
 
-def captured_route_samples(folder, plan):
+def route_artifact(folder, name):
+    path=folder/name
+    regular(path)
+    return path.read_bytes()
+
+
+def captured_route_samples(artifact, plan):
     samples, previous = [], plan["started"]
     for index in (1, 2):
         raw, start = {}, None
         for step in ROUTE_STEPS:
             key = f"{index}-{step}"
-            row = read(folder / f"{key}.command.json")
-            began=read(folder / f"{key}.start.json")
+            row=parse(artifact(f"{key}.command.json").decode())
+            began=parse(artifact(f"{key}.start.json").decode())
             start_keys=("start","api") if step=="ifindex" else ("start","argv","cwd","env")
             if (began["status"]!="running" or any(began[k]!=row[k] for k in start_keys)
                     or row["status"]!="completed" or not time_span(previous,row["start"],HOST_CLOCK)
@@ -462,7 +477,7 @@ def captured_route_samples(folder, plan):
             if step=="ifindex":
                 if row["api"]!="socket.if_nameindex" or "returncode" in row:
                     raise Blocked("Unexpected interface index observation API")
-                values=read(folder / f"{key}.value.json")
+                values=parse(artifact(f"{key}.value.json").decode())
                 if (not isinstance(values,list) or any(not isinstance(v,list) or len(v)!=2
                         or type(v[0]) is not int or not isinstance(v[1],str) for v in values)
                         or len({v[1] for v in values})!=len(values)):
@@ -473,10 +488,8 @@ def captured_route_samples(folder, plan):
                         or row["env"]!=ROUTE_ENV or type(row["returncode"]) is not int or row["returncode"]!=0
                         or type(row["timeout_seconds"]) not in (int,float) or not 0<row["timeout_seconds"]<=4):
                     raise Blocked("Unexpected route command identity")
-                stream=folder / f"{key}.stdout"
-                regular(stream)
-                regular(folder / f"{key}.stderr")
-                raw[step]=stream.read_bytes().decode("utf-8")
+                raw[step]=artifact(f"{key}.stdout").decode("utf-8")
+                artifact(f"{key}.stderr")
         samples.append({"schema":ROUTE_SCHEMA,"start":start,"end":previous,**raw})
     return samples
 
@@ -502,7 +515,7 @@ def route_snapshot(evidence, *, scope, attempt=None):
                 steps[key]="attempted"
                 route_step(folder,index,step,attempt)
                 steps[key]="completed"
-        snapshot=parse_route_samples(captured_route_samples(folder,plan))
+        snapshot=parse_route_samples(captured_route_samples(lambda name: route_artifact(folder,name),plan))
         ended=clock_sample()
         if not time_span(snapshot.samples[-1]["end"],ended,HOST_CLOCK):
             raise Blocked("Route classification did not end within its observation clock")
@@ -536,24 +549,152 @@ def verify_route_observation(evidence, reference, *, scope, origin):
     if not isinstance(snapshot_id,str) or not re.fullmatch(r"[0-9a-f]{32}",snapshot_id):
         raise Invalid("Invalid route observation identity")
     folder=real_directory(evidence / snapshot_id)
-    terminal=folder / "RESULT.json"
-    if sha(terminal)!=reference["sha256"]:
+    return replay_route_observation(lambda name: route_artifact(folder,name),inventory(folder),
+                                    reference,scope,origin,sha(Path(__file__)))
+
+
+def replay_route_observation(artifact, entries, reference, scope, origin, source_sha):
+    terminal=artifact("RESULT.json")
+    if hashlib.sha256(terminal).hexdigest()!=reference["sha256"]:
         raise Invalid("Route observation receipt differs from the frozen reference")
-    result=read(terminal)
-    plan=read(folder / "plan.json")
+    result=parse(terminal.decode())
+    plan=parse(artifact("plan.json").decode())
     require_origin(origin,plan,result)
-    if any(row["scope"]!=scope or row["snapshot_id"]!=snapshot_id or row["schema"]!=ROUTE_CAPTURE
+    if any(row["scope"]!=scope or row["snapshot_id"]!=reference["snapshot_id"] or row["schema"]!=ROUTE_CAPTURE
            for row in (plan,result)):
         raise Invalid("Route observation belongs to another source, caller or snapshot")
     if (result["status"]!="passed" or result["error"] is not None
             or result["steps"]!={f"{index}-{step}":"completed" for index in (1,2) for step in ROUTE_STEPS}
-            or plan["source_sha256"]!=sha(Path(__file__))
-            or {k:v for k,v in inventory(folder).items() if k!="RESULT.json"}!=result["artifacts"]):
+            or plan["source_sha256"]!=source_sha
+            or {k:v for k,v in entries.items() if k!="RESULT.json"}!=result["artifacts"]):
         raise Invalid("Raw route observation is incomplete or changed")
-    snapshot=parse_route_samples(captured_route_samples(folder,plan))
+    snapshot=parse_route_samples(captured_route_samples(artifact,plan))
     if (route_view(snapshot)!=result["view"] or not time_span(snapshot.samples[-1]["end"],result["ended"],HOST_CLOCK)):
         raise Invalid("Route observation does not reproduce its classified view")
     return snapshot
+
+
+class RouteHistory:
+    """Retain successful tool observations losslessly without a directory per poll."""
+    def __init__(self, evidence):
+        self.evidence=evidence
+        self.count=0
+        self.digest=hashlib.sha256()
+        self.size=0
+        self.node=None
+
+    def append(self, reference):
+        snapshot_id=reference["snapshot_id"]
+        if not isinstance(snapshot_id,str) or not re.fullmatch(r"[0-9a-f]{32}",snapshot_id):
+            raise Invalid("Invalid route history observation identity")
+        folder=real_directory(self.evidence/snapshot_id)
+        entries=inventory(folder)
+        if set(entries)!=ROUTE_HISTORY_FILES:
+            raise Invalid("Missing route observation artifacts before retention")
+        files={name:base64.b64encode(route_artifact(folder,name)).decode("ascii") for name in entries}
+        if entries!=history_inventory(files) or entries["RESULT.json"]["sha256"]!=reference["sha256"]:
+            raise Invalid("Route history observation changed before retention")
+        raw=json.dumps({"reference":reference,"files":files},separators=(",",":")).encode()+b"\n"
+        frame=gzip.compress(raw,mtime=0)
+        mode="ab" if self.count else "xb"
+        path=self.evidence/ROUTE_HISTORY_NAME
+        if self.count:
+            regular(path)
+        with open(path,mode,opener=route_opener) as journal:
+            node=os.fstat(journal.fileno())
+            key=(node.st_dev,node.st_ino)
+            observed=regular(path)
+            if (node.st_nlink!=1 or node.st_size!=self.size or self.node not in (None,key)
+                    or (observed.st_dev,observed.st_ino)!=key):
+                raise Invalid("Route history file was replaced or modified")
+            journal.write(frame)
+            journal.flush()
+            os.fsync(journal.fileno())
+        self.node=key
+        self.digest.update(frame)
+        self.count+=1
+        self.size+=len(frame)
+        # The original files remain recoverable byte for byte in the synced frame.
+        shutil.rmtree(folder)
+
+    def receipt(self):
+        return {"count":self.count,"sha256":self.digest.hexdigest(),"bytes":self.size}
+
+
+def history_inventory(files):
+    if not isinstance(files,dict) or any(name not in ROUTE_HISTORY_FILES for name in files):
+        raise Invalid("Unexpected retained route observation artifact")
+    return {name:{"type":"file","bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),"executable":False}
+            for name,value in files.items() for data in (base64.b64decode(value,validate=True),)}
+
+
+ROUTE_HISTORY_FILES={"plan.json","RESULT.json"} | {
+    f"{index}-{step}.{suffix}" for index in (1,2) for step in ROUTE_STEPS
+    for suffix in (("start.json","command.json","value.json") if step=="ifindex" else
+                   ("start.json","command.json","stdout","stderr"))}
+
+
+def verify_route_history(evidence, summary, scope, origin, initial):
+    path=real_directory(evidence)/ROUTE_HISTORY_NAME
+    if (not isinstance(summary,dict) or set(summary)!={"bytes","count","sha256"}
+            or any(type(summary[k]) is not int or summary[k]<0 for k in ("bytes","count"))):
+        raise Invalid("Invalid route history receipt")
+    if not summary["count"]:
+        if path.exists() or path.is_symlink() or summary!=RouteHistory(evidence).receipt():
+            raise Invalid("Unexpected route history without observations")
+        return
+    if regular(path).st_size!=summary["bytes"] or sha(path)!=summary["sha256"]:
+        raise Invalid("Route history bytes differ from the receipt")
+    source_sha=sha(Path(__file__))
+    count=0
+    previous=initial.samples[-1]["end"]
+    with gzip.open(path,"rb") as journal:
+        for line in journal:
+            if count>=summary["count"] or not line.endswith(b"\n"):
+                raise Invalid("Incomplete route history record")
+            row=parse(line.decode())
+            if not re.fullmatch(r"[0-9a-f]{32}",row["reference"]["snapshot_id"]):
+                raise Invalid("Invalid retained route observation identity")
+            files=row["files"]
+            entries=history_inventory(files)
+            if set(entries)!=ROUTE_HISTORY_FILES:
+                raise Invalid("Missing route history artifacts")
+            def artifact(name):
+                return base64.b64decode(files[name],validate=True)
+            plan=parse(artifact("plan.json").decode())
+            stage=plan["scope"]["stage"]
+            if stage not in {"public-tool-poll","public-recheck"}:
+                raise Invalid("Unexpected stage in retained tool route history")
+            snapshot=replay_route_observation(artifact,entries,row["reference"],{**scope,"stage":stage},origin,source_sha)
+            if snapshot!=initial or not time_span(previous,snapshot.samples[0]["start"],HOST_CLOCK):
+                raise Invalid("Route history changed or is out of observation order")
+            previous=snapshot.samples[-1]["end"]
+            count+=1
+    if count!=summary["count"] or sha(path)!=summary["sha256"]:
+        raise Invalid("Route history count or bytes changed during replay")
+
+
+def verify_archived_judge_routes(directory, receipt, *, seal, run_id, build):
+    from portable.profiles import backend_contract, from_seal
+
+    path=directory/"boundary.json"
+    if sha(path)!=receipt["boundary_evidence_sha256"]:
+        raise Invalid("Archived public Judge boundary changed")
+    report=read(path)
+    proof=report["public_transport"]
+    require_origin(CONTROLLER,proof)
+    token=receipt["docker"]["label"]
+    if (token!=proof["attempt_token"] or receipt["run_id"]!=run_id
+            or receipt["source"]!=seal["source"] or receipt["task_identity"]!=seal["task_identity"]):
+        raise Invalid("Archived public Judge route evidence belongs to another attempt")
+    profile=from_seal(seal)
+    scope=route_scope(source=seal["source"],profile=profile.receipt(),backend=backend_contract(profile),
+                      run_id=run_id,stage=None,engine=build["docker_engine_id"],task_identity=seal["task_identity"],attempt=token)
+    evidence=directory/"route-observations"
+    verify_protected_routes(proof,report["container"],build["docker_engine_id"],report["public_live_window"],
+                            report["probe"],evidence=evidence,scope=scope)
+    initial=parse_route_samples(proof["route_initial"])
+    verify_route_history(evidence,receipt["route_history"],scope,CONTROLLER,initial)
 
 
 def bridge_identity(network, token, owner, network_id):
@@ -737,11 +878,15 @@ class PublicBoundary:
         self.name = "portable-egress-" + token
         self.label = f"{EGRESS_LABEL}={token}"
         self.route_evidence, self.route_binding = route_evidence, route_binding
+        self.route_history = RouteHistory(route_evidence)
 
     def observe_routes(self, stage, attempt=None):
         if self.route_evidence is None or self.route_binding is None:
             raise Blocked("Public route observation has no caller-owned retained evidence directory")
-        return route_snapshot(self.route_evidence,scope={**self.route_binding,"stage":stage},attempt=attempt)
+        snapshot=route_snapshot(self.route_evidence,scope={**self.route_binding,"stage":stage},attempt=attempt)
+        if attempt is not None and stage in {"public-tool-poll","public-recheck"}:
+            self.route_history.append(snapshot.observation)
+        return snapshot
 
     def start(self):
         self.routes = self.observe_routes("public-start")

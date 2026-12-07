@@ -268,6 +268,78 @@ class RouteObservationTests(unittest.TestCase):
             with self.assertRaisesRegex(Invalid,"distinct route observations"):
                 preflight.verify_bootstrap_routes(boot,inverted,PROFILES[OFFICIAL])
 
+    def test_zero_flag_interface_is_observed_but_cannot_supply_an_address_or_route(self):
+        original=route_fixture()[0]
+        rows=[{**sample,"ifconfig":sample["ifconfig"]+"stf0: flags=0<> mtu 1280\n",
+               "ifindices":{**sample["ifindices"],"stf0":3}} for sample in original]
+        route=boundary.parse_route_samples(rows)
+        self.assertEqual(route.protected,boundary.parse_route_samples(original).protected)
+        self.assertEqual(route.default,boundary.parse_route_samples(original).default)
+        self.assertIn(("stf0",(),(),3),route.interfaces)
+        cases=(
+            ("ifconfig",lambda raw: raw.replace("flags=0<>","flags=1<>"),Blocked,"Nonzero"),
+            ("ifconfig",lambda raw: raw+" inet 192.168.2.1 netmask 0xffffff00\n",Blocked,"Incomplete"),
+            ("netstat", lambda raw: raw+"192.168.2 link#3 U stf0\n",boundary.UnsupportedTopology,"Unclassified"),
+            ("netstat", lambda raw: raw+"default link#3 UCS stf0\n",boundary.UnsupportedTopology,"Unclassified"),
+        )
+        for key,mutation,error,message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(error,message):
+                boundary.parse_route_samples([{**row,key:mutation(row[key])} for row in rows])
+        with self.assertRaisesRegex(Blocked,"ifindex observations disagree"):
+            boundary.parse_route_samples([{**row,"ifindices":{"en0":4}} for row in rows])
+        with self.assertRaisesRegex(boundary.UnsupportedTopology,"one stable physical"):
+            boundary.parse_route_samples([{**row,"netstat":row["netstat"]+"default 192.168.1.1 UGI en0\n"} for row in rows])
+
+    def test_tool_route_history_preserves_bytes_and_replays_with_constant_archive_members(self):
+        import base64
+        import gzip
+
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            evidence=root/"observations"
+            scope=self.scope()
+            holder=boundary.PublicBoundary(None,root,"a"*32,route_evidence=evidence,route_binding=scope)
+            run,ifindex,_=self.kernel()
+            attempt=SimpleNamespace(remaining=lambda reason: 4)
+            with (patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                initial=holder.observe_routes("public-start")
+                baseline=set(delivery.manifest_inventory(root))
+                one=holder.observe_routes("public-recheck",attempt)
+                holder.observe_routes("public-tool-poll",attempt)
+            path=evidence/boundary.ROUTE_HISTORY_NAME
+            summary=holder.route_history.receipt()
+            self.assertEqual(set(delivery.manifest_inventory(root))-baseline,
+                             {f"observations/{boundary.ROUTE_HISTORY_NAME}"})
+            self.assertEqual(summary,{"sha256":sha(path),"count":2,"bytes":path.stat().st_size})
+            self.assertFalse((evidence/one.observation["snapshot_id"]).exists())
+            with gzip.open(path,"rb") as stream:
+                first=json.loads(next(stream))
+            self.assertEqual(first["reference"],one.observation)
+            self.assertEqual(base64.b64decode(first["files"]["1-ifconfig.stdout"]),
+                             route_fixture()[0][0]["ifconfig"].encode())
+            with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
+                boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
+            with self.assertRaisesRegex(Invalid,"count"):
+                boundary.verify_route_history(evidence,{**summary,"count":3},scope,OFFLINE,initial)
+            altered={**scope,"run_id":"wrong"}
+            with self.assertRaisesRegex(Invalid,"another source"):
+                boundary.verify_route_history(evidence,summary,altered,OFFLINE,initial)
+            with self.assertRaisesRegex(Invalid,"mixes offline"):
+                boundary.verify_route_history(evidence,summary,scope,CONTROLLER,initial)
+            run,ifindex,_=self.kernel("timeout")
+            with (patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                with self.assertRaises(Blocked):
+                    holder.observe_routes("public-tool-poll",attempt)
+            failed,=[p for p in evidence.iterdir() if p.is_dir() and p.name!=initial.observation["snapshot_id"]]
+            self.assertEqual((failed/"2-netstat.stdout").read_bytes(),b"partial route output\xff")
+            self.assertEqual(read(failed/"RESULT.json")["status"],"evidence_incomplete")
+            self.assertEqual(holder.route_history.receipt(),summary)
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaisesRegex(Invalid,"bytes differ"):
+                boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
+
 
 
 def fixture_result(seal, run, build, *, helper="sha256:"+"e"*64):

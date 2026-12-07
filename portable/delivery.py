@@ -412,6 +412,13 @@ def verify_archive(root, expected):
         if scientific_example_excluded(task_path, seal, run=raw,
                                        state=read(raw / "state.json") if (raw / "state.json").is_file() else None):
             raise Invalid("scientific evidence cannot admit this accepted archive")
+    judge_path=raw/"judge/receipt/receipt.json"
+    if from_seal(seal).name==OFFICIAL and archive_origin(raw)=="live_controller" and judge_path.is_file():
+        judge=read(judge_path)
+        if judge.get("run_kind")=="judge" and judge.get("run_status")=="completed":
+            from .judge.public_boundary import verify_archived_judge_routes
+
+            verify_archived_judge_routes(judge_path.parent,judge,seal=seal,run_id=run_id,build=read(raw/"build/receipt.json"))
     require_origin(archive_origin(raw), record)
     validate_readiness(record["readiness"], expected=archive_readiness(raw, task_path, seal, run_id))
     readiness = archive_readiness(raw, task_path, seal, run_id, verified_archive=expected)
