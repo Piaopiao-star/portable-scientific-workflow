@@ -4,14 +4,13 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 
 from .images import ROOT
-from .integrity import HASH, Invalid, identity, path_key, read, sha, write
+from .integrity import HASH, Invalid, identity, path_key, read, regular, sha, write
 
 OFFICIAL_PROFILE = "official-tbs-62f1ce92"
 MAC_RUNTIME = ["--runtime-root", ".runtime"]
@@ -107,15 +106,16 @@ def release_inventory():
     content = {}
     for path in paths:
         file = ROOT / path
-        if file.resolve() != file or not stat.S_ISREG(file.lstat().st_mode):
+        if file.resolve() != file:
             raise Invalid(f"non-regular or linked release file {path}")
+        permissions = regular(file).st_mode
         data = file.read_bytes()
         data.decode("utf-8")
         if FORBIDDEN.search(data) or b"\0" in data:
             raise Invalid(f"private path, token or binary marker in {path}")
         content[path] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
-                         "type": "file", "mode": "0755" if file.stat().st_mode & 0o111 else "0644",
-                         "executable": bool(file.stat().st_mode & 0o111)}
+                         "type": "file", "mode": "0755" if permissions & 0o111 else "0644",
+                         "executable": bool(permissions & 0o111)}
     return content
 
 

@@ -12,10 +12,12 @@ import subprocess
 import sys
 import zipfile
 
-from .integrity import Blocked, Invalid, identity, inventory, parse, path_key, read, real_directory, regular, sha, write
+from .integrity import HASH, Blocked, Invalid, identity, inventory, parse, path_key, read, real_directory, regular, sha, write
 
 
 ENTRY_CACHE_TAG = "cpython-312"
+SYSTEM_PROGRAMS = {"/bin/bash": "bash", "/bin/sh": "sh", "/usr/bin/git": "git", "/usr/bin/uname": "uname"}
+SYSTEM_OWNER = 0
 PIP_WHEEL_INSTALLER = "pip/_internal/operations/install/wheel.py"
 COMPILE_ENTRY = """from importlib._bootstrap_external import _code_to_timestamp_pyc
 import sys
@@ -30,6 +32,92 @@ def executable(path):
     if not os.access(resolved, os.X_OK):
         raise Invalid("Resolved runtime program is not executable")
     return {"path":str(resolved), "sha256":sha(resolved)}
+
+
+def system_program_source(path):
+    if path not in SYSTEM_PROGRAMS:
+        raise Invalid("Unapproved macOS system program path")
+    return {"kind": "macos_system_installation", "program": SYSTEM_PROGRAMS[path],
+            "approval": "external_pre_execution_dependency_ledger"}
+
+
+def validate_system_program(path, record):
+    """Check the shape and purpose of a witnessed node, not the operator's approval."""
+    source = system_program_source(path)
+    if (not isinstance(record, dict) or set(record) != {"path", "sha256", "source", "node"}
+            or record["path"] != path or record["source"] != source
+            or not isinstance(record["sha256"], str) or not HASH.fullmatch(record["sha256"])):
+        raise Invalid("Missing or inconsistent system program source and purpose")
+    validate_system_node(record["node"])
+
+
+def validate_system_catalog(programs):
+    if not isinstance(programs, dict):
+        raise Invalid("Missing system executable catalog")
+    if set(programs) != set(SYSTEM_PROGRAMS):
+        raise Invalid("Incomplete system executable catalog")
+    for path, record in programs.items():
+        validate_system_program(path, record)
+
+
+def system_program_argv(path, argv0, resolved):
+    return resolved == path and argv0 in (path, Path(path).name)
+
+
+def validate_system_node(node):
+    if (not isinstance(node, dict)
+            or set(node) != {"type", "mode", "uid", "gid", "nlink", "device", "inode", "bytes"}
+            or node["type"] != "regular"
+            or any(type(node[k]) is not int or node[k] < 0 for k in ("mode", "uid", "gid", "device"))
+            or any(type(node[k]) is not int or node[k] <= 0 for k in ("nlink", "inode", "bytes"))
+            or node["uid"] != SYSTEM_OWNER or node["mode"] > 0o7777
+            or not node["mode"] & 0o111 or node["mode"] & 0o022):
+        raise Invalid("Unsafe or incomplete system executable node")
+
+
+def verify_system_directories(parent):
+    for directory in (parent, *parent.parents):
+        node = directory.lstat()
+        if node.st_uid != SYSTEM_OWNER or node.st_mode & 0o022:
+            raise Invalid("System program is in a replaceable directory")
+
+
+def system_program(path, *, approved=None):
+    """Observe a built-in system executable without applying the input-file nlink rule."""
+    path = Path(path)
+    name = str(path)
+    source = system_program_source(name)
+    if approved is not None:
+        validate_system_program(name, approved)
+    real_directory(path.parent)
+    verify_system_directories(path.parent)
+
+    def snapshot(info):
+        return {"type": "regular" if stat.S_ISREG(info.st_mode) else "other",
+                "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid,
+                "nlink": info.st_nlink, "device": info.st_dev, "inode": info.st_ino, "bytes": info.st_size}
+
+    def unchanged(first, later):
+        return (snapshot(first), first.st_mtime_ns, first.st_ctime_ns) == (
+            snapshot(later), later.st_mtime_ns, later.st_ctime_ns)
+
+    before = path.lstat()
+    validate_system_node(snapshot(before))
+    if not os.access(path, os.X_OK):
+        raise Invalid("Resolved system program is not executable")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not unchanged(before, opened):
+            raise Invalid("System program changed before reading its executable bytes")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        real_directory(path.parent)
+        verify_system_directories(path.parent)
+        if not unchanged(opened, os.fstat(stream.fileno())) or not unchanged(opened, path.lstat()):
+            raise Invalid("System program changed while reading its executable bytes")
+    record = {"path": name, "source": source, "node": snapshot(opened), "sha256": digest}
+    if approved is not None and record != approved:
+        raise Blocked("Actual system program differs from its externally approved identity")
+    return record
 
 
 def compose_identity(docker, env):
@@ -410,11 +498,7 @@ def current_binding(runtime, engine):
     from .recovery import propose
     recovery=propose(engine,owner,compose["docker"],env,image_api)
     index=approved_index(root,observed=observed)
-    system={}
-    for candidate in ("/bin/bash","/bin/sh","/usr/bin/git","/usr/bin/uname"):
-        if Path(candidate).is_file():
-            item=executable(candidate)
-            system[item["path"]]=item
+    system={candidate:system_program(candidate) for candidate in SYSTEM_PROGRAMS}
     for name in ("harbor","harbor.trial.trial"):
         code[name]["required"]=True
     return {"runtime_root":str(root),"project_root":str(ROOT),"bootstrap_sha256":sha(root/"bootstrap.json"),
@@ -481,11 +565,12 @@ def run_harbor():
         raise Blocked("Native cache changed between preparation and launch")
     from .execution_graph import approved_bytes,image_allowed
     approved=approved_bytes(expected,read(out.parent/"approved-files.json"))
+    system=expected["system_programs"]
     def inspect_load(event,args):
         if event=="ctypes.dlopen" and args[0] is not None:
-            image=fingerprint(os.fsdecode(args[0]),(runtime,),natives)
+            image=fingerprint(os.fsdecode(args[0]),(runtime,),natives,system_programs=system)
             cache={"uuid":natives.cache,"members":[image["path"]]} if image["kind"]=="darwin_shared_cache" else expected["native_cache"]
-            image_allowed(image,approved,cache)
+            image_allowed(image,approved,cache,system_programs=system)
     sys.addaudithook(inspect_load)
     actual=process_identity(os.getpid())
     sys.argv=[str(selected),*args]
@@ -505,7 +590,8 @@ def run_harbor():
                        "process_startup_argv":sys.orig_argv,
                        "modules":loaded_files(runtime,ROOT),"children":children,
                        "native_cache_uuid":natives.cache,
-                       "native_images":[fingerprint(name,(runtime,),natives) for name in natives.snapshot()]})
+                       "native_images":[fingerprint(name,(runtime,),natives,system_programs=system)
+                                        for name in natives.snapshot()]})
         except (OSError,ValueError,RuntimeError) as error:
             if primary is None or isinstance(primary,SystemExit) and primary.code in (None,0):
                 raise

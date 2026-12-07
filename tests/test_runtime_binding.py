@@ -1,8 +1,11 @@
 """Installed wheel entry-point provenance and the bootstrap pip write scope."""
 import base64
+import contextlib
+import copy
 import csv
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shlex
@@ -14,9 +17,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+from types import SimpleNamespace
 
-from portable import execution_graph, images, runtime, runtime_binding as binding
-from portable.integrity import Blocked, Invalid, identity, read, sha, write
+from portable import execution_graph, images, native_loader, preflight, process_capture, runtime, runtime_binding as binding
+from portable.evidence_origin import OFFLINE, offline_io
+from portable.integrity import Blocked, Invalid, identity, inventory, read, sha, write
 
 
 def record_hash(data):
@@ -196,6 +201,232 @@ class InstalledEntrypoints(unittest.TestCase):
             fixture=Fixture(Path(folder).resolve()/"root",script=False)
             self.assertEqual(read(fixture.root/"installed-files.json")["install_tree"]["bin"],{})
             self.assertTrue(fixture.current_binding(self.assertRaisesRegex(Blocked,"Docker CLI selection")))
+
+
+class SystemExecutableIdentity(unittest.TestCase):
+    @contextlib.contextmanager
+    def host(self):
+        # All endpoints are local anonymous files. Only OS ownership and the
+        # system directory selection are substituted; the files are never run.
+        with tempfile.TemporaryDirectory() as folder, offline_io(), contextlib.ExitStack() as stack:
+            root=Path(folder).resolve()
+            host=root/"system"
+            host.mkdir()
+            host.chmod(0o755)
+            roles={str(host/role):role for role in binding.SYSTEM_PROGRAMS.values()}
+            for name in roles:
+                file=Path(name)
+                file.write_text("anonymous inert executable identity "+file.name)
+                file.chmod(0o755)
+            def directories(parent):
+                self.assertEqual(parent,host)
+                if parent.stat().st_mode & 0o022:
+                    raise Invalid("System program is in a replaceable directory")
+            stack.enter_context(patch.object(binding,"SYSTEM_PROGRAMS",roles))
+            stack.enter_context(patch.object(binding,"SYSTEM_OWNER",os.getuid()))
+            stack.enter_context(patch.object(binding,"verify_system_directories",side_effect=directories))
+            yield root,host
+
+    def test_host_observation_keeps_data_strict_and_detects_replacement_and_aliases(self):
+        with self.host() as (root,host):
+            git=host/"git"
+            original=binding.executable(git)
+            self.assertEqual(binding.system_program(git)["sha256"],original["sha256"])
+            alias=root/"alias"
+            os.link(git,alias)
+            with self.assertRaisesRegex(Invalid,"unlinked regular"):
+                binding.executable(git)
+            with self.assertRaisesRegex(Invalid,"unlinked regular"):
+                read(git)
+            with self.assertRaisesRegex(Invalid,"unlinked regular"):
+                inventory(host)
+            with patch("portable.release.ROOT",host), patch("portable.release.allowlist",return_value=["git"]):
+                from portable.release import release_inventory
+
+                with self.assertRaisesRegex(Invalid,"unlinked regular"):
+                    release_inventory()
+            observed=binding.system_program(git)
+            self.assertEqual(observed["sha256"],original["sha256"])
+            self.assertEqual(observed["node"]["nlink"],2)
+            self.assertEqual(binding.system_program(git,approved=observed),observed)
+            with self.assertRaisesRegex(Invalid,"Unapproved macOS system program path"):
+                binding.system_program(alias,approved=observed)
+            for bad in ({"path":str(git),"sha256":observed["sha256"]},
+                        {**observed,"source":{**observed["source"],"program":"uname"}}):
+                with self.assertRaisesRegex(Invalid,"source and purpose"):
+                    binding.system_program(git,approved=bad)
+            git.chmod(0o644)
+            with self.assertRaisesRegex(Invalid,"executable node"):
+                binding.system_program(git)
+            git.chmod(0o755)
+            host.chmod(0o777)
+            with self.assertRaisesRegex(Invalid,"replaceable directory"):
+                binding.system_program(git)
+            host.chmod(0o755)
+
+            digest=hashlib.file_digest
+            def replace(stream,*args):
+                value=digest(stream,*args)
+                changed=host/"replacement"
+                changed.write_bytes(alias.read_bytes())
+                changed.chmod(0o755)
+                changed.replace(git)
+                return value
+            with patch.object(binding.hashlib,"file_digest",side_effect=replace):
+                with self.assertRaisesRegex(Invalid,"changed while reading"):
+                    binding.system_program(git,approved=observed)
+            with self.assertRaisesRegex(Blocked,"externally approved identity"):
+                binding.system_program(git,approved=observed)
+            git.unlink()
+            git.symlink_to(alias)
+            with self.assertRaisesRegex(Invalid,"executable node"):
+                binding.system_program(git)
+            git.unlink()
+            os.mkfifo(git)
+            with self.assertRaisesRegex(Invalid,"executable node"):
+                binding.system_program(git)
+
+    def test_anchored_dependency_closure_rechecks_actual_host_catalog(self):
+        from portable import recovery
+        from portable.profiles import OFFICIAL, PROFILES
+
+        with self.host() as (root,host):
+            git=host/"git"
+            os.link(git,root/"alias")
+            fixture=Fixture(root/"runtime",script=False)
+            interpreter=fixture.root/"venv/bin/python"
+            codex=fixture.root/"bin/codex"
+            codex.parent.mkdir()
+            docker=root/"docker"
+            harbor=interpreter.with_name("harbor")
+            for file in (interpreter,codex,docker,harbor):
+                file.write_text("anonymous inert fixture")
+                file.chmod(0o755)
+            bootstrap=read(fixture.root/"bootstrap.json")
+            bootstrap["installed_files_sha256"]=fixture.freeze()
+            write(fixture.root/"bootstrap.json",bootstrap)
+            module=fixture.site/"example-1.0.dist-info/METADATA"
+            raw_read=binding.read
+            dep=root/"dependency"
+            profile=PROFILES[OFFICIAL]
+            with (patch.object(binding,"read",side_effect=lambda p: fixture.pin if p.name=="upstream.json" else raw_read(p)),
+                  patch.object(binding,"interpreter_context",return_value={"fixture":"offline"}),
+                  patch.object(images,"docker_ready",return_value="offline-engine"),
+                  patch.object(images,"local_docker_env",return_value={"PATH":str(root)}),
+                  patch.object(binding,"compose_identity",return_value={"docker":binding.executable(docker),"plugin":{}}),
+                  patch.object(binding.subprocess,"check_output",return_value=json.dumps(
+                      {name:str(module) for name in ("harbor","harbor.trial.trial")})),
+                  patch.object(binding.sys,"executable",str(interpreter)),
+                  patch("portable.harbor_ingest",SimpleNamespace(__name__="portable.harbor_ingest",
+                        __file__=str(images.ROOT/"portable/harbor_ingest.py")),create=True),
+                  patch.object(native_loader,"DarwinImages",return_value=SimpleNamespace(cache="0"*32)),
+                  patch.object(recovery,"propose",return_value={"fixture":"offline"})):
+                with patch.object(preflight,"CONTROLLER",OFFLINE):
+                    result=preflight.dependency_baseline(dep,fixture.root,profile)
+                    self.assertEqual(result["status"],"recorded_for_independent_approval")
+                    proposed=read(dep/"dependency-baseline.json")
+                    self.assertEqual(proposed["execution_origin"],OFFLINE)
+                    self.assertEqual(proposed["runtime"]["system_programs"][str(git)]["node"]["nlink"],2)
+                    with self.assertRaisesRegex(Blocked,"trust anchor"):
+                        preflight.approved_baseline(dep,None,fixture.root,profile,"offline-engine")
+                    self.assertEqual(preflight.approved_baseline(
+                        dep,result["manifest_sha256"],fixture.root,profile,"offline-engine"),proposed)
+                    with self.assertRaisesRegex(Blocked,"do not match this runtime"):
+                        preflight.approved_baseline(dep,result["manifest_sha256"],fixture.root,profile,"other-engine")
+                    alias=root/"alias"
+                    alias.write_bytes(b"changed behind approved hard link")
+                    with self.assertRaisesRegex(Blocked,"do not match this runtime"):
+                        preflight.approved_baseline(dep,result["manifest_sha256"],fixture.root,profile,"offline-engine")
+                    archived={"dependency_baseline_sha256":result["manifest_sha256"],
+                              **{key:proposed[key] for key in ("profile","backend","runtime")}}
+                    preflight.replay_approval(dep,archived)
+                    with self.assertRaisesRegex(Invalid,"does not bind"):
+                        preflight.replay_approval(dep,{**archived,"dependency_baseline_sha256":"0"*64})
+                with self.assertRaises(Invalid):
+                    preflight.approved_baseline(dep,result["manifest_sha256"],fixture.root,profile,"offline-engine")
+
+    def test_process_launch_and_native_graph_require_the_same_anchored_program(self):
+        from test_repair_7a4 import coherent_invocation
+
+        class Images:
+            cache="abcdef0123456789abcdef0123456789"
+
+            def cached(self,path):
+                return False
+
+        with self.host() as (root,host):
+            git=host/"git"
+            alias=root/"unapproved-alias"
+            os.link(git,alias)
+            binding_dir=root/"graph"
+            programs={str(git):binding.system_program(git)}
+            attempt,stage,_=coherent_invocation(binding_dir,programs)
+            approved=attempt["runtime_closure"]
+            raw=(stage/"native-loader.log").read_text()
+            native=read(stage/"native-loader.json")
+            loaded=read(stage/"runtime-loaded.json")
+            owned=read(stage/"nop-owned.json")
+            shim=read(stage/"execution-binding.json")["shim"]
+            files=read(stage/"approved-files.json")
+            command=read(binding_dir/"nop-command.json")["argv"]
+            def historical(graph=native, report=loaded, approval=approved):
+                execution_graph.validate_graph(approval,files,owned,report,graph,raw,command=command,
+                                               attempt_dir=stage,shim=shim,proof_origin=OFFLINE)
+            historical()
+            with self.assertRaisesRegex(Invalid,"unlinked regular"):
+                native_loader.fingerprint(str(git),(host,),Images())
+            with self.assertRaises(Invalid):
+                native_loader.fingerprint(str(alias),(root,),Images(),system_programs=programs)
+            self.assertEqual(native_loader.fingerprint(str(git),(),Images(),system_programs=programs)["system_program"],
+                             programs[str(git)])
+            for agent in ("oracle","nop"):
+                write(root/(agent+"-runtime")/"native-loader.json",native)
+                write(root/(agent+"-runtime")/"runtime-loaded.json",{"native_cache_uuid":Images.cache,"native_images":[]})
+            with patch.object(native_loader,"DarwinImages",Images):
+                preflight.verify_loaded_materials(root,programs)
+            tampered=copy.deepcopy(native)
+            tampered["pid_images"]["105"][str(git)].pop("system_program")
+            with self.assertRaisesRegex(Invalid,"exact approved system executable"):
+                historical(graph=tampered)
+            tampered=copy.deepcopy(native)
+            next(row for row in tampered["processes"] if row["role"]=="system")["argv"][0]=str(alias)
+            with self.assertRaisesRegex(Invalid,"actual argv"):
+                historical(graph=tampered)
+            tampered=copy.deepcopy(approved)
+            tampered["system_programs"][str(git)]["source"]["program"]="bash"
+            with self.assertRaisesRegex(Invalid,"source and purpose"):
+                historical(approval=tampered)
+            class InertPopen:
+                pid=999
+                calls=[]
+
+                def __init__(self,args,*pos,**kwargs):
+                    self.calls.append(args)
+
+                def poll(self):
+                    return 0
+            def process(pid):
+                return {"pid":pid,"ppid":os.getpid(),"pgid":os.getpid(),"session":os.getpid(),"start":["linux_ticks",1]}
+            with (patch.object(process_capture.subprocess,"Popen",InertPopen),
+                  patch.object(process_capture,"process_identity",side_effect=process)):
+                with process_capture.instrument(stage/"unapproved","harbor",
+                                                approval={**approved,"system_programs":{}},outer_program=shim):
+                    with self.assertRaisesRegex(Invalid,"Unapproved native subprocess"):
+                        subprocess.Popen([str(git),"anonymous"])
+                with process_capture.instrument(stage/"inert","harbor",approval=approved,outer_program=shim) as rows:
+                    subprocess.Popen([str(git),"anonymous"])
+                    for denied in (alias, root/"symbolic-alias"):
+                        if not denied.exists():
+                            denied.symlink_to(git)
+                        with self.assertRaisesRegex(Invalid,"Unapproved native subprocess"):
+                            subprocess.Popen([str(denied),"anonymous"])
+                    self.assertEqual(InertPopen.calls,[[str(git),"anonymous"]])
+                    self.assertEqual(rows[0]["program"],programs[str(git)])
+            git.unlink()
+            historical()
+            with patch.object(native_loader,"DarwinImages",Images):
+                with self.assertRaises(FileNotFoundError):
+                    preflight.verify_loaded_materials(root,programs)
 
 
 class PipCacheScope(unittest.TestCase):

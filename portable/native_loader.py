@@ -64,28 +64,35 @@ class DarwinImages:
         return sorted(set(self.observed.values()))
 
 
-def fingerprint(path,allowed,images):
+def fingerprint(path,allowed,images,*,system_programs=None):
+    from .runtime_binding import system_program
+
+    system = system_programs or {}
     lexical=Path(path)
     if not lexical.is_absolute() or ".." in lexical.parts:
         raise Invalid("Unresolved native image path")
+    if path in system:
+        binding = system_program(lexical,approved=system[path])
+        return {"path":path,"resolved":path,"kind":"file","sha256":binding["sha256"],
+                "system_program":binding}
     if lexical.is_relative_to("/usr/lib") or lexical.is_relative_to("/System/Library"):
         if not images.cached(path):
             raise Blocked("Darwin system image was not proved in the running shared cache")
         return {"path":path,"kind":"darwin_shared_cache","cache_uuid":images.cache}
     actual=lexical.resolve(strict=True)
-    if not any(actual.is_relative_to(root) for root in allowed):
+    if str(actual) in system or not any(actual.is_relative_to(root) for root in allowed):
         raise Invalid("Unexpected native image outside the reviewed dependency roots")
     return {"path":path,"resolved":str(actual),"kind":"file","sha256":sha(actual)}
 
 
-def trace_receipt(raw,allowed,images,*,expected_programs):
+def trace_receipt(raw,allowed,images,*,expected_programs,system_programs=None):
     observations={}
     for line in raw.splitlines():
         match=TRACE.fullmatch(line)
         if match:
             pid,uuid,path=match.groups()
             observations.setdefault(pid,{})[path]={
-                **fingerprint(path,allowed,images),"loader_image_uuid":uuid}
+                **fingerprint(path,allowed,images,system_programs=system_programs),"loader_image_uuid":uuid}
     all_paths={Path(row.get("resolved",row["path"])) for values in observations.values() for row in values.values()}
     if not observations or not {Path(value) for value in expected_programs} <= all_paths:
         raise Blocked("Actual child loader trace does not attest every required native executable")

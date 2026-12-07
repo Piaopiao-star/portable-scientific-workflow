@@ -145,7 +145,7 @@ def verify_bootstrap(root,expected,runtime,profile,*,engine=None):
         verify_helper(ev/"canary/public-helper.json",seal,row["run_id"],engine,live=True)
     verify_baselines_receipt(ev/"native",seal,row["run_id"],row["baseline_sha256"],engine_id=engine,task=task,
                              approved_runtime=facts)
-    verify_loaded_materials(ev/"native")
+    verify_loaded_materials(ev/"native", facts["system_programs"])
     verify_target_probes(ev/"boundary",ev/"modes",seal,build,row["run_id"],row["helper_image"])
     require_clean((ev,runtime/"cleanup-index"))
     return row
@@ -211,8 +211,11 @@ def dependency_baseline(root,runtime,profile):
 
 
 def approved_baseline(root,expected,runtime,profile,engine):
+    from .runtime_binding import validate_system_catalog
+
     record=_fixed_record(root,"dependency-baseline.json",expected)
     require_origin(CONTROLLER,record)
+    validate_system_catalog(record["runtime"].get("system_programs"))
     if record!={"kind":"pre_execution_native_dependencies_v1","execution_origin":CONTROLLER,
                 "profile":profile.receipt(),"backend":backend_contract(profile),"runtime":closure(runtime,engine)}:
         raise Blocked("Independently approved native dependencies do not match this runtime")
@@ -220,6 +223,8 @@ def approved_baseline(root,expected,runtime,profile,engine):
 
 
 def replay_approval(root,row):
+    from .runtime_binding import validate_system_catalog
+
     approval=root/"dependency-baseline.json"
     if sha(approval)!=row["dependency_baseline_sha256"]:
         raise Invalid("Bootstrap does not bind the approved pre-execution dependency evidence")
@@ -228,6 +233,7 @@ def replay_approval(root,row):
     if supplied!={"kind":"pre_execution_native_dependencies_v1","execution_origin":CONTROLLER,
                   "profile":row["profile"],"backend":row["backend"],"runtime":row["runtime"]}:
         raise Invalid("Archived pre-execution approval does not match the actual bootstrap")
+    validate_system_catalog(supplied["runtime"].get("system_programs"))
 
 
 def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None):
@@ -436,9 +442,10 @@ def verify_archived_target(run,task,seal,run_id):
     return row
 
 
-def verify_loaded_materials(native):
-    from .native_loader import DarwinImages
-    cache=DarwinImages().cache
+def verify_loaded_materials(native, system_programs):
+    from .native_loader import DarwinImages, fingerprint
+    images=DarwinImages()
+    cache=images.cache
     for agent in ("oracle","nop"):
         raw=native/(agent+"-runtime")
         trace=read(raw/"native-loader.json")
@@ -448,6 +455,11 @@ def verify_loaded_materials(native):
         rows=[*python["native_images"],*(item for process in trace["pid_images"].values() for item in process.values())]
         for row in rows:
             if row["kind"]=="file":
+                if row.get("system_program") is not None or row["resolved"] in system_programs:
+                    actual=fingerprint(row["path"],(),images,system_programs=system_programs)
+                    if actual!={key:value for key,value in row.items() if key!="loader_image_uuid"}:
+                        raise Blocked("A previously used native system executable changed")
+                    continue
                 path=Path(row["path"]).resolve(strict=True)
                 if str(path)!=row["resolved"] or sha(path)!=row["sha256"]:
                     raise Blocked("A previously used native loader dependency changed")

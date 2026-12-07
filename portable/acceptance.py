@@ -298,14 +298,14 @@ def dependency_observation(observation,attempt,owned,command):
     approved=read(observation/"approved-files.json")
     runtime=Path(expected["runtime_root"])
     paths=[Path(row["path"]).parent for row in expected["programs"].values()]
-    paths.extend(Path(p).parent for p in expected["system_programs"])
     trace=observation/"native-loader.log"
     raw=trace.read_text()
     images=DarwinImages()
     if images.cache!=expected["native_cache"]["uuid"]:
         raise Blocked("Loader cache identity changed during the owned invocation")
     parsed=trace_receipt(raw,(runtime,*paths),images,expected_programs=[
-        Path(expected["programs"][role]["path"]) for role in ("python","docker","compose")])
+        Path(expected["programs"][role]["path"]) for role in ("python","docker","compose")],
+        system_programs=expected["system_programs"])
     scope=sha(observation/"execution-binding.json")
     evidence,processes,parents=process_records(observation/"processes",attempt["execution_origin"],scope)
     execs=shim_exec_records(observation/"shim-execs",attempt["execution_origin"],scope)

@@ -22,12 +22,12 @@ from portable.runtime_binding import harbor_launch
 from owned_process_fixture import OwnedProcessFixture
 
 
-def coherent_invocation(root):
+def coherent_invocation(root, system=None):
     """The v2 dyld text format with separately witnessed anonymous launch instances."""
     stage=root/"nop-runtime"
     (stage/"tmp").mkdir(parents=True)
     approval={"runtime_root":str(root/"runtime"),"project_root":str(root/"project"),
-              "engine":"offline-features","system_programs":{},"modules":{},
+              "engine":"offline-features","system_programs":system or {},"modules":{},
               "native_cache":{"uuid":"abcdef0123456789abcdef0123456789"}}
     for name in ("python","harbor","docker","compose"):
         path=root/"programs"/name
@@ -74,7 +74,15 @@ def coherent_invocation(root):
     shim_child=child("shim",shim_pid,binding["shim"],[str(shim),"compose","up"],"fixture-shim")
     docker_child=child("docker",docker,approval["docker"],[approval["docker"]["path"],"compose","up"],"fixture-docker")
     plugin_child=child("compose",plugin,approval["compose"],[approval["compose"]["path"],"compose","up"],"fixture-docker")
-    for n,parent,record,nested in (("harbor",launcher,shim_child,[]),("compose",shim_pid,docker_child,[plugin_child])):
+    direct=[("harbor",launcher,shim_child,[]),("compose",shim_pid,docker_child,[plugin_child])]
+    children=[shim_child]
+    programs=[approval[key]["path"] for key in ("python","python","python","docker","compose")]
+    for path,program in (system or {}).items():
+        system_child=child("system",proc(100+len(programs),101),program,[path,"anonymous"],"fixture-system")
+        direct.append((str(len(programs)),launcher,system_child,[]))
+        children.append(system_child)
+        programs.append(path)
+    for n,parent,record,nested in direct:
         write(stage/"processes"/(n+".json"),{"execution_origin":OFFLINE,"scope_sha256":scope,
               "parent":parent,"child":record,"nested":nested,"start":clock(0),"end":clock(1),"exit":0})
     write(stage/"shim-execs/event.json",{"execution_origin":OFFLINE,"scope_sha256":scope,"instance":shim_pid,
@@ -92,7 +100,6 @@ def coherent_invocation(root):
     write(stage/".owner-launch/startup",own["owner_observed"])
     write(stage/"native-cleanup.json",{"confirmed":True})
     write(stage/"observer.json",{"tempdir":str(stage/"tmp")})
-    programs=[approval[key]["path"] for key in ("python","python","python","docker","compose")]
     raw="".join(f"dyld[{pid}]: <01234567-89ab-cdef-0123-456789abcdef> {path}\n" for pid,path in enumerate(programs,100))
     (stage/"native-loader.log").write_text(raw)
     class Images:
@@ -100,7 +107,7 @@ def coherent_invocation(root):
         def cached(self,path):
             return False
     from portable.native_loader import trace_receipt
-    native=trace_receipt(raw,(root/"programs",),Images(),expected_programs=map(Path,programs))
+    native=trace_receipt(raw,(root/"programs",),Images(),expected_programs=map(Path,programs),system_programs=system)
     events,rows,parents=execution_graph.process_records(stage/"processes",OFFLINE,scope)
     native.update(execution_origin=OFFLINE,trace_sha256=sha(stage/"native-loader.log"),attempt_dir=str(stage),
                   process_records=events,processes=rows,process_parents=parents,
@@ -112,7 +119,7 @@ def coherent_invocation(root):
             if key!="loader_image_uuid"}
     loaded={"execution_origin":OFFLINE,"native_cache_uuid":Images.cache,"python":approval["python"],
             "harbor":approval["harbor"],"argv":command,"native_images":[python],"modules":modules,
-            "process":launcher,"children":[shim_child],"process_startup_argv":startup,
+            "process":launcher,"children":children,"process_startup_argv":startup,
             "controller":approval["controller"]}
     write(stage/"runtime-loaded.json",loaded)
     result={"subject":attempt,"execution_origin":OFFLINE,"exit":0,"error":None,"loader":{"status":"passed"},

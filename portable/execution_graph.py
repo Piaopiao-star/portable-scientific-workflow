@@ -27,6 +27,8 @@ def approved_path(path):
 
 
 def approved_bytes(expected,approved):
+    from .runtime_binding import validate_system_program
+
     if identity(approved)!=expected["file_index_sha256"]:
         raise Invalid("Approved execution source-file manifest changed")
     generated=approved.get("entrypoint_cache")
@@ -55,6 +57,8 @@ def approved_bytes(expected,approved):
         if not HASH.fullmatch(digest) or path in files:
             raise Invalid("Invalid installed file identity")
         files[path]=digest
+    for path, binary in expected["system_programs"].items():
+        validate_system_program(path, binary)
     for binary in (*expected["programs"].values(),*expected["system_programs"].values()):
         path=str(approved_path(binary["path"]))
         if not HASH.fullmatch(binary["sha256"]) or (path in files and files[path]!=binary["sha256"]):
@@ -63,12 +67,16 @@ def approved_bytes(expected,approved):
     return files
 
 
-def image_allowed(row,files,cache):
+def image_allowed(row,files,cache,*,system_programs=None):
     if row["kind"]=="file":
         path=str(approved_path(row["resolved"]))
         approved_path(row["path"])
         if files.get(path)!=row["sha256"]:
             raise Invalid("Observed native image does not match approved bytes")
+        system=(system_programs or {}).get(path)
+        if (row.get("system_program")!=system or
+                system is not None and (row["path"]!=path or row["sha256"]!=system["sha256"])):
+            raise Invalid("Native image disagrees with the exact approved system executable")
     elif row["kind"]=="darwin_shared_cache":
         approved_path(row["path"])
         if row["cache_uuid"]!=cache["uuid"] or row["path"] not in cache["members"]:
@@ -93,11 +101,12 @@ def raw_images(raw):
 
 def validate_graph(expected,approved,owned,loaded,native,raw,*,command,attempt_dir,shim,proof_origin):
     from .evidence_origin import require_origin
-    from .runtime_binding import harbor_launch
+    from .runtime_binding import harbor_launch, system_program_argv
     from .stage_ledger import warden_launch
 
     require_origin(proof_origin,owned,loaded,native)
     files=approved_bytes(expected,approved)
+    system=expected["system_programs"]
     attempt_dir=approved_path(str(attempt_dir))
     launcher_entry=approved_path(expected["runtime_root"])/"venv/bin/python"
     interpreter_context={**expected["controller"],"entry":str(launcher_entry)}
@@ -164,9 +173,11 @@ def validate_graph(expected,approved,owned,loaded,native,raw,*,command,attempt_d
         if role not in possible or parent["role"] not in possible[role]:
             raise Invalid("Unexpected native process ancestry")
         expected_program=shim if role=="shim" else expected["programs"].get(role) if role!="system" else (
-            expected["system_programs"].get(child_program["path"]))
+            system.get(child_program["path"]))
         entry_matches=(item["argv"][0]==str(launcher_entry) if role=="python" else
                        child_program["path"] in {item["argv"][0],item.get("resolved_argv0"),item.get("requested_argv0")})
+        if role=="system":
+            entry_matches=system_program_argv(child_program["path"],item["argv"][0],item.get("resolved_argv0"))
         if child_program!=expected_program or not entry_matches:
             raise Invalid("Native child executable does not match its actual argv and approved identity")
         if str(instance["ppid"]) in raw_parents and raw_parents[str(instance["ppid"])]!=parent["instance"]:
@@ -212,11 +223,11 @@ def validate_graph(expected,approved,owned,loaded,native,raw,*,command,attempt_d
         if observed!=traces.get(pid,{}) or any(name!=row["path"] for name,row in images.items()):
             raise Invalid("Parsed graph does not reproduce the raw loader trace")
         for row in images.values():
-            image_allowed(row,files,cache)
+            image_allowed(row,files,cache,system_programs=system)
     if not loaded["native_images"]:
         raise Invalid("No actual Python native image observations")
     for row in loaded["native_images"]:
-        image_allowed(row,files,cache)
+        image_allowed(row,files,cache,system_programs=system)
         matching=graph[str(primary["pid"])].get(row["path"])
         if matching is None or {k:v for k,v in matching.items() if k!="loader_image_uuid"}!=row:
             raise Invalid("In-process Python native observations differ from raw loader events")

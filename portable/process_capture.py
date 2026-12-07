@@ -83,7 +83,7 @@ def observe_plugin(pid,parent,plugin,invocation,seen):
 def instrument(root,phase,*,approval,outer_program):
     from .evidence_origin import current
     from .native_loader import check_search
-    from .runtime_binding import executable
+    from .runtime_binding import executable, system_program, system_program_argv
 
     original=subprocess.Popen
     records=[]
@@ -104,13 +104,22 @@ def instrument(root,phase,*,approval,outer_program):
             env=kwargs.get("env") or os.environ
             check_search(env)
             name=os.fsdecode(kwargs.get("executable") or argv[0])
-            path=Path(shutil.which(name,path=env.get("PATH")) or name).resolve(strict=True)
-            actual=executable(path)
-            is_shim=actual==outer_program
-            role=("docker" if phase=="shim" and path==docker_path else
-                  "shim" if phase=="harbor" and is_shim else "system")
-            if role=="system" and (phase!="harbor" or system.get(str(path))!=actual):
-                raise Invalid("Unapproved native subprocess executable: "+str(path))
+            selected=Path(shutil.which(name,path=env.get("PATH")) or name)
+            path=selected.resolve(strict=True)
+            if (phase=="harbor" and str(selected) in system
+                    and system_program_argv(str(selected),argv[0],str(path))):
+                actual=system_program(path,approved=system[str(selected)])
+                role="system"
+            elif phase=="shim" and path==docker_path:
+                actual=executable(path)
+                role="docker"
+            elif phase=="harbor" and path==Path(outer_program["path"]):
+                actual=executable(path)
+                if actual!=outer_program:
+                    raise Invalid("Resolved native Docker shim changed")
+                role="shim"
+            else:
+                raise Invalid("Unapproved native subprocess executable: "+str(selected))
             if role=="docker" and actual!=approval["programs"]["docker"]:
                 raise Invalid("Resolved native Docker child changed")
             record_path=root/f"{uuid4().hex}.json"
