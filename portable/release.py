@@ -244,18 +244,30 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
     if (delivery_archive_root is None) != (delivery_manifest_sha256 is None):
         raise Invalid("candidate archive status requires both external archive inputs")
     evidence = []
-    task = seal = None
+    task = seal = state = None
+    run_id = repro_run_root.name
     if (repro_run_root / "frozen/seal.json").is_file():
-        task, seal = check_seal(repro_run_root)
+        state_path = repro_run_root / "state.json"
+        if state_path.is_file():
+            from .workflow import locked, frozen
+
+            with locked(repro_run_root) as (run, state):
+                task, seal, _ = frozen(run, state)
+                run_id = state["id"]
+        else:
+            task, seal = check_seal(repro_run_root)
         if seal.get("source", {}).get("source_tree_sha256") != source_tree_hash:
             task = seal = None
-    official = repro_run_root / "official-validation/0001/checks"
+    attempt = (state or {}).get("official_validation", {}).get("attempt", "0001")
+    if "/" in path_key(attempt):
+        raise Invalid("candidate official evidence has an invalid workflow attempt")
+    official = repro_run_root / "official-validation" / attempt / "checks"
     if not official.is_dir():
         official = evidence_root / "official"
     if official_receipt_sha256 is not None:
         if seal is None:
             raise Invalid("official evidence needs the same-source frozen reproduction run")
-        validated = verify_official_receipt(official, seal, task, repro_run_root.name, official_receipt_sha256)
+        validated = verify_official_receipt(official, seal, task, run_id, official_receipt_sha256)
         evidence.append(validated)
         checks["official"] = {"status": validated.status, "receipt_sha256": validated.digest,
                               "upstream_ci_resolution": "docker_unpinned", "project_harbor": "0.28.0"}
@@ -265,7 +277,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
         if seal is None:
             raise Invalid("candidate archive status requires the same-source frozen run")
         archived = verify_archive(delivery_archive_root, delivery_manifest_sha256)
-        if archived["subject"] != subject(seal, repro_run_root.name):
+        if archived["subject"] != subject(seal, run_id):
             raise Invalid("candidate archive and reproduction run are not the same subject")
         for axis in TECHNICAL + SCIENTIFIC:
             row = archived["readiness"]["axes"][axis]
@@ -289,7 +301,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
               "bytes": archive.stat().st_size, "sha256": sha(archive)}, "allowlist": payload,
               "checks": checks, "official_upstream": UPSTREAM, "task_profile": OFFICIAL_PROFILE,
               "runner_backend": seal.get("backend") if seal else None,
-              "readiness": operational_readiness(seal=seal, task=task, run_id=repro_run_root.name, evidence=evidence),
+              "readiness": operational_readiness(seal=seal, task=task, run_id=run_id, evidence=evidence),
               "appendix_sha256": "5186118baefe6966a7a63388dc6a59fa9326f229f509d2b0afab2c68a6bd7d3a",
               "official_ci_compatibility": "not_run", "upstream_ci_resolution": "docker_unpinned",
               "tested_harbor_versions": [],
