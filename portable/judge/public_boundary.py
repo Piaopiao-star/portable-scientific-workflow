@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field, replace
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -9,9 +10,10 @@ from math import isfinite
 import subprocess
 import time
 from contextlib import contextmanager
+from uuid import uuid4
 
-from portable.evidence_origin import current, evidence_origin, require_origin
-from portable.integrity import Blocked, Invalid, identity, read, sha, write
+from portable.evidence_origin import CONTROLLER, current, evidence_origin, require_origin
+from portable.integrity import Blocked, Invalid, encoded, identity, inventory, read, real_directory, regular, sha, write
 from portable.network_controls import HOST_CLOCK, clock_sample, time_span
 
 # Already pinned by the Harbor 0.28.0 wheel's egress sidecar Dockerfile.
@@ -21,6 +23,10 @@ EGRESS_LABEL = "org.scienceharbor.public-egress-attempt"
 RESOLVER = "1.1.1.1"
 TABLE = "portable_egress"
 ROUTE_SCHEMA = "mac-ipv4-ifconfig-netstat-v2"
+ROUTE_CAPTURE = "mac-ipv4-route-observation-v1"
+ROUTE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+ROUTE_COMMANDS = {"ifconfig": ("/sbin/ifconfig", "-a"), "netstat": ("/usr/sbin/netstat", "-rn", "-f", "inet")}
+ROUTE_STEPS = (*ROUTE_COMMANDS, "ifindex")
 ID = re.compile(r"[0-9a-f]{64}")
 SPECIAL = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -108,6 +114,7 @@ class RouteSnapshot:
     interfaces: tuple
     decisions: tuple
     samples: tuple = field(default=(), compare=False)
+    observation: dict | None = field(default=None, compare=False)
 
 
 def interface_values(raw):
@@ -165,6 +172,10 @@ def classified_routes(raw, interfaces, indices):
         if (not re.fullmatch(r"[UGHRSBCILWbimcPrYgD]+", flags) or interface not in interfaces or "U" not in flags):
             raise UnsupportedTopology("Unclassified macOS route flags, state or interface")
         parsed.append((dest, gateway, flags, interface))
+    if header is None:
+        raise Blocked("Missing macOS IPv4 route table header")
+    if not parsed:
+        raise Blocked("Missing macOS IPv4 route table rows")
     defaults = [row for row in parsed if row[0] == "default"]
     if len(defaults) != 1:
         raise UnsupportedTopology("Expected one stable physical IPv4 default route")
@@ -351,7 +362,10 @@ def parse_route_samples(samples):
                 or prior is not None and not time_span(prior, sample["start"], HOST_CLOCK)):
             raise Blocked("Raw route observation lacks a stable observer clock")
         prior = sample["end"]
-        interfaces = interface_values(sample["ifconfig"])
+        try:
+            interfaces = interface_values(sample["ifconfig"])
+        except UnsupportedTopology as error:
+            raise Blocked("Incomplete macOS interface observation") from error
         indices = sample["ifindices"]
         if (set(indices) != set(interfaces) or not any(row["addresses"] for row in interfaces.values())
                 or any(type(value) is not int or value < 1 for value in indices.values())
@@ -363,24 +377,183 @@ def parse_route_samples(samples):
     return replace(views[0], samples=tuple(samples))
 
 
-def route_snapshot(attempt=None):
-    def query(*argv):
-        return subprocess.check_output(argv, text=True, timeout=min(4, attempt.remaining("public_route_read")) if attempt else 4,
-                                       env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+def route_view(snapshot):
+    return {"protected": sorted(str(row) for row in snapshot.protected), "default": list(snapshot.default),
+            "interfaces": json.loads(encoded(snapshot.interfaces)), "decisions": json.loads(encoded(snapshot.decisions))}
 
-    def sample():
-        start = clock_sample()
-        raw = query("/sbin/ifconfig", "-a")
-        interfaces = interface_values(raw)
-        indices = {name: socket.if_nametoindex(name) for name in interfaces}
-        routes = query("/usr/sbin/netstat", "-rn", "-f", "inet")
-        return {"schema": ROUTE_SCHEMA, "ifconfig": raw, "ifindices": indices, "netstat": routes,
-                "start": start, "end": clock_sample()}
 
+def route_scope(*, source, profile, backend, run_id, stage, engine, task_identity=None, attempt=None):
+    return {"source":source,"profile":profile,"backend":backend,"run_id":run_id,
+            "stage":stage,"engine":engine,"task_identity":task_identity,"attempt":attempt}
+
+
+def route_json(path, value):
+    with open(path,"xb",opener=route_opener) as stream:
+        stream.write(encoded(value))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def route_opener(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+def route_error(error):
+    return {"type":type(error).__name__,"message":str(error),
+            "secondary":list(getattr(error,"__notes__",())),
+            **({"code":error.code} if isinstance(error,SystemExit) and
+               (error.code is None or type(error.code) in (int,str,bool)) else {})}
+
+
+def route_step(folder, index, step, attempt):
+    key = f"{index}-{step}"
+    row = {"start":clock_sample(),"status":"failed"}
+    argv=ROUTE_COMMANDS.get(step)
+    if argv is None:
+        row["api"]="socket.if_nameindex"
+    else:
+        row.update(argv=list(argv),cwd=str(folder),env=ROUTE_ENV,returncode=None)
+    route_json(folder / f"{key}.start.json",{**row,"status":"running"})
+    primary = None
     try:
-        return parse_route_samples((sample(), sample()))
+        if step == "ifindex":
+            if attempt:
+                attempt.remaining("public_route_read")
+            route_json(folder / f"{key}.value.json", socket.if_nameindex())
+        else:
+            timeout = min(4, attempt.remaining("public_route_read")) if attempt else 4
+            row["timeout_seconds"] = timeout
+            with (open(folder / f"{key}.stdout","xb",opener=route_opener) as out,
+                  open(folder / f"{key}.stderr","xb",opener=route_opener) as err):
+                result = subprocess.run(argv, stdout=out, stderr=err, env=ROUTE_ENV, cwd=folder, timeout=timeout)
+                row["returncode"] = result.returncode
+                result.check_returncode()
+        row["status"] = "completed"
+    except BaseException as error:
+        primary=error
+        row["error"]=route_error(error)
+        raise
+    finally:
+        row["end"]=clock_sample()
+        try:
+            route_json(folder / f"{key}.command.json", row)
+        except BaseException as error:
+            if primary is None:
+                raise
+            primary.add_note(f"Route step evidence separately failed: {error}")
+
+
+def captured_route_samples(folder, plan):
+    samples, previous = [], plan["started"]
+    for index in (1, 2):
+        raw, start = {}, None
+        for step in ROUTE_STEPS:
+            key = f"{index}-{step}"
+            row = read(folder / f"{key}.command.json")
+            began=read(folder / f"{key}.start.json")
+            start_keys=("start","api") if step=="ifindex" else ("start","argv","cwd","env")
+            if (began["status"]!="running" or any(began[k]!=row[k] for k in start_keys)
+                    or row["status"]!="completed" or not time_span(previous,row["start"],HOST_CLOCK)
+                    or not time_span(row["start"],row["end"],HOST_CLOCK)):
+                raise Blocked("Incomplete or inconsistent route command evidence")
+            previous=row["end"]
+            if start is None:
+                start=row["start"]
+            if step=="ifindex":
+                if row["api"]!="socket.if_nameindex" or "returncode" in row:
+                    raise Blocked("Unexpected interface index observation API")
+                values=read(folder / f"{key}.value.json")
+                if (not isinstance(values,list) or any(not isinstance(v,list) or len(v)!=2
+                        or type(v[0]) is not int or not isinstance(v[1],str) for v in values)
+                        or len({v[1] for v in values})!=len(values)):
+                    raise Blocked("Missing or duplicate interface index observation")
+                raw["ifindices"]={name:index for index,name in values}
+            else:
+                if (row["argv"]!=list(ROUTE_COMMANDS[step]) or row["cwd"]!=plan["cwd"]
+                        or row["env"]!=ROUTE_ENV or type(row["returncode"]) is not int or row["returncode"]!=0
+                        or type(row["timeout_seconds"]) not in (int,float) or not 0<row["timeout_seconds"]<=4):
+                    raise Blocked("Unexpected route command identity")
+                stream=folder / f"{key}.stdout"
+                regular(stream)
+                regular(folder / f"{key}.stderr")
+                raw[step]=stream.read_bytes().decode("utf-8")
+        samples.append({"schema":ROUTE_SCHEMA,"start":start,"end":previous,**raw})
+    return samples
+
+
+def route_snapshot(evidence, *, scope, attempt=None):
+    """Record each real observation before classifying it; no replay or retries."""
+    evidence=Path(evidence)
+    real_directory(evidence.parent)
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    evidence=real_directory(evidence)
+    snapshot_id=uuid4().hex
+    folder=evidence / snapshot_id
+    folder.mkdir(mode=0o700)
+    steps={f"{index}-{step}":"not_run" for index in (1,2) for step in ROUTE_STEPS}
+    plan={"schema":ROUTE_CAPTURE,"snapshot_id":snapshot_id,"scope":scope,"cwd":str(folder),
+          "execution_origin":current(),"started":clock_sample(),"source_sha256":sha(Path(__file__)),"steps":steps.copy()}
+    route_json(folder / "plan.json",plan)
+    primary = observed_error = snapshot = ended = None
+    try:
+        for index in (1,2):
+            for step in ROUTE_STEPS:
+                key=f"{index}-{step}"
+                steps[key]="attempted"
+                route_step(folder,index,step,attempt)
+                steps[key]="completed"
+        snapshot=parse_route_samples(captured_route_samples(folder,plan))
+        ended=clock_sample()
+        if not time_span(snapshot.samples[-1]["end"],ended,HOST_CLOCK):
+            raise Blocked("Route classification did not end within its observation clock")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        raise Blocked("Cannot verify the current Mac IPv4 topology") from error
+        observed_error=error
+        primary=Blocked("Cannot verify the current Mac IPv4 topology")
+        for note in getattr(error,"__notes__",()):
+            primary.add_note(note)
+        raise primary from error
+    except BaseException as error:
+        primary=observed_error=error
+        raise
+    finally:
+        try:
+            state=("unsupported_topology" if isinstance(observed_error,UnsupportedTopology) else
+                   "evidence_incomplete" if primary is not None else "passed")
+            route_json(folder / "RESULT.json",{"schema":ROUTE_CAPTURE,"snapshot_id":snapshot_id,
+                       "scope":scope,"execution_origin":current(),"ended":ended or clock_sample(),"status":state,
+                       "steps":steps,"error":route_error(observed_error) if observed_error is not None else None,
+                       "view":route_view(snapshot) if snapshot is not None else None,"artifacts":inventory(folder)})
+        except BaseException as error:
+            if primary is None:
+                raise
+            primary.add_note(f"Route snapshot evidence separately failed: {error}")
+    return replace(snapshot, observation={"snapshot_id":snapshot_id,"sha256":sha(folder / "RESULT.json")})
+
+
+def verify_route_observation(evidence, reference, *, scope, origin):
+    """Replay only sealed files. Nothing here performs a host query."""
+    snapshot_id=reference["snapshot_id"]
+    if not isinstance(snapshot_id,str) or not re.fullmatch(r"[0-9a-f]{32}",snapshot_id):
+        raise Invalid("Invalid route observation identity")
+    folder=real_directory(evidence / snapshot_id)
+    terminal=folder / "RESULT.json"
+    if sha(terminal)!=reference["sha256"]:
+        raise Invalid("Route observation receipt differs from the frozen reference")
+    result=read(terminal)
+    plan=read(folder / "plan.json")
+    require_origin(origin,plan,result)
+    if any(row["scope"]!=scope or row["snapshot_id"]!=snapshot_id or row["schema"]!=ROUTE_CAPTURE
+           for row in (plan,result)):
+        raise Invalid("Route observation belongs to another source, caller or snapshot")
+    if (result["status"]!="passed" or result["error"] is not None
+            or result["steps"]!={f"{index}-{step}":"completed" for index in (1,2) for step in ROUTE_STEPS}
+            or plan["source_sha256"]!=sha(Path(__file__))
+            or {k:v for k,v in inventory(folder).items() if k!="RESULT.json"}!=result["artifacts"]):
+        raise Invalid("Raw route observation is incomplete or changed")
+    snapshot=parse_route_samples(captured_route_samples(folder,plan))
+    if (route_view(snapshot)!=result["view"] or not time_span(snapshot.samples[-1]["end"],result["ended"],HOST_CLOCK)):
+        raise Invalid("Route observation does not reproduce its classified view")
+    return snapshot
 
 
 def bridge_identity(network, token, owner, network_id):
@@ -399,7 +572,31 @@ def bridge_identity(network, token, owner, network_id):
     return cidr
 
 
-def verify_protected_routes(proof, container, engine, window, probe):
+def verify_public_route_receipts(proof, evidence, scope):
+    initial = parse_route_samples(proof["route_initial"])
+    final = parse_route_samples(proof["route_final"])
+    references=proof.get("route_receipts")
+    if references is not None or proof.get("execution_origin")==CONTROLLER:
+        if (not references or set(references)!={"initial","final"} or evidence is None or scope is None
+                or references["initial"]["snapshot_id"]==references["final"]["snapshot_id"]):
+            raise Invalid("Public proof lacks bound raw route observations")
+        for key,snapshot in (("initial",initial),("final",final)):
+            captured=verify_route_observation(evidence,references[key],
+                        scope={**scope,"stage":"public-start" if key=="initial" else "public-audit"},
+                        origin=evidence_origin(proof))
+            if identity(captured.samples)!=identity(snapshot.samples):
+                raise Invalid("Public proof does not reproduce the captured route sample bytes")
+        expected={key:value for key,value in route_view(initial).items() if key!="protected"}
+        expected["routes"]=expected.pop("decisions")
+        if (identity(proof["route_observation"])!=identity(expected)
+                or not time_span(initial.samples[-1]["end"],final.samples[0]["start"],HOST_CLOCK)):
+            raise Invalid("Public proof differs from the ordered classified route observations")
+    if initial != final:
+        raise Blocked("Archived public-route observations disagree")
+    return initial,final
+
+
+def verify_protected_routes(proof, container, engine, window, probe, *, evidence=None, scope=None):
     token, owner, network = (proof[key] for key in ("attempt_token", "namespace_owner_id", "network_id"))
     if (not re.fullmatch(r"[0-9a-f]{32}", token) or not ID.fullmatch(owner) or not ID.fullmatch(network)
             or proof["engine_id"] != engine or container["attempt_token"] != token
@@ -407,10 +604,7 @@ def verify_protected_routes(proof, container, engine, window, probe):
             or proof["namespace_before"] != proof["netns"] or proof["namespace_after"] != proof["netns"]
             or proof["netns"] != probe["net_namespace"]):
         raise Blocked("The raw route/bridge observation belongs to another Engine, run or namespace")
-    initial = parse_route_samples(proof["route_initial"])
-    final = parse_route_samples(proof["route_final"])
-    if initial != final:
-        raise Blocked("Archived public-route observations disagree")
+    initial,final=verify_public_route_receipts(proof,evidence,scope)
     initial_bridge, final_bridge = proof["bridge_initial"], proof["bridge_final"]
     first = bridge_identity(initial_bridge, token, owner, network)
     last = bridge_identity(final_bridge, token, owner, network)
@@ -436,8 +630,8 @@ def host_canary(boundary):
     """A local positive for a private address the fixture actually probes."""
     interface = boundary.routes.default[1]
     try:
-        raw = subprocess.check_output(["/sbin/ifconfig", interface], timeout=4, text=True)
-        addresses = re.findall(r"(?m)^\s*inet ([0-9.]+)\s", raw)
+        addresses = [own for name, _, entries, _ in boundary.routes.interfaces if name==interface
+                     for own, _, _ in entries]
         if len(addresses) != 1:
             raise Blocked("One bounded local host canary address is required")
         address = addresses[0]
@@ -532,7 +726,7 @@ def verify_live_window(window, probe, denied):
 
 
 class PublicBoundary:
-    def __init__(self, docker, stage, token):
+    def __init__(self, docker, stage, token, *, route_evidence=None, route_binding=None):
         self.docker, self.stage, self.token = docker, stage, token
         self.owner = self.network = None
         self.rules = self.routes = self.denied = self.gateway = self.netns = None
@@ -542,9 +736,15 @@ class PublicBoundary:
         self.addresses = stage / "public-resolv.conf"
         self.name = "portable-egress-" + token
         self.label = f"{EGRESS_LABEL}={token}"
+        self.route_evidence, self.route_binding = route_evidence, route_binding
+
+    def observe_routes(self, stage, attempt=None):
+        if self.route_evidence is None or self.route_binding is None:
+            raise Blocked("Public route observation has no caller-owned retained evidence directory")
+        return route_snapshot(self.route_evidence,scope={**self.route_binding,"stage":stage},attempt=attempt)
 
     def start(self):
-        self.routes = route_snapshot()
+        self.routes = self.observe_routes("public-start")
         try:
             self.engine_id = self.docker("info", "--format", "{{.ID}}").stdout.strip()
             if not self.engine_id:
@@ -618,7 +818,7 @@ class PublicBoundary:
         return counters[0]
 
     def verify_probe(self, probe, before, window, confirm):
-        self.check_live()
+        self.check_live(stage="public-audit")
         if (probe["net_namespace"] != self.netns or not probe["tcp_negative"]
                 or any(row["connected"] for row in probe["tcp_negative"].values()) or self.counter() <= before):
             raise Blocked("Public learner private-route isolation was not established")
@@ -627,9 +827,11 @@ class PublicBoundary:
             network = verify_live_window(window, probe, self.denied)
         except (KeyError, TypeError, ValueError) as error:
             raise Blocked("The fresh public transport window is incomplete") from error
-        return {"attempt_token": self.token, "engine_id": self.engine_id, "namespace_before": self.netns,
+        proof={"attempt_token": self.token, "engine_id": self.engine_id, "namespace_before": self.netns,
                 "namespace_after": self.last_namespace, "route_initial": self.routes.samples,
                 "route_final": self.last_routes.samples, "bridge_initial": self.initial_bridge, "bridge_final": self.last_bridge,
+                **({"route_receipts":{"initial":self.routes.observation,"final":self.last_routes.observation}}
+                   if self.routes.observation is not None else {}),
                 "producer": "live_docker_namespace_public_egress_v1", "execution_origin": self.execution_origin, "network_id": self.network,
                 "namespace_owner_id": self.owner, "helper_image": self.image_id, "netns": self.netns,
                 "policy_sha256": identity(self.rules), "kernel_rules_sha256": identity(self.ruleset),
@@ -640,13 +842,16 @@ class PublicBoundary:
                 "route_observation": {"interfaces": self.routes.interfaces, "routes": self.routes.decisions,
                                       "default": self.routes.default},
                 "probe": network, "deny_counter_increased": True, "excluded_routes": self.denied}
+        if self.routes.observation is not None:
+            verify_public_route_receipts(proof,self.route_evidence,self.route_binding)
+        return proof
 
-    def check_live(self, attempt=None):
+    def check_live(self, attempt=None, *, stage="public-recheck"):
         def bounded(*args):
             maximum = min(8, attempt.remaining("public_kernel_policy_read")) if attempt else 8
             return self.docker(*args, timeout=maximum)
 
-        self.last_routes = route_snapshot(attempt)
+        self.last_routes = self.observe_routes(stage,attempt)
         self.last_bridge = self.inspect_network(bounded)
         self.last_namespace = bounded("exec", self.owner, "readlink", "/proc/self/ns/net").stdout.strip()
         if (self.engine_id != bounded("info", "--format", "{{.ID}}").stdout.strip()

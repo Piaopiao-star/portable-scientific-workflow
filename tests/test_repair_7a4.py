@@ -400,7 +400,7 @@ class PublicBootstrapIntegration(unittest.TestCase):
                 dep=root/"dependencies"
                 claim={"kind":"pre_execution_native_dependencies_v1","execution_origin":OFFLINE,
                        "profile":PROFILES[OFFICIAL].receipt(),"backend":preflight.backend_contract(PROFILES[OFFICIAL]),
-                       "runtime":{"fixture":"offline-engine-only"}}
+                       "runtime":{"fixture":"offline-engine-only","project_source":{},"engine":"offline-engine"}}
                 write(dep/"dependency-baseline.json",claim)
                 stages=[]
                 tmp_probes=[]
@@ -459,7 +459,8 @@ class PublicBootstrapIntegration(unittest.TestCase):
                     substitute("portable.images.docker_ready",return_value="offline-engine")
                     substitute("portable.preflight.approved_baseline",return_value=claim)
                     substitute("portable.preflight.closure",return_value=claim["runtime"])
-                    substitute("portable.preflight.route_identity",return_value="offline-route")
+                    substitute("portable.preflight.route_identity",return_value=("offline-route",None))
+                    substitute("portable.preflight.verify_bootstrap_routes")
                     substitute("portable.judge.public_boundary.prepare_helper",return_value={"image":{"id":"offline"}})
                     substitute("portable.images.fresh_build",return_value={"profile":PROFILES[OFFICIAL].receipt()})
                     substitute("portable.preflight.probe_views")
@@ -501,7 +502,7 @@ class PublicBootstrapIntegration(unittest.TestCase):
                 for agent in stages:
                     self.assertEqual(read(baseline/(agent+"-command-result.json"))["execution_origin"],OFFLINE)
                 with self.assertRaisesRegex(Invalid,"mixes offline"):
-                    preflight.verify_bootstrap(boot,outcome["manifest_sha256"],runtime,PROFILES[OFFICIAL])
+                    preflight.verify_bootstrap(boot,outcome["manifest_sha256"],runtime,PROFILES[OFFICIAL],caller=boot)
 
     def test_published_prepare_comparison_uses_read_only_python(self):
         from portable.release import MAC_VALIDATION

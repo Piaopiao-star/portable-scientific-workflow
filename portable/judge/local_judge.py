@@ -178,6 +178,7 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
     }
     shell = None
     attempt=None
+    primary=None
     try:
         with tempfile.TemporaryDirectory(dir=destination, prefix="trusted-") as tmp:
             stage = Path(tmp)
@@ -188,7 +189,8 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
                 item.chmod(item.stat().st_mode | (0o555 if item.is_dir() else 0o444))
             shell = DockerShell(stage, destination / "submission", snapshot, fixture=fixture,
                                 memory=memory, submission_limit=submission_limit,
-                                build=args.build)
+                                build=args.build,route_evidence=receipt_dir/"route-observations",
+                                run_id=receipt["run_id"])
             with shell:
                 missing = (*fixture_private_paths, *((str(auth),) if auth else ()))
                 boundary = shell.audit(missing=missing, host_targets=fixture_host_targets)
@@ -226,27 +228,36 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
                 attempt.remaining("artifact_receipt_written")
             receipt["run_status"] = "completed"
     except LearnerLimitExceeded as error:
+        primary=error
         receipt["run_status"] = "learner_resource_limit"
         receipt["learner_limit"] = {"reason": error.reason, **error.details}
         raise
     except BaseException as error:
+        primary=error
         if isinstance(error, subprocess.CalledProcessError):
             # Never log a full process environment or API credentials.
             receipt["infrastructure_error"] = {"exit_code": error.returncode, "type": type(error).__name__}
         else:
             receipt["infrastructure_error"] = type(error).__name__
+            if isinstance(error,Blocked):
+                receipt["infrastructure_detail"]={"reason":str(error),"secondary_errors":list(getattr(error,"__notes__",()))}
         raise
     finally:
         if receipt["attempt_deadline"]["started_utc"]:
             timing["elapsed_seconds"] = time.monotonic() - attempt.started
             timing["ended_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
             timing["supervisor_end_clock"]=clock()
-        if shell is not None:
-            if "boundary_evidence_sha256" not in receipt:
-                write_json(receipt_dir / "boundary-incomplete.json", shell.boundary)
-            receipt["docker"] = {"id": shell.cid, "label": shell.token, "removed": shell.removed,
-                                 "last_observed_state": shell.last_status, "cleanup": shell.cleanup}
-            write_json(receipt_dir / "docker-commands.json", shell.commands)
-            write_json(receipt_dir / "tool-executions.json", shell.calls)
-        write_json(receipt_dir / "receipt.json", receipt)
+        try:
+            if shell is not None:
+                if "boundary_evidence_sha256" not in receipt:
+                    write_json(receipt_dir / "boundary-incomplete.json", shell.boundary)
+                receipt["docker"] = {"id": shell.cid, "label": shell.token, "removed": shell.removed,
+                                     "last_observed_state": shell.last_status, "cleanup": shell.cleanup}
+                write_json(receipt_dir / "docker-commands.json", shell.commands)
+                write_json(receipt_dir / "tool-executions.json", shell.calls)
+            write_json(receipt_dir / "receipt.json", receipt)
+        except BaseException as storage_error:
+            if primary is None:
+                raise
+            primary.add_note(f"Judge evidence separately failed: {storage_error}")
     return receipt

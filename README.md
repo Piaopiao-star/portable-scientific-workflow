@@ -61,6 +61,8 @@ done
 
 Mac 验收者在两条链外核验 bootstrap 的真实安装依赖清单、固定 marker 试验、非 root 模式、实际退出与清理，再固定 `BOOTSTRAP_SHA256`、源码、profile/backend、Engine 和操作者。运行时、镜像、Compose 或拓扑变化、过期、失败与残留会要求重做受影响验证。Bootstrap 不提供历史 live DNS pin。每条链围绕其新容器取得本次目标网络证据，正式 Judge 还会重新核 live 边界。
 
+公开模式的路由观察在分类前保存两轮受限原件。Bootstrap 写当前运行的 `evidence/route-observations`，复用检查在 runtime 的 `route-rechecks` 新建观察，公开夹具和 Judge 在本次保留的证据目录写入。失败仅保存已观察到的输出、错误和未执行项，原先缺失的窗口不可补写。当前路由支持仍限单一可证物理 IPv4 默认出口和已审核的隧道形式，额外的默认路由条目会阻断；观测不完整也会停止。
+
 依赖批准在 canary 前完成。验收者核已固定源码、解释器发行包、锁定 wheel 及有效安装映射，以及本机受信 Docker、Compose、系统程序、加载上下文和共享缓存身份，再在 run 外保存 `dependency-baseline.json` 的摘要、适用候选、profile/backend、runtime 和 Engine。真实启动来源、逐进程 argv/退出和装载原件用于验证这份批准。短命子进程或共享缓存成员无法取得可归属证据时，保留原退出与清理结论并阻断验收。历史归档用封存的批准及原件重验。实时复用还核当前安装身份。
 
 `preflight-dependencies` 记录本机 macOS 安装中 `/bin/bash`、`/bin/sh`、`/usr/bin/git`、`/usr/bin/uname` 的候选来源、用途、精确路径、节点和字节摘要。验收者须在外置台账核对本机系统安装来源、批准用途和这些精确身份，再固定摘要。有多个硬链接的同一普通可执行节点可以记录。来源待确认时停在依赖预检，路径、属主、链接数和自算摘要仅是观察。执行与实时复用比较已批准的路径、节点和内容，inode、链接数或用途变化须重新独审。历史验证只消费封存证据。项目安装和任务、私有、归档文件仍使用各自的严格链接规则。

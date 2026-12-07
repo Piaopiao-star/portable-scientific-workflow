@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from portable import acceptance, cli, delivery, readiness
-from portable.evidence_origin import OFFLINE, current, offline_io
+from portable import acceptance, cli, delivery, preflight, readiness
+from portable.evidence_origin import CONTROLLER, OFFLINE, current, offline_io
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.judge import public_boundary as boundary
 from portable.judge.local_judge import DockerShell, public_manifest
@@ -64,6 +64,209 @@ def route_fixture():
         return [{"start":observed_clock(stamp+i*.1),"end":observed_clock(stamp+i*.1+.05),
                  "schema":boundary.ROUTE_SCHEMA, "ifconfig":raw,"ifindices":{"en0":4},"netstat":routes} for i in range(2)]
     return samples(.25), samples(4.5)
+
+
+class RouteObservationTests(unittest.TestCase):
+    def kernel(self, case="complete"):
+        sample=route_fixture()[0][0]
+        calls=[]
+        def run(argv,*,stdout,stderr,env,cwd,timeout):
+            self.assertEqual(env,boundary.ROUTE_ENV)
+            self.assertLessEqual(timeout,4)
+            self.assertTrue(cwd.is_dir())
+            step="ifconfig" if argv==boundary.ROUTE_COMMANDS["ifconfig"] else "netstat"
+            calls.append(step)
+            number=len(calls)
+            value=sample[step].encode()
+            if case=="unsupported" and step=="netstat":
+                value+=b"default 192.168.1.1 UGI en0\n"
+            if case=="changed" and step=="ifconfig" and number==3:
+                value=value.replace(b"192.168.1.10",b"192.168.1.20")
+            if case=="malformed" and step=="netstat":
+                value=b"incomplete table\n"
+            if case=="decode" and step=="netstat":
+                value=b"\xff"
+            if case=="timeout" and number==4:
+                stdout.write(b"partial route output\xff")
+                stderr.write(b"partial stderr\n")
+                raise subprocess.TimeoutExpired(argv,timeout)
+            if case=="cancelled" and number==1:
+                stdout.write(b"partial interface output\n")
+                raise KeyboardInterrupt()
+            stdout.write(value)
+            if case=="nonzero" and number==1:
+                stderr.write(b"controlled tool error\n")
+                return subprocess.CompletedProcess(argv,17)
+            return subprocess.CompletedProcess(argv,0)
+        def ifindex():
+            if case=="ifindex_error":
+                raise OSError("offline kernel interface read failure")
+            if case=="ifindex_duplicate":
+                return [(4,"en0"),(5,"en0")]
+            if case=="ifindex_missing":
+                return []
+            return [(4,"en0")]
+        return run,ifindex,calls
+
+    def scope(self):
+        return boundary.route_scope(source={"commit":"offline"},profile={"name":OFFICIAL},
+                                   backend={"method":"offline"},run_id="r1",stage="bootstrap-initial",engine="offline")
+
+    def test_a04_unsupported_and_read_errors_keep_actual_producer_witnesses(self):
+        for case, error_type, phase_result, calls_wanted in (
+                ("unsupported",boundary.UnsupportedTopology,"unsupported_topology",4),
+                ("timeout",Blocked,"evidence_incomplete",4),
+                ("nonzero",Blocked,"evidence_incomplete",1),
+                ("ifindex_error",Blocked,"evidence_incomplete",2),
+                ("ifindex_duplicate",Blocked,"evidence_incomplete",4),
+                ("ifindex_missing",Blocked,"evidence_incomplete",4),
+                ("malformed",Blocked,"evidence_incomplete",4),
+                ("decode",Blocked,"evidence_incomplete",4),
+                ("changed",Blocked,"evidence_incomplete",4),
+                ("cancelled",KeyboardInterrupt,"evidence_incomplete",1)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as scratch, offline_io():
+                root=Path(scratch).resolve()
+                boot=root/"bootstrap"
+                runtime=root/"runtime"
+                runtime.mkdir()
+                approved={"runtime":{"project_source":{"commit":"offline"},"engine":"offline"}}
+                original=root/"dependency.json"
+                write(original,approved)
+                run,ifindex,calls=self.kernel(case)
+                with (patch.object(preflight,"CONTROLLER",OFFLINE),
+                      patch("portable.images.docker_ready",return_value="offline"),
+                      patch.object(preflight,"approved_baseline",return_value=approved),
+                      patch.object(preflight,"canary_task") as canary,
+                      patch("portable.judge.public_boundary.prepare_helper") as helper,
+                      patch("portable.images.fresh_build") as build,
+                      patch.object(boundary.subprocess,"run",side_effect=run),
+                      patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                    with self.assertRaises(error_type) as raised:
+                        preflight.bootstrap(boot,runtime,PROFILES[OFFICIAL],dependency_sha256=sha(original))
+                    if case=="unsupported":
+                        self.assertEqual(str(raised.exception),"Expected one stable physical IPv4 default route")
+                    canary.assert_not_called()
+                    helper.assert_not_called()
+                    build.assert_not_called()
+                observation,=list((boot/"evidence/route-observations").iterdir())
+                row=read(observation/"RESULT.json")
+                self.assertEqual((row["status"],row["execution_origin"]),(phase_result,OFFLINE))
+                self.assertEqual(len(calls),calls_wanted)
+                self.assertEqual(read(observation/"plan.json")["scope"]["stage"],"bootstrap-initial")
+                ledger,=list((boot/"phase-ledger").iterdir())
+                phase=read(ledger)
+                self.assertEqual(phase["status"],"cancelled" if case=="cancelled" else "blocked")
+                self.assertEqual((phase["cleanup"],phase["evidence"],phase["reward"]),("unknown","unknown",None))
+                self.assertFalse((boot/"bootstrap-preflight.json").exists())
+                if case=="timeout":
+                    self.assertEqual((observation/"2-netstat.stdout").read_bytes(),b"partial route output\xff")
+                    self.assertEqual((observation/"2-netstat.stderr").read_bytes(),b"partial stderr\n")
+                    self.assertEqual(row["error"]["type"],"TimeoutExpired")
+                    self.assertEqual(row["steps"]["2-ifindex"],"not_run")
+                if case=="nonzero":
+                    self.assertEqual(read(observation/"1-ifconfig.command.json")["returncode"],17)
+                    self.assertFalse((observation/"1-netstat.stdout").exists())
+                if case=="cancelled":
+                    self.assertEqual((observation/"1-ifconfig.stdout").read_bytes(),b"partial interface output\n")
+                if calls_wanted==4 and case!="timeout":
+                    self.assertTrue((observation/"2-ifindex.value.json").is_file())
+
+    def test_complete_raw_route_replay_rejects_mutation_scope_and_live_promotion(self):
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            scope=self.scope()
+            run,ifindex,calls=self.kernel()
+            with (patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                route=boundary.route_snapshot(root/"observations",scope=scope)
+            folder=root/"observations"/route.observation["snapshot_id"]
+            self.assertEqual((folder/"1-ifconfig.stdout").stat().st_mode & 0o777,0o600)
+            self.assertEqual(calls,["ifconfig","netstat","ifconfig","netstat"])
+            with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
+                replay=boundary.verify_route_observation(folder.parent,route.observation,scope=scope,origin=OFFLINE)
+            self.assertEqual(replay.samples,route.samples)
+            for mismatch in ("source","run_id","stage","attempt"):
+                with self.assertRaisesRegex(Invalid,"another source, caller or snapshot"):
+                    boundary.verify_route_observation(folder.parent,route.observation,
+                                        scope={**scope,mismatch:"other"},origin=OFFLINE)
+            with self.assertRaisesRegex(Invalid,"mixes offline"):
+                boundary.verify_route_observation(folder.parent,route.observation,scope=scope,origin=CONTROLLER)
+            with self.assertRaisesRegex(Invalid,"Invalid route observation identity"):
+                boundary.verify_route_observation(folder.parent,{**route.observation,"snapshot_id":"../escape"},
+                                                  scope=scope,origin=OFFLINE)
+            for name,written in (("2-netstat.stdout",b"altered"),("1-ifconfig.stderr",None)):
+                path=folder/name
+                original=path.read_bytes()
+                if written is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(written)
+                with self.assertRaisesRegex(Invalid,"incomplete or changed"):
+                    boundary.verify_route_observation(folder.parent,route.observation,scope=scope,origin=OFFLINE)
+                path.write_bytes(original)
+
+    def test_public_observation_is_retained_without_temporary_stage_or_cleanup_promotion(self):
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            run,ifindex,_=self.kernel("unsupported")
+            def failing_publish(path,value):
+                if path.name=="RESULT.json":
+                    raise PermissionError("offline publication failure")
+                boundary_output(path,value)
+            boundary_output=boundary.route_json
+            with tempfile.TemporaryDirectory(dir=root) as inner:
+                holder=boundary.PublicBoundary(None,Path(inner),"a"*32,route_evidence=root/"retained",route_binding=self.scope())
+                with (patch.object(boundary.subprocess,"run",side_effect=run),
+                      patch.object(boundary.socket,"if_nameindex",side_effect=ifindex),
+                      patch.object(boundary,"route_json",side_effect=failing_publish)):
+                    with self.assertRaisesRegex(boundary.UnsupportedTopology,"Expected one stable") as raised:
+                        holder.start()
+                self.assertIn("offline publication failure",str(raised.exception.__notes__))
+            captured,=list((root/"retained").iterdir())
+            self.assertEqual(read(captured/"plan.json")["scope"]["stage"],"public-start")
+            self.assertTrue((captured/"2-netstat.stdout").is_file())
+            self.assertFalse((captured/"RESULT.json").exists())
+            self.assertIsNone(holder.owner)
+            (root/"linked").symlink_to(root/"retained",target_is_directory=True)
+            with self.assertRaisesRegex(Invalid,"not a real directory"):
+                boundary.route_snapshot(root/"linked",scope=self.scope())
+
+    def test_bootstrap_success_seals_both_route_decisions_for_archive_replay(self):
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            boot=root/"bootstrap"
+            runtime=root/"runtime"
+            runtime.mkdir()
+            facts={"project_source":{"commit":"offline"},"engine":"offline"}
+            approved={"runtime":facts}
+            original=root/"dependency.json"
+            write(original,approved)
+            run,ifindex,calls=self.kernel()
+            def baselines(_canary,_runtime,destination,**_kwargs):
+                write(destination/"receipt.json",{"execution_origin":OFFLINE,"status":"fixture_only"})
+            with (patch.object(preflight,"CONTROLLER",OFFLINE),
+                  patch("portable.images.docker_ready",return_value="offline"),
+                  patch.object(preflight,"approved_baseline",return_value=approved),
+                  patch.object(preflight,"closure",return_value=facts),
+                  patch.object(preflight,"canary_task",return_value=(root/"synthetic-task",{"task_identity":"offline-marker"})),
+                  patch("portable.judge.public_boundary.prepare_helper",return_value={"image":{"id":"offline-helper"}}),
+                  patch("portable.images.fresh_build",return_value={}),
+                  patch.object(preflight,"probe_views"),
+                  patch("portable.judge.fixture.full_attempt"),
+                  patch("portable.acceptance.baselines",side_effect=baselines),
+                  patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                result=preflight.bootstrap(boot,runtime,PROFILES[OFFICIAL],dependency_sha256=sha(original))
+            self.assertEqual(len(calls),8)
+            record=read(boot/"bootstrap-preflight.json")
+            self.assertEqual(result["manifest_sha256"],sha(boot/"bootstrap-preflight.json"))
+            self.assertEqual(record["execution_origin"],OFFLINE)
+            with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
+                preflight.verify_bootstrap_routes(boot,record,PROFILES[OFFICIAL])
+            inverted=deepcopy(record)
+            inverted["route_observations"]["final"]=record["route_observations"]["initial"]
+            with self.assertRaisesRegex(Invalid,"distinct route observations"):
+                preflight.verify_bootstrap_routes(boot,inverted,PROFILES[OFFICIAL])
 
 
 

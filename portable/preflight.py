@@ -15,6 +15,7 @@ BOOTSTRAP_AGE = 32400
 TARGET_AGE = 32400
 BOOTSTRAP_RUN_LIMIT=3600
 TARGET_RUN_LIMIT=900
+BOOTSTRAP_KIND="real_no_science_bootstrap_v2"
 _CANARY = ContextVar("controller_owned_preflight_canary", default=None)
 _CANARY_MARKER = "portable-engineering-canary-v1"
 STAGING_PHRASE = b"portable preflight marker\n"
@@ -93,14 +94,43 @@ def dependency_record(root,runtime,engine,*,approved):
     return result
 
 
-def route_identity(profile):
+def route_identity(profile, *, evidence, scope):
     if profile.name!=OFFICIAL:
-        return None
-    from .judge.public_boundary import route_snapshot
+        return None,None
+    from .judge.public_boundary import route_snapshot,route_view
 
-    snapshot=route_snapshot()
-    return identity({"protected":sorted(str(row) for row in snapshot.protected),"default":snapshot.default,
-                     "interfaces":snapshot.interfaces,"decisions":snapshot.decisions})
+    snapshot=route_snapshot(evidence,scope=scope)
+    return identity(route_view(snapshot)),snapshot.observation
+
+
+def bootstrap_route_scope(profile,runtime,run_id,stage,*,task_identity=None):
+    from .judge.public_boundary import route_scope
+
+    return route_scope(source=runtime["project_source"],profile=profile.receipt(),backend=backend_contract(profile),
+                       run_id=run_id,stage=stage,engine=runtime["engine"],task_identity=task_identity)
+
+
+def verify_bootstrap_routes(root,row,profile):
+    from .judge.public_boundary import route_view,verify_route_observation
+    from .network_controls import HOST_CLOCK,time_span
+
+    proofs=row["route_observations"]
+    if profile.name!=OFFICIAL:
+        if proofs or row["routes"] is not None:
+            raise Invalid("Legacy bootstrap has unexpected public route evidence")
+        return
+    if (set(proofs)!={"initial","final"}
+            or proofs["initial"]["snapshot_id"]==proofs["final"]["snapshot_id"]):
+        raise Invalid("Bootstrap lacks two distinct route observations")
+    previous=None
+    for name in ("initial","final"):
+        scope=bootstrap_route_scope(profile,row["runtime"],row["run_id"],"bootstrap-"+name,
+                                    task_identity=row["task_identity"] if name=="final" else None)
+        snapshot=verify_route_observation(root/"evidence/route-observations",proofs[name],scope=scope,origin=row["execution_origin"])
+        if (identity(route_view(snapshot))!=row["routes"]
+                or previous is not None and not time_span(previous,snapshot.samples[0]["start"],HOST_CLOCK)):
+            raise Invalid("Bootstrap route identity differs from sealed observations")
+        previous=snapshot.samples[-1]["end"]
 
 
 def _time_valid(start,end,max_age):
@@ -119,7 +149,7 @@ def _fixed_record(root, path, expected):
     return read(root/path)
 
 
-def verify_bootstrap(root,expected,runtime,profile,*,engine=None):
+def verify_bootstrap(root,expected,runtime,profile,*,caller,engine=None):
     from .acceptance import verify_baselines_receipt
     from .images import docker_ready,verified_build
     from .judge.public_boundary import verify_helper
@@ -128,17 +158,20 @@ def verify_bootstrap(root,expected,runtime,profile,*,engine=None):
     row=_fixed_record(root,"bootstrap-preflight.json",expected)
     require_origin(CONTROLLER,row)
     replay_approval(root,row)
-    if row["kind"]!="real_no_science_bootstrap_v1" or row["profile"]!=profile.receipt() or row["backend"]!=backend_contract(profile):
+    if row["kind"]!=BOOTSTRAP_KIND or row["profile"]!=profile.receipt() or row["backend"]!=backend_contract(profile):
         raise Blocked("Bootstrap preflight used another production scope")
     _time_valid(row["started"],row["ended"],BOOTSTRAP_AGE)
     verify(root/"evidence",row["artifacts"])
+    verify_bootstrap_routes(root,row,profile)
     task,seal=check_seal(root/"evidence/canary")
     facts=row["runtime"]
     engine=engine or docker_ready()
     if (seal.get("example")!={"kind":_CANARY_MARKER} or row["task_identity"]!=seal["task_identity"]
-            or facts["project_source"]!=seal["source"] or facts!=closure(runtime,engine)
-            or row["routes"]!=route_identity(profile)):
+            or facts["project_source"]!=seal["source"] or facts!=closure(runtime,engine)):
         raise Blocked("Bootstrap inputs, runtime, Engine or supported routing changed")
+    scope=bootstrap_route_scope(profile,facts,str(caller.absolute()),"bootstrap-recheck",task_identity=seal["task_identity"])
+    if row["routes"]!=route_identity(profile,evidence=runtime/"route-rechecks",scope=scope)[0]:
+        raise Blocked("Bootstrap supported routing changed")
     ev=root/"evidence"
     build=verified_build(task,seal,ev/"build")
     if profile.name==OFFICIAL:
@@ -248,7 +281,7 @@ def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None
     root.mkdir(mode=0o700)
     started=clock()
     run_id=uuid4().hex
-    with phase(root/"phase-ledger","bootstrap-preflight",binding={"run_id":run_id,"profile":profile.receipt()}):
+    with phase(root/"phase-ledger","bootstrap-preflight",binding={"run_id":run_id,"profile":profile.receipt()}) as ledger:
         engine=docker_ready()
         require_clean((runtime/"cleanup-index",))
         approved=approved_baseline(dependency_root,dependency_sha256,runtime,profile,engine)
@@ -256,8 +289,13 @@ def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None
         write(root/"dependency-baseline.json",approved)
         if sha(root/"dependency-baseline.json")!=dependency_sha256:
             raise Invalid("Approved dependency receipt changed while freezing the bootstrap")
-        routes=route_identity(profile)
         ev=root/"evidence"
+        ev.mkdir(mode=0o700)
+        route_evidence=ev/"route-observations"
+        if profile.name==OFFICIAL:
+            ledger["route_observations"]="evidence/route-observations"
+        routes, first=route_identity(profile,evidence=route_evidence,
+                                     scope=bootstrap_route_scope(profile,runtime_facts,run_id,"bootstrap-initial"))
         canary=(ev/"canary").resolve()
         task,seal=canary_task(canary,profile)
         helper=None
@@ -282,20 +320,25 @@ def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None
                          build={**build,"profile":PROFILES[LEGACY].receipt()},codex=component_codex(runtime))
             baselines(canary,runtime,ev/"native",engine_id=engine,run_id=run_id)
         require_clean((ev,runtime/"cleanup-index"))
-        if routes!=route_identity(profile) or runtime_facts!=closure(runtime,engine):
+        current_routes,last=route_identity(profile,evidence=route_evidence,
+                       scope=bootstrap_route_scope(profile,runtime_facts,run_id,"bootstrap-final",task_identity=seal["task_identity"]))
+        if routes!=current_routes or runtime_facts!=closure(runtime,engine):
             raise Blocked("Bootstrap dependencies changed during the canary")
-        record={"kind":"real_no_science_bootstrap_v1","execution_origin":current(),"run_id":run_id,
+        record={"kind":BOOTSTRAP_KIND,"execution_origin":current(),"run_id":run_id,
                 "started":started,"ended":clock(),"profile":profile.receipt(),"backend":backend_contract(profile),
-                "runtime":runtime_facts,"dependency_baseline_sha256":dependency_sha256,"routes":routes,"task_identity":seal["task_identity"],"helper_image":helper,
+                "runtime":runtime_facts,"dependency_baseline_sha256":dependency_sha256,"routes":routes,
+                "route_observations":{"initial":first,"final":last} if first is not None else {},
+                "task_identity":seal["task_identity"],"helper_image":helper,
                 "baseline_sha256":sha(ev/"native/receipt.json"),"artifacts":inventory(ev)}
         _time_valid(record["started"],record["ended"],BOOTSTRAP_RUN_LIMIT)
+        verify_bootstrap_routes(root,record,profile)
         write(root/"bootstrap-preflight.json",record)
     return {"status":"passed","scope":"technical_canary_only","manifest_sha256":sha(root/"bootstrap-preflight.json"),
             "run_id":run_id}
 
 
 def bootstrap_reference(run,root,expected,runtime,profile):
-    record=verify_bootstrap(root,expected,runtime,profile)
+    record=verify_bootstrap(root,expected,runtime,profile,caller=run)
     return {"root":str(real_directory(root)),"sha256":expected,"run_id":record["run_id"]}
 
 
@@ -378,7 +421,7 @@ def require_target(run,runtime,task,seal,run_id):
         raise Blocked("Target preflight is not valid for this run and audited runtime")
     bootstrap_ref=row["bootstrap"]
     if verify_bootstrap(Path(bootstrap_ref["root"]),bootstrap_ref["sha256"],runtime,from_seal(seal),
-                        engine=engine)["run_id"]!=bootstrap_ref["run_id"]:
+                        caller=run,engine=engine)["run_id"]!=bootstrap_ref["run_id"]:
         raise Invalid("Bootstrap preflight owner identity changed")
     build=verified_build(task,seal,run/"build")
     if row["image_id"]!=build["image_id"]:
@@ -415,11 +458,12 @@ def verify_archived_target(run,task,seal,run_id):
     replay_approval(original,bootstrap_row)
     if (bootstrap_row["run_id"]!=basis["run_id"] or bootstrap_row["runtime"]!=row["runtime"]
             or bootstrap_row["profile"]!=profile.receipt() or bootstrap_row["backend"]!=backend_contract(profile)
-            or bootstrap_row["kind"]!="real_no_science_bootstrap_v1"
+            or bootstrap_row["kind"]!=BOOTSTRAP_KIND
             or elapsed(bootstrap_row["ended"],row["started"])>=BOOTSTRAP_AGE):
         raise Invalid("Target used an expired or mismatched independently fixed bootstrap")
     base=original/"evidence"
     verify(base,bootstrap_row["artifacts"])
+    verify_bootstrap_routes(original,bootstrap_row,profile)
     legacy_task,canary=check_seal(base/"canary")
     if (canary["task_identity"]!=bootstrap_row["task_identity"] or canary.get("example")!={"kind":_CANARY_MARKER}
             or canary["source"]!=seal["source"] or row["runtime"]["project_source"]!=seal["source"]):

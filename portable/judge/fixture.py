@@ -152,7 +152,8 @@ def full_attempt(root, fixture_root, commands, *, build, codex, seconds=20, stal
 
 def isolated(root, public, actions, **kwargs):
     root.mkdir()
-    shell = DockerShell(root, root / "submission", public, fixture=True, **kwargs)
+    shell = DockerShell(root, root / "submission", public, fixture=True,
+                        route_evidence=root/"route-observations", **kwargs)
     try:
         return actions(shell)
     finally:

@@ -12,7 +12,7 @@ import time
 from uuid import uuid4
 
 from portable.images import learner_docker_host
-from portable.profiles import from_seal
+from portable.profiles import backend_contract, from_seal
 
 from judge_run import OUTPUT_BYTES, RunError, kill_group, manifest
 from judge_resources import (
@@ -62,7 +62,7 @@ def public_manifest(root):
 
 class DockerShell:
     def __init__(self, stage, output, public, *, fixture=False, memory=MEMORY_BYTES,
-                 submission_limit=SUBMISSION_OUTPUT_BYTES, build):
+                 submission_limit=SUBMISSION_OUTPUT_BYTES, build, route_evidence=None, run_id=None):
         if not fixture and (memory, submission_limit) != (MEMORY_BYTES, SUBMISSION_OUTPUT_BYTES):
             raise RunError("Formal Docker limits are fixed")
         self.profile = from_seal(build)
@@ -99,9 +99,15 @@ class DockerShell:
         self.prefix = [self.docker, "--config", str(self.config), "--host", learner_docker_host()]
         self.public_boundary = None
         if self.profile.docker_network == "bridge":
-            from .public_boundary import PublicBoundary
+            from .public_boundary import PublicBoundary, route_scope
 
-            self.public_boundary = PublicBoundary(self.docker_call, stage, self.token)
+            if route_evidence is None:
+                raise RunError("Public Docker attempt requires a retained route evidence directory")
+            binding=route_scope(source=build["source"],profile=self.profile.receipt(),backend=backend_contract(self.profile),
+                                run_id=run_id,stage=None,engine=self.expected_engine_id,
+                                task_identity=build["task_identity"],attempt=self.token)
+            self.public_boundary = PublicBoundary(self.docker_call, stage, self.token,
+                                                  route_evidence=route_evidence,route_binding=binding)
 
     def command(self, *args):
         cmd = [*self.prefix, *args]
@@ -192,8 +198,11 @@ class DockerShell:
                             ("bind", str(self.scratch), "/work", True)} | extra_mounts:
                 raise RunError("Unexpected Docker mounts")
             return self
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                primary.add_note(f"Docker cleanup separately failed: {cleanup_error}")
             raise
 
     def inspected(self):
@@ -232,7 +241,12 @@ class DockerShell:
             raise RunError("Could not verify attempt container removal")
 
     def __exit__(self, *exc):
-        self.close()
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            if exc[1] is None:
+                raise
+            exc[1].add_note(f"Docker cleanup separately failed: {cleanup_error}")
 
     def exec_argv(self, *args, stdin=False):
         return ["exec", *(["-i"] if stdin else []), "--user", "1000:1000", self.cid,
@@ -385,9 +399,7 @@ class DockerShell:
                                 timed_out = True
                                 break
                             if self.public_boundary is not None and attempt and now >= next_route_read:
-                                from .public_boundary import route_snapshot
-
-                                if route_snapshot(attempt) != self.public_boundary.routes:
+                                if self.public_boundary.observe_routes("public-tool-poll",attempt) != self.public_boundary.routes:
                                     raise ResourceSetupError("Mac route table changed during public learner execution")
                                 next_route_read = time.monotonic() + 1
                             pause = (min(left, max(0.001, next_route_read - now))

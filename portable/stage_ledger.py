@@ -357,6 +357,8 @@ def phase(root, name, *, binding, remaining=()):
     except BaseException as error:
         primary=error
         record.update(failure(error),reason=str(error)[:500])
+        if getattr(error,"__notes__",None):
+            record["secondary_errors"]=[note[:500] for note in error.__notes__]
         raise_operation(error)
     else:
         if record["status"]=="running":
