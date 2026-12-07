@@ -114,6 +114,7 @@ tasks/life-sciences/biology/spatial-domain/tests/requirements.txt
 tasks/life-sciences/biology/spatial-domain/tests/test.sh
 tasks/life-sciences/biology/spatial-domain/tests/test_outputs.py
 tasks/life-sciences/biology/spatial-domain/tests/verify.py
+tests/owned_process_fixture.py
 tests/test_official.py
 tests/test_repair_13c.py
 tests/test_repair_748.py

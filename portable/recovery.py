@@ -8,7 +8,7 @@ import struct
 import subprocess
 import sys
 
-from .evidence_origin import OFFLINE, current, require_origin
+from .evidence_origin import current, require_origin
 from .integrity import Blocked, Invalid, identity, parse, read, write
 
 PS = "/bin/ps"
@@ -411,27 +411,3 @@ def verify_recovery(root,attempt,original,owned,cleanup):
         replay.accept_engine_observation(args,item["observed"])
     if removals!=[(row["kind"],row["id"]) for row in cleanup["removed"]]:
         raise Invalid("Archived removal claims differ from qualified recovery actions")
-
-
-class LocalFixtureRecovery:
-    """Anonymous offline exercise of the process-group code on the build host."""
-    def __init__(self):
-        if current()!=OFFLINE or not sys.platform.startswith("linux"):
-            raise Blocked("Missing preapproved native recovery scope")
-        self.owner=None
-        self.scope=None
-
-    def pid(self,pid):
-        from .stage_ledger import process_identity
-
-        return process_identity(pid)
-
-    def bind_owner(self,owner):
-        if self.owner is not None or owner["ppid"]!=os.getpid():
-            raise Invalid("Offline fixture process was not created by this controller")
-        self.owner=owner
-
-    def members(self,owner):
-        if owner!=self.owner:
-            raise Invalid("Offline fixture cannot enumerate another owner")
-        return subprocess.check_output([PS,"-axo","pid=,pgid=,stat="],text=True,timeout=3,env={})

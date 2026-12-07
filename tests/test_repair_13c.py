@@ -2,7 +2,6 @@
 import contextlib
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +11,7 @@ from portable import acceptance, cli, delivery, preflight, risk_review, stage_le
 from portable.evidence_origin import OFFLINE, offline_io
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.profiles import OFFICIAL, PROFILES
+from owned_process_fixture import OwnedProcessFixture
 from test_repair_748 import fixture_run
 from test_repair_e48 import synthetic_engine_observation
 
@@ -109,18 +109,36 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(launcher.call_count,1)
 
     def test_public_launcher_drains_owned_local_group_and_refuses_unclean_followup(self):
-        with tempfile.TemporaryDirectory() as stage, offline_io():
+        with tempfile.TemporaryDirectory() as stage:
             root=Path(stage).resolve()
-            stem=[sys.executable,"-I","-B","-c"]
-            stage_ledger.run_owned([*stem,"print('complete')"],cwd=root,env={},timeout=8,
-                                   output=root/"ok.log",receipt=root/"ok-owned.json")
-            self.assertEqual(read(root/"ok-owned.json")["exit"],0)
-            script="import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(15)'])"
-            with self.assertRaisesRegex(Invalid,"left an owned process group"):
-                stage_ledger.run_owned([*stem,script],cwd=root,env={},timeout=8,
-                                       output=root/"child.log",receipt=root/"child-owned.json")
+            clean=OwnedProcessFixture(root,"print('complete')",8)
+            normal={"cwd":root,"env":{},"timeout":8,"output":root/"ok.log","receipt":root/"ok-owned.json"}
+            with self.assertRaisesRegex(Blocked,"preapproved"):
+                stage_ledger.run_owned(clean.argv,**normal)
+            with self.assertRaisesRegex(Blocked,"cannot authorize a live launch"):
+                stage_ledger.run_owned(clean.argv,**normal,recovery=clean)
+            self.assertFalse(normal["output"].exists())
+            with offline_io():
+                with self.assertRaisesRegex(Blocked,"preapproved"):
+                    stage_ledger.run_owned(clean.argv,**normal)
+                stage_ledger.run_owned(clean.argv,**normal,recovery=clean)
+                with self.assertRaisesRegex(Blocked,"unused"):
+                    stage_ledger.run_owned(clean.argv,**normal,recovery=clean)
+                script=("import subprocess,sys; "
+                        "subprocess.Popen([sys.executable,'-I','-B','-c','import time; time.sleep(15)'])")
+                orphan=OwnedProcessFixture(root,script,8)
+                with self.assertRaisesRegex(Invalid,"left an owned process group"):
+                    stage_ledger.run_owned(orphan.argv,cwd=root,env={},timeout=8,
+                                           output=root/"child.log",receipt=root/"child-owned.json",recovery=orphan)
+            done=read(normal["receipt"])
+            self.assertEqual(done["exit"],0)
+            self.assertEqual(done["owner"],clean.owner)
+            self.assertTrue(done["cleanup"]["confirmed"])
+            self.assertEqual(done["execution_origin"],OFFLINE)
+            self.assertIsNone(done["recovery_scope_sha256"])
             raw=read(root/"child-owned.json")
             self.assertEqual(raw["exit"],0)
+            self.assertTrue(raw["cleanup"]["confirmed"])
             self.assertTrue(raw["cleanup"]["initial_members"])
             self.assertEqual(raw["cleanup"]["remaining"],[])
             registry=root/"cleanup-index"

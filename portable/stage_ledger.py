@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 
-from .evidence_origin import current
+from .evidence_origin import OFFLINE, current
 from .integrity import Blocked, Invalid, identity, read, sha, write
 
 DOMAIN = "controller-host-utc-monotonic-v1"
@@ -209,8 +209,11 @@ def warden_launch(program, scratch, argv):
 
 def run_owned(argv, *, cwd, env, timeout, output, receipt, owner_scratch=None, recovery=None):
     if recovery is None:
-        from .recovery import LocalFixtureRecovery
-        recovery=LocalFixtureRecovery()
+        raise Blocked("Missing preapproved native recovery scope")
+    if recovery.scope is None:
+        if current()!=OFFLINE:
+            raise Blocked("Offline process fixture cannot authorize a live launch")
+        recovery.authorize(argv,cwd,env,timeout,output,receipt,owner_scratch)
     elif (recovery.scope["directory"]!=str(receipt.parent) or
           owner_scratch!=receipt.parent/".owner-launch"):
         raise Blocked("Native owner cannot use recovery from another attempt")

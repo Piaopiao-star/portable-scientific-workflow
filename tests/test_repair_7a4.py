@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -19,6 +18,7 @@ from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.native_build import shim_source
 from portable.profiles import OFFICIAL, PROFILES
 from portable.runtime_binding import harbor_launch
+from owned_process_fixture import OwnedProcessFixture
 
 
 def coherent_invocation(root):
@@ -302,21 +302,34 @@ class NativeFinalization(unittest.TestCase):
 class OwnedTimeout(unittest.TestCase):
     def test_timeout_drains_owned_worker_but_rejects_reused_start_authority(self):
         with tempfile.TemporaryDirectory() as directory, offline_io():
-            root=Path(directory)
+            root=Path(directory).resolve()
             receipt=root/"timeout-owned.json"
-            child=[sys.executable,"-I","-B","-c","import time; time.sleep(20)"]
-            with self.assertRaises(subprocess.TimeoutExpired):
-                stage_ledger.run_owned(child,cwd=root,env={},timeout=2,
-                                       output=root/"timeout.log",receipt=receipt)
+            fixture=OwnedProcessFixture(root,"import time; time.sleep(20)",2)
+            drain=stage_ledger.drain
+            def reject_stale_then_drain(process,owner,*,recovery):
+                altered={**owner,"start":[*owner["start"][:-1],owner["start"][-1]+1]}
+                with (patch.object(recovery,"pid",return_value=altered),
+                      patch.object(recovery,"members",wraps=recovery.members) as scan):
+                    self.assertIsNone(stage_ledger.owned_members(owner,recovery))
+                    scan.assert_not_called()
+                return drain(process,owner,recovery=recovery)
+
+            with (patch.object(stage_ledger,"drain",side_effect=reject_stale_then_drain),
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                stage_ledger.run_owned(fixture.argv,cwd=root,env={},timeout=2,
+                                       output=root/"timeout.log",receipt=receipt,recovery=fixture)
             record=read(receipt)
             self.assertEqual(record["error_type"],"TimeoutExpired")
             self.assertTrue(record["cleanup"]["confirmed"])
             self.assertEqual(record["owner"]["session"],record["owner"]["pid"])
             self.assertEqual(record["worker"]["ppid"],record["owner"]["pid"])
             self.assertNotEqual(record["exit"],0)
-            original=stage_ledger.process_identity(os.getpid())
+            original=record["owner"]
             altered={**original,"start":[*original["start"][:-1],original["start"][-1]+1]}
-            self.assertIsNone(stage_ledger.owned_members(altered))
+            self.assertIsNone(stage_ledger.owned_members(altered,fixture))
+            self.assertIsNone(stage_ledger.owned_members(original))
+            self.assertEqual(record["execution_origin"],OFFLINE)
+            self.assertIsNone(record["recovery_scope_sha256"])
 
 
 class PublicBootstrapIntegration(unittest.TestCase):
