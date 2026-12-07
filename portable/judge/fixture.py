@@ -273,7 +273,7 @@ def main():
     target = args.evidence.resolve()
     target.mkdir(mode=0o700)
     rows = {}
-    listener = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    listener = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(120)"])
     try:
         with tempfile.TemporaryDirectory(dir=target, prefix="test-public-") as tmp:
             root = Path(tmp)

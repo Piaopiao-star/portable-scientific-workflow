@@ -12,7 +12,7 @@ set -e
 export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 ./scripts/check --suite source --evidence evidence-local/source
 mkdir -p .private
-(umask 077 && .runtime/venv/bin/python -c 'import secrets; print(secrets.token_hex(16))' > .private/repro-seed.hex)
+(umask 077 && .runtime/venv/bin/python -I -B -c 'import secrets; print(secrets.token_hex(16))' > .private/repro-seed.hex)
 r() { ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro "$@"; }
 ./scripts/workflow preflight-dependencies --run runs/dependency-baseline --profile official-tbs-62f1ce92 > evidence-local/preflight-dependencies.stdout
 # 验收者在 canary 启动前核依赖来源并在 run 外固定依赖批准摘要
@@ -22,11 +22,11 @@ r() { ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce
 : "${BOOTSTRAP_SHA256:?需要独立固定的 bootstrap preflight 摘要}"
 r --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro-second-prepare --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
-.runtime/venv/bin/python -c 'import json; from pathlib import Path; a,b=[json.loads(Path(f"runs/{n}/frozen/seal.json").read_text()) for n in ("repro","repro-second-prepare")]; assert all(a[k]==b[k] for k in ("task","private","hashes","data"))'
+.runtime/venv/bin/python -I -B -c 'import json; from pathlib import Path; a,b=[json.loads(Path(f"runs/{n}/frozen/seal.json").read_text()) for n in ("repro","repro-second-prepare")]; assert all(a[k]==b[k] for k in ("task","private","hashes","data"))'
 ./scripts/workflow export-task --run runs/repro --output runs/repro-export
 official_exit=0
 r --phase official > evidence-local/official.stdout || official_exit=$?
-test "$official_exit" -eq 1 && .runtime/venv/bin/python -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/official.stdout || exit 1
+test "$official_exit" -eq 1 && .runtime/venv/bin/python -I -B -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/official.stdout || exit 1
 r --phase helper
 r --phase build
 r --phase target-preflight --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
@@ -38,7 +38,7 @@ r --phase frozen-output-ingest
 r --phase comparator
 r --phase comparator-ingest
 ./scripts/workflow archive --run runs/repro --delivery-root runs/repro-delivery > evidence-local/archive.stdout
-official_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/official.stdout)
+official_sha=$(.runtime/venv/bin/python -I -B -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/official.stdout)
 : "${A_ARCHIVE_SHA256:?从独立交付记录取 A 的归档 manifest SHA256}"
 archive_sha=$A_ARCHIVE_SHA256
 ./scripts/workflow verify-archive --archive-root runs/repro-delivery --expected-manifest-sha256 "$archive_sha"
@@ -77,7 +77,7 @@ w() { phase=$1; shift; ./scripts/workflow "$phase" --run runs/engineering-B "$@"
 w engineering-import-prepared --prepared-run runs/repro-second-prepare --prepare-receipt-sha256 "$B_PREPARE_SHA256" --prepared-seal-sha256 "$B_SEAL_SHA256"
 b_official_exit=0
 w validate-official > evidence-local/engineering-B-official.stdout || b_official_exit=$?
-test "$b_official_exit" -eq 1 && .runtime/venv/bin/python -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/engineering-B-official.stdout || exit 1
+test "$b_official_exit" -eq 1 && .runtime/venv/bin/python -I -B -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/engineering-B-official.stdout || exit 1
 w prepare-helper --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 w build
 w target-preflight --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
@@ -88,7 +88,7 @@ w oracle-output-ingest
 w archive --delivery-root runs/engineering-B-delivery > evidence-local/engineering-B-archive.stdout
 : "${B_ARCHIVE_SHA256:?从独立交付记录取 B 的归档 manifest SHA256}"
 ./scripts/workflow verify-archive --archive-root runs/engineering-B-delivery --expected-manifest-sha256 "$B_ARCHIVE_SHA256"
-b_official_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/engineering-B-official.stdout)
+b_official_sha=$(.runtime/venv/bin/python -I -B -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/engineering-B-official.stdout)
 for candidate in dist/candidate-workflow-first dist/candidate-workflow-second; do
   ./scripts/package-release --version v0.2.0 --output "$candidate" --evidence-root evidence-local --repro-run-root runs/engineering-B --official-receipt-sha256 "$b_official_sha" --delivery-archive-root runs/engineering-B-delivery --delivery-manifest-sha256 "$B_ARCHIVE_SHA256"
 done
@@ -108,6 +108,8 @@ done
 `bootstrap` 对 pip download、install 和 check 显式使用所选 runtime 内的 `pip-cache` 和该次创建的临时目录。它禁用 pip 版本检查与外部 pip 配置，保留固定索引、wheel 哈希与无索引安装约束。新 runtime 建立自己的缓存，复用同一 runtime 时仍重验 wheel 哈希。安装回执记录实际 argv 和 pip 输出中可识别的下载与缓存命中，宿主机完整写入集合未观测。
 
 wheel 安装时由锁定 Python 脚本生成的 `venv/bin/__pycache__` 按实际文件封存。绑定会核验 wheel 原件、pip shebang 变换、脚本和缓存模式及完整字节码。正式启动前按同一规则重验，无法绑定来源、路径、类型或内容时停止相应阶段。
+
+安装封存后，入口及上文使用该解释器的独立 Python 命令显式传入 `-B`。隔离启动的 Python 会忽略环境中的 `PYTHONDONTWRITEBYTECODE`，子进程也需要自己的 `-B`。依赖预检发现封存树增删或改写时停止。保留失败原件，在全新运行根复验。
 
 例如可以为整组命令指定同一个含空格的运行时根。
 

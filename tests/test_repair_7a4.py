@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -383,7 +384,7 @@ class PublicBootstrapIntegration(unittest.TestCase):
             return report
 
         seen_sentinels=set()
-        for remove_input in (False,True):
+        for remove_input, wrong_tmp in ((False,False),(True,False),(False,True)):
             with tempfile.TemporaryDirectory() as tmp, offline_io():
                 root=Path(tmp).resolve()
                 boot=root/"bootstrap"
@@ -395,7 +396,14 @@ class PublicBootstrapIntegration(unittest.TestCase):
                        "runtime":{"fixture":"offline-engine-only"}}
                 write(dep/"dependency-baseline.json",claim)
                 stages=[]
+                tmp_probes=[]
                 context={}
+                check_output=subprocess.check_output
+                def observe_tmp_probe(argv,**kwargs):
+                    output=check_output(argv,**kwargs)
+                    if isinstance(argv,list) and argv[0]==sys.executable and "tempfile.gettempdir()" in argv[-1]:
+                        tmp_probes.append((argv,output.strip()))
+                    return output
                 @contextlib.contextmanager
                 def observer(job,observation,env,*,subject,task,recovery=None):
                     self.assertEqual(subject["execution_origin"],OFFLINE)
@@ -452,7 +460,8 @@ class PublicBootstrapIntegration(unittest.TestCase):
                     substitute("portable.acceptance.harbor_cli",return_value=Path("/offline/harbor"))
                     substitute("portable.acceptance.task_receipt",return_value={"name":"fixture","checksum":"1"*64})
                     substitute("portable.acceptance.command",side_effect=lambda _,__,p,**_opts:p.write_text("[]"))
-                    substitute("portable.acceptance.harbor_env",side_effect=lambda tmp:{"TMPDIR":str(tmp)})
+                    substitute("portable.acceptance.harbor_env",side_effect=lambda tmp:{"TMPDIR":str(root if wrong_tmp else tmp)})
+                    substitute("portable.acceptance.subprocess.check_output",side_effect=observe_tmp_probe)
                     substitute("portable.acceptance.install_shim",side_effect=lambda p,e,a:e)
                     substitute("portable.acceptance.observe",side_effect=observer)
                     substitute("portable.acceptance.run_owned",side_effect=launch)
@@ -462,16 +471,48 @@ class PublicBootstrapIntegration(unittest.TestCase):
                         with self.assertRaises(FileNotFoundError):
                             cli.run_cli("workflow",argv)
                         self.assertEqual(stages,[])
+                        self.assertEqual(tmp_probes,[])
+                        self.assertFalse((boot/"bootstrap-preflight.json").exists())
+                        continue
+                    if wrong_tmp:
+                        with self.assertRaisesRegex(Invalid,"did not resolve the attempt-local TMPDIR"):
+                            cli.run_cli("workflow",argv)
+                        self.assertEqual(stages,[])
+                        self.assertEqual(len(tmp_probes),1)
+                        self.assertEqual(tmp_probes[0][0][1:4],["-I","-B","-c"])
+                        self.assertEqual(Path(tmp_probes[0][1]),root)
                         self.assertFalse((boot/"bootstrap-preflight.json").exists())
                         continue
                     outcome=cli.run_cli("workflow",argv)
                 self.assertEqual(stages,["oracle","nop"])
+                self.assertEqual(len(tmp_probes),2)
+                for probe, tmp_result in tmp_probes:
+                    self.assertEqual(probe[1:4],["-I","-B","-c"])
+                    self.assertTrue(Path(tmp_result).is_relative_to(baseline))
                 self.assertEqual(outcome["status"],"passed")
                 self.assertEqual(read(boot/"bootstrap-preflight.json")["execution_origin"],OFFLINE)
                 for agent in stages:
                     self.assertEqual(read(baseline/(agent+"-command-result.json"))["execution_origin"],OFFLINE)
                 with self.assertRaisesRegex(Invalid,"mixes offline"):
                     preflight.verify_bootstrap(boot,outcome["manifest_sha256"],runtime,PROFILES[OFFICIAL])
+
+    def test_published_prepare_comparison_uses_read_only_python(self):
+        from portable.release import MAC_VALIDATION
+
+        argv, = [row for row in MAC_VALIDATION if row[0]==".runtime/venv/bin/python"]
+        self.assertEqual(argv[1:4],["-I","-B","-c"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            seal={"task":"anonymous","private":{},"hashes":{},"data":{}}
+            first=root/"runs/repro/frozen/seal.json"
+            second=root/"runs/repro-second-prepare/frozen/seal.json"
+            write(first,seal)
+            write(second,seal)
+            def compare():
+                return subprocess.run([sys.executable,*argv[1:]],cwd=root,capture_output=True,text=True,timeout=10)
+            self.assertEqual(compare().returncode,0)
+            write(second,{**seal,"data":{"unmatched":True}})
+            self.assertIn("AssertionError",compare().stderr)
 
 
 class PublicRecoveryProtocol(unittest.TestCase):

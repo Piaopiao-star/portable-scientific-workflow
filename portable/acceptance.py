@@ -384,7 +384,8 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
             write(registry,{"confirmed":False,"owner":attempt_subject["run_id"],"stage":name,"started":started_clock})
         observer_env=harbor_env(tmp)
         env=install_shim(observation,observer_env,attempt_subject)
-        resolved=subprocess.check_output([sys.executable,"-I","-c","import tempfile; print(tempfile.gettempdir())"],
+        # Isolated Python ignores PYTHONDONTWRITEBYTECODE. Keep the sealed stdlib unchanged.
+        resolved=subprocess.check_output([sys.executable,"-I","-B","-c","import tempfile; print(tempfile.gettempdir())"],
                                          text=True,env=observer_env).strip()
         if Path(resolved)!=tmp or Path(resolved).resolve()!=tmp.resolve():
             raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")

@@ -35,7 +35,7 @@ MAC_VALIDATION = [
     [*MAC_REPRO,"prepare-inputs","--seed-file","<LOCAL_SEED_FILE>",*MAC_BOOTSTRAP_ANCHOR],
     ["./scripts/reproduce", "--example", "spatial-domain", "--profile", OFFICIAL_PROFILE, "--run-root",
      "runs/repro-second-prepare", *MAC_RUNTIME, "--phase", "prepare-inputs", "--seed-file", "<LOCAL_SEED_FILE>",*MAC_BOOTSTRAP_ANCHOR],
-    [".runtime/venv/bin/python", "-c",
+    [".runtime/venv/bin/python", "-I", "-B", "-c",
      'import json; from pathlib import Path; a,b=[json.loads(Path(f"runs/{n}/frozen/seal.json").read_text()) for n in ("repro","repro-second-prepare")]; assert all(a[k]==b[k] for k in ("task","private","hashes","data"))'],
     ["./scripts/workflow", "export-task", "--run", "runs/repro", "--output", "runs/repro-export", *MAC_RUNTIME],
     [*MAC_REPRO, "official"],
