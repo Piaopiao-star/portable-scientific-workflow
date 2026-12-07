@@ -1,5 +1,5 @@
 """Offline production-consumer regressions. No Docker, network, model or scientific workloads."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from portable import acceptance, cli, delivery, preflight, readiness
 from portable.evidence_origin import CONTROLLER, OFFLINE, current, offline_io
-from portable.integrity import Blocked, Invalid, identity, read, sha, write
+from portable.integrity import Blocked, Invalid, identity, inventory, read, sha, write
 from portable.judge import public_boundary as boundary
 from portable.judge.local_judge import DockerShell, public_manifest
 from portable.judge.public_fixture import verify_public_fixture
@@ -292,8 +292,7 @@ class RouteObservationTests(unittest.TestCase):
             boundary.parse_route_samples([{**row,"netstat":row["netstat"]+"default 192.168.1.1 UGI en0\n"} for row in rows])
 
     def test_tool_route_history_preserves_bytes_and_replays_with_constant_archive_members(self):
-        import base64
-        import gzip
+        from portable.judge import route_history
 
         with tempfile.TemporaryDirectory() as scratch, offline_io():
             root=Path(scratch).resolve()
@@ -315,11 +314,12 @@ class RouteObservationTests(unittest.TestCase):
             self.assertEqual({k:summary[k] for k in ("sha256","count","bytes")},
                              {"sha256":sha(path),"count":2,"bytes":path.stat().st_size})
             self.assertFalse((evidence/one.observation["snapshot_id"]).exists())
-            with gzip.open(path,"rb") as stream:
-                first=json.loads(next(stream).split(b"\t",1)[1])
-            self.assertEqual(first["reference"],one.observation)
-            self.assertEqual(base64.b64decode(first["files"]["1-ifconfig.stdout"]),
-                             route_fixture()[0][0]["ifconfig"].encode())
+            with path.open("rb") as stream, tempfile.TemporaryFile() as restored:
+                _,stored,snapshot,result,body,_,sizes=next(route_history.frames(stream,summary["bytes"],delivery.CAP))
+                self.assertEqual({"snapshot_id":snapshot.hex(),"sha256":result.hex()},one.observation)
+                _,locations=route_history.restore(route_history.names(),sizes,stream,stored,restored,body)
+                self.assertEqual(route_history.read_control(restored,*locations["1-ifconfig.stdout"]),
+                                 route_fixture()[0][0]["ifconfig"].encode())
             with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
                 boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
             with self.assertRaisesRegex(Invalid,"count"):
@@ -342,16 +342,116 @@ class RouteObservationTests(unittest.TestCase):
             path.write_bytes(original[:-1])
             with self.assertRaisesRegex(Invalid,"bytes differ"):
                 boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
-            decoded=gzip.decompress(original)
-            first,*rest=decoded.splitlines(keepends=True)
-            header,body=first.split(b"\t",1)
-            bad=json.loads(header)
-            bad["offset"]=1
-            reversed_frame=gzip.compress(json.dumps(bad).encode()+b"\t"+body+b"".join(rest))
+            format=route_history.header_format()
+            bad=list(format.unpack_from(original))
+            bad[2]=1
+            reversed_frame=format.pack(*bad)+original[format.size:]
             path.write_bytes(reversed_frame)
             with self.assertRaisesRegex(Invalid,"frame sequence, offset or digest"):
                 boundary.verify_route_history(evidence,{**summary,"sha256":sha(path),"bytes":len(reversed_frame)},
                                               scope,OFFLINE,initial)
+
+    def test_route_budget_checks_outer_and_inner_bytes_before_decoding(self):
+        import gzip
+        from portable.judge import route_history
+
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            evidence=root/"observations"
+            scope=self.scope()
+            holder=boundary.PublicBoundary(None,root,"a"*32,route_evidence=evidence,route_binding=scope)
+            run,ifindex,_=self.kernel()
+            attempt=SimpleNamespace(remaining=lambda reason: 4)
+            with (patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                initial=holder.observe_routes("public-start")
+                holder.observe_routes("public-recheck",attempt)
+            path=evidence/boundary.ROUTE_HISTORY_NAME
+            summary=holder.route_history.receipt()
+            actual=path.read_bytes()
+            bill=delivery.delivery_bytes(root,inventory(root),cap=delivery.CAP)
+            physical=sum(r.get("bytes",0) for r in inventory(root).values())
+            self.assertLess(physical,bill)
+            with patch.object(delivery,"CAP",bill):
+                self.assertTrue(delivery.manifest_inventory(root))
+            with patch.object(delivery,"CAP",bill-1):
+                with self.assertRaisesRegex(Invalid,"delivery byte budget"):
+                    delivery.manifest_inventory(root)
+                # The next observation is preserved when even the header
+                # cannot fit, with the previously synced prefix untouched.
+                with (patch.object(boundary.subprocess,"run",side_effect=run),
+                      patch.object(boundary.socket,"if_nameindex",side_effect=ifindex),
+                      self.assertRaisesRegex(Blocked,"delivery byte budget")):
+                    holder.observe_routes("public-tool-poll",attempt)
+            self.assertEqual(holder.route_history.receipt(),summary)
+            self.assertEqual(path.read_bytes(),actual)
+            with patch.object(route_history.zlib,"decompressobj",side_effect=AssertionError("early inflation")):
+                with self.assertRaisesRegex(Invalid,"byte budget"):
+                    boundary.verify_route_history(evidence,{**summary,"committed_raw_bytes":delivery.CAP+1},
+                                                  scope,OFFLINE,initial)
+                with patch.object(delivery,"CAP",summary["committed_raw_bytes"]-1):
+                    with self.assertRaisesRegex(Invalid,"byte budget"):
+                        boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
+            with patch.object(delivery,"CAP",summary["committed_raw_bytes"]):
+                boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
+            format=route_history.header_format()
+            fields=list(format.unpack_from(actual))
+            good_body=gzip.decompress(actual[format.size:])
+            for payload,expected in (
+                (gzip.compress(good_body+b"X"*route_history.CHUNK*3),"exceeds the declared bytes"),
+                (actual[format.size:]+gzip.compress(b""),"trailing bytes"),
+                (actual[format.size:-1],"Truncated route history"),
+                (actual[format.size:]+b"uncommitted","trailing bytes"),
+            ):
+                with self.subTest(expected=expected):
+                    fields[3]=len(payload)
+                    path.write_bytes(format.pack(*fields)+payload)
+                    altered={**summary,"bytes":path.stat().st_size,"sha256":sha(path)}
+                    with self.assertRaisesRegex(Invalid,expected):
+                        boundary.verify_route_history(evidence,altered,scope,OFFLINE,initial)
+            path.write_bytes(b"A"*(format.size*2))
+            with self.assertRaisesRegex(Invalid,"frame sequence"):
+                boundary.verify_route_history(evidence,{**summary,"bytes":path.stat().st_size,"sha256":sha(path)},
+                                              scope,OFFLINE,initial)
+
+    def test_route_history_failed_commit_preserves_raw_and_committed_prefix(self):
+        from portable.judge import route_history
+
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
+            root=Path(scratch).resolve()
+            evidence=root/"observations"
+            scope=self.scope()
+            holder=boundary.PublicBoundary(None,root,"a"*32,route_evidence=evidence,route_binding=scope)
+            run,ifindex,_=self.kernel()
+            attempt=SimpleNamespace(remaining=lambda reason: 4)
+            with (patch.object(boundary.subprocess,"run",side_effect=run),
+                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
+                initial=holder.observe_routes("public-start")
+                holder.observe_routes("public-recheck",attempt)
+                pending=boundary.route_snapshot(evidence,scope={**scope,"stage":"public-tool-poll"})
+            path=evidence/boundary.ROUTE_HISTORY_NAME
+            summary=holder.route_history.receipt()
+            original=path.read_bytes()
+            raw=inventory(evidence/pending.observation["snapshot_id"])
+            for error in (KeyboardInterrupt(),OSError("fsync control")):
+                with self.subTest(error=type(error).__name__):
+                    with (patch.object(route_history.os,"fsync",side_effect=error),
+                          self.assertRaises(type(error)) as caught):
+                        holder.route_history.append(pending.observation)
+                    self.assertIs(caught.exception,error)
+                    self.assertEqual(holder.route_history.receipt(),summary)
+                    self.assertEqual(path.read_bytes(),original)
+                    self.assertEqual(inventory(evidence/pending.observation["snapshot_id"]),raw)
+            def stop_after_header(reason):
+                if reason=="route_evidence_commit":
+                    raise KeyboardInterrupt("partial frame")
+
+            with self.assertRaisesRegex(KeyboardInterrupt,"partial frame"):
+                holder.route_history.append(pending.observation,remaining=stop_after_header)
+            self.assertEqual(holder.route_history.receipt(),summary)
+            self.assertEqual(path.read_bytes(),original)
+            self.assertEqual(inventory(evidence/pending.observation["snapshot_id"]),raw)
+            boundary.verify_route_history(evidence,summary,scope,OFFLINE,initial)
 
     def test_bootstrap_reuse_binds_distinct_new_samples_to_caller_and_archive(self):
         with tempfile.TemporaryDirectory() as scratch, offline_io():
@@ -359,13 +459,14 @@ class RouteObservationTests(unittest.TestCase):
             boot=root/"original"
             (boot/"evidence").mkdir(parents=True)
             write(boot/"dependency-baseline.json",{"execution_origin":OFFLINE})
-            run=root/"caller"
-            run.mkdir()
+            run,seal=fixture_run(root,name="caller-run")
+            task=run/"frozen/task"
+            from portable.cli import run_phase,save_stage_originals
+            from portable.workflow import check_seal
             runtime=root/"runtime"
             runtime.mkdir()
             profile=PROFILES[OFFICIAL]
-            facts={"project_source":{"commit":"offline"},"engine":"offline","system_programs":{}}
-            seal={"profile":profile.receipt(),"source":facts["project_source"],"task_identity":"caller-task"}
+            facts={"project_source":seal["source"],"engine":"offline","system_programs":{}}
             canary={**seal,"example":{"kind":preflight._CANARY_MARKER},"task_identity":"marker"}
             write(boot/"bootstrap-preflight.json",{
                 "kind":preflight.BOOTSTRAP_KIND,"execution_origin":OFFLINE,"profile":profile.receipt(),
@@ -378,27 +479,83 @@ class RouteObservationTests(unittest.TestCase):
                   patch.object(preflight,"replay_approval"),patch.object(preflight,"verify_bootstrap_routes"),
                   patch.object(preflight,"closure",return_value=facts),patch.object(preflight,"verify_loaded_materials"),
                   patch.object(preflight,"verify_target_probes"),patch("portable.images.docker_ready",return_value="offline"),
-                  patch("portable.workflow.check_seal",return_value=(root,canary)),
+                  patch("portable.workflow.check_seal",side_effect=lambda path: (root,canary) if path.name=="canary" else check_seal(path)),
                   patch("portable.images.verified_build",return_value={"docker_engine_id":"offline","image_id":"fixture-image"}),
                   patch("portable.judge.public_boundary.verify_helper",return_value={"image":{"id":"offline"}}),
                   patch("portable.acceptance.verify_baselines_receipt"),
                   patch.object(boundary.subprocess,"run",side_effect=consume),
                   patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
-                write(run/"state.json",{})
+                write(run/"state.json",{"state":"task_frozen","id":"caller-run","task_identity":seal["task_identity"],
+                                        "execution_origin":OFFLINE})
                 write(run/"build/receipt.json",{"execution_origin":OFFLINE})
                 with patch("portable.live.require_official"),patch.object(preflight,"probe_views"):
-                    targeted=preflight.target(run,runtime,root,seal,"caller-run",boot,digest)
+                    targeted=preflight.target(run,runtime,task,seal,"caller-run",boot,digest)
                 first=targeted["bootstrap"]
-                self.assertEqual(preflight.verify_archived_target(run,root,seal,"caller-run")["bootstrap"],first)
+                self.assertEqual(preflight.verify_archived_target(run,task,seal,"caller-run")["bootstrap"],first)
                 second=preflight.bootstrap_reference(run,boot,digest,runtime,profile,phase="judge",
-                                                      run_id="caller-run",task_identity="caller-task")
-            self.assertEqual(len(calls),8)
+                                                      run_id="caller-run",task_identity=seal["task_identity"])
+                def native_trial(_exe,_task,dst,name,*args,**kwargs):
+                    write(dst/f"{name}-command-result.json",{"exit":0})
+                    return {"command_result_sha256":"native"}
+
+                def native_result(job,score,**kwargs):
+                    (job/"trial/artifacts/output").mkdir(parents=True)
+                    return {"trial":"trial","reward":score,"reward_valid":True}
+
+                with ExitStack() as native:
+                    native.enter_context(patch("portable.official.source_identity",return_value=seal["source"]))
+                    for name in ("require_engine","harbor_cli","task_receipt"):
+                        native.enter_context(patch.object(acceptance,name))
+                    native.enter_context(patch.object(acceptance,"current",
+                                         side_effect=[OFFLINE,CONTROLLER,*([OFFLINE]*30)]))
+                    native.enter_context(patch.object(preflight,"dependency_record",return_value=None))
+                    native.enter_context(patch.object(acceptance,"command",side_effect=lambda exe,args,path,**kw:write(path,[])))
+                    native.enter_context(patch.object(acceptance,"verifier_serial",return_value=nullcontext()))
+                    native.enter_context(patch.object(acceptance,"run_trial",side_effect=native_trial))
+                    native.enter_context(patch.object(acceptance,"trial_result",side_effect=native_result))
+                    native.enter_context(patch.object(acceptance,"check_trial_engineering",return_value={"status":"passed"}))
+                    baseline=run_phase(run,"accept",runtime,lambda:acceptance.baselines(
+                                       run,runtime,run/"acceptance",engine_id="offline",run_id="caller-run"))
+                save_stage_originals(run,runtime)
+                self.assertEqual(len(calls),12)
+                evidence=run/"acceptance/receipt.json"
+                base=baseline["bootstrap_recheck"]
+                self.assertNotEqual(base["recheck"],first["recheck"])
+                folder=run/"bootstrap-rechecks"/base["recheck"]["id"]
+                with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
+                    # The public delivery producer and external digest consumer
+                    # both call the production completeness rule. All native
+                    # I/O in this control was replaced, including canary setup.
+                    bundled=delivery.deliver(run,None,root/"delivery")
+                    checked=delivery.verify_archive(root/"delivery",bundled["manifest_sha256"])
+                    self.assertEqual(checked["execution_origin"],OFFLINE)
+                    self.assertFalse(checked["readiness"]["technical_delivery_ready"])
+                    for bad in ({}, {"bootstrap_recheck":None}, {"bootstrap_recheck":[]},
+                                {"bootstrap_recheck":first},{"bootstrap_recheck":{**base,"sha256":"f"*64}},
+                                {"bootstrap_recheck":{**base,"root":"/wrong"}},
+                                {"bootstrap_recheck":base,"docker_engine_id":"other"}):
+                        row={k:v for k,v in baseline.items() if k!="bootstrap_recheck"}
+                        write(evidence,{**row,**bad})
+                        with self.assertRaises(Invalid):
+                            preflight.verify_archived_rechecks(run,seal,"caller-run",origin=OFFLINE)
+                    write(evidence,{k:v for k,v in baseline.items() if k!="bootstrap_recheck"})
+                    folder.rename(root/"moved-baseline")
+                    with self.assertRaisesRegex(Invalid,"fresh bootstrap reference"):
+                        preflight.verify_archived_rechecks(run,seal,"caller-run",origin=OFFLINE)
+                    write(evidence,baseline)
+                    with self.assertRaisesRegex(Invalid,"observation directory"):
+                        preflight.verify_archived_rechecks(run,seal,"caller-run",origin=OFFLINE)
+                    (root/"moved-baseline").rename(folder)
+                    evidence.unlink()
+                    with self.assertRaisesRegex(Invalid,"Completed stage ledger lacks"):
+                        preflight.verify_archived_rechecks(run,seal,"caller-run",origin=OFFLINE)
+                    write(evidence,baseline)
             self.assertNotEqual(first["recheck"],second["recheck"])
             self.assertEqual(sha(boot/"bootstrap-preflight.json"),digest)
             with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
                 preflight.verify_archived_rechecks(run,seal,"caller-run",origin=OFFLINE)
             verify=lambda ref, **changes: preflight.verify_bootstrap_recheck(run,ref,profile,origin=OFFLINE,
-                   **{"phase":"target-preflight","run_id":"caller-run","task_identity":"caller-task",**changes})
+                   **{"phase":"target-preflight","run_id":"caller-run","task_identity":seal["task_identity"],**changes})
             with self.assertRaisesRegex(Invalid,"different caller"):
                 verify(second)
             with self.assertRaisesRegex(Invalid,"different caller"):

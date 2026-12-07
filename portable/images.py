@@ -179,7 +179,7 @@ def audit_saved(saved, inspect, forbidden, public):
             "layers": layers, "docker_save_sha256": sha(saved)}
 
 
-def fresh_build(task, seal, destination):
+def fresh_build(task, seal, destination, *, bootstrap_recheck=None):
     engine_id = docker_ready()
     profile = from_seal(seal)
     if profile.name == OFFICIAL:
@@ -277,6 +277,8 @@ def fresh_build(task, seal, destination):
                   platform="linux/arm64", context_sha256=identity(entries), dockerfile_sha256=sha(dockerfile),
                   base=base, science_package_versions=package_versions, inspector={key: inspection[key] for key in ("Id", "Architecture", "Os", "RootFS")},
                   public_entries=len(public), private_fingerprints=len(forbidden))
+    if bootstrap_recheck is not None:
+        result["bootstrap_recheck"]=bootstrap_recheck
     write(destination / "receipt.json", result)
     return result
 

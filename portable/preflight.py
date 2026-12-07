@@ -362,13 +362,14 @@ def bootstrap_reference(run,root,expected,runtime,profile,*,phase,run_id=None,ta
     caller={"kind":"run-phase" if run_id is not None else "preparation-call","id":call_id,
             "run_id":run_id,"phase":phase,"task_identity":task_identity}
     start=clock()
-    write(folder/"caller.json",{"caller":caller,"bootstrap_sha256":expected,"started":start,"execution_origin":current()})
+    write(folder/"caller.json",{"caller":caller,"bootstrap_sha256":expected,"bootstrap_root":str(root),
+                                "started":start,"execution_origin":current()})
     with phase_ledger(folder/"phase-ledger","bootstrap-recheck",binding=caller):
         record,observation=verify_bootstrap(root,expected,runtime,profile,caller=caller,recheck_folder=folder,engine=engine)
         shutil.copy2(root/"bootstrap-preflight.json",folder/"bootstrap-preflight.json")
         if sha(folder/"bootstrap-preflight.json")!=expected:
             raise Invalid("Bootstrap trust anchor changed during reuse")
-        receipt={"caller":caller,"bootstrap_sha256":expected,"bootstrap_run_id":record["run_id"],
+        receipt={"caller":caller,"bootstrap_sha256":expected,"bootstrap_root":str(root),"bootstrap_run_id":record["run_id"],
                  "observation":observation,"ended":clock(),"execution_origin":current()}
         write(folder/"RESULT.json",receipt)
         reference={"root":str(real_directory(root)),"sha256":expected,"run_id":record["run_id"],
@@ -382,12 +383,18 @@ def verify_bootstrap_recheck(run,reference,profile,*,phase,run_id,task_identity,
     from .network_controls import HOST_CLOCK,time_span
 
     bound=reference.get("recheck") if isinstance(reference,dict) else None
-    if not isinstance(bound,dict) or set(bound)!={"id","sha256"}:
+    if (not isinstance(bound,dict) or set(bound)!={"id","sha256"}
+            or set(reference)!={"root","sha256","run_id","recheck"}
+            or not isinstance(reference["root"],str) or not Path(reference["root"]).is_absolute()
+            or not all(isinstance(v,str) and HASH.fullmatch(v) for v in (reference["sha256"],bound["sha256"]))):
         raise Invalid("Missing new bootstrap reuse reference")
     call_id=bound["id"]
     if not isinstance(call_id,str) or len(call_id)!=32 or not all(c in "0123456789abcdef" for c in call_id):
         raise Invalid("Invalid bootstrap reuse call identity")
-    folder=real_directory(run/"bootstrap-rechecks"/call_id)
+    folder=run/"bootstrap-rechecks"/call_id
+    if not folder.exists() and not folder.is_symlink():
+        raise Invalid("Missing fresh bootstrap observation directory")
+    folder=real_directory(folder)
     result=folder/"RESULT.json"
     if sha(result)!=bound["sha256"] or sha(folder/"bootstrap-preflight.json")!=reference["sha256"]:
         raise Invalid("Bootstrap reuse receipt or approved basis changed")
@@ -396,6 +403,7 @@ def verify_bootstrap_recheck(run,reference,profile,*,phase,run_id,task_identity,
     caller={"kind":"run-phase" if run_id is not None else "preparation-call","id":call_id,
             "run_id":run_id,"phase":phase,"task_identity":task_identity}
     if (row["caller"]!=caller or started["caller"]!=caller
+            or row["bootstrap_root"]!=reference["root"] or started["bootstrap_root"]!=reference["root"]
             or row["bootstrap_sha256"]!=reference["sha256"] or started["bootstrap_sha256"]!=reference["sha256"]
             or row["bootstrap_run_id"]!=reference["run_id"] or bootstrap["run_id"]!=reference["run_id"]
             or bootstrap["kind"]!=BOOTSTRAP_KIND or bootstrap["profile"]!=profile.receipt()
@@ -419,23 +427,132 @@ def verify_bootstrap_recheck(run,reference,profile,*,phase,run_id,task_identity,
     return bootstrap
 
 
+# The command ledger covers a missing stage product. The product covers a
+# missing recheck even if no launch ledger was included by a direct caller.
+COMMAND_PRODUCTS = {
+    "prepare":"prepare.json", "prepare-inputs":"prepare.json",
+    "prepare-helper":"public-helper.json", "helper":"public-helper.json",
+    "build":"build/receipt.json", "target-preflight":"target-preflight/RESULT.json",
+    "accept":"acceptance/receipt.json", "baselines":"acceptance/receipt.json",
+    "oracle-output-ingest":"oracle-replay/receipt.json", "frozen-output-ingest":"oracle-replay/receipt.json",
+    "comparator-ingest":"comparator-harbor/receipt.json", "science-controls":"science-controls.json",
+    "judge":"judge/receipt/receipt.json", "controls-export":"role-controls/packet/request.json",
+    "controls-import":"role-controls/receipt.json", "comparator":"comparator/admission.json",
+    "fixture":"fixture.json", "public-boundary-fixture":"public-boundary-fixture/RESULT.json",
+}
+
+
 def verify_archived_rechecks(run,seal,run_id,*,origin):
     profile=from_seal(seal)
+    strict=origin==CONTROLLER and profile.name==OFFICIAL
     base=run/"bootstrap-rechecks"
-    preparation=run/"prepare.json"
-    if preparation.is_file() and not (run/"engineering-import.json").is_file():
-        reference=read(preparation).get("bootstrap")
-        if reference is not None:
-            verify_bootstrap_recheck(run,reference,profile,phase="prepare-inputs",run_id=None,
-                                     task_identity=None,origin=origin)
-    cases=(("state.json","bootstrap_preflight","prepare-helper"),("acceptance/receipt.json","bootstrap_recheck","baselines"),
-           ("oracle-replay/receipt.json","bootstrap_recheck","ingest"),
-           ("comparator-harbor/receipt.json","bootstrap_recheck","ingest"),("judge/receipt/receipt.json","bootstrap_recheck","judge"))
-    for name,key,stage in cases:
+    imported=(run/"engineering-import.json").is_file()
+    workflow=(run/"state.json").is_file()
+    workflow_state=read(run/"state.json") if workflow else {}
+    target_path=run/"target-preflight/RESULT.json"
+    target=read(target_path) if target_path.is_file() else None
+    historical={}
+    used=set()
+
+    def verify_product(name,stage,key,completed,*,preparation=False,after_target=False):
         path=run/name
-        if path.is_file() and (reference:=read(path).get(key)) is not None:
-            verify_bootstrap_recheck(run,reference,profile,phase=stage,run_id=run_id,
-                                     task_identity=seal["task_identity"],origin=origin)
+        if not path.exists() and not path.is_symlink():
+            return
+        artifact=read(path)
+        reference=artifact.get(key)
+        if reference is None and not (strict and completed(artifact)):
+            return
+        if not isinstance(reference,dict):
+            raise Invalid(f"Missing or malformed fresh bootstrap reference: {name}")
+        if "execution_origin" in artifact:
+            require_origin(origin,artifact)
+        expected_run,task=(None,None) if preparation else (run_id,seal["task_identity"])
+        bootstrap=verify_bootstrap_recheck(run,reference,profile,phase=stage,run_id=expected_run,
+                                          task_identity=task,origin=origin)
+        engine=artifact.get("docker_engine_id",artifact.get("engine"))
+        if engine is None and after_target and target is not None:
+            engine=target["runtime"]["engine"]
+        if (bootstrap["runtime"]["project_source"]!=seal["source"]
+                or engine is not None and engine!=bootstrap["runtime"]["engine"]):
+            raise Invalid("Archived bootstrap reuse has a different source or Engine")
+        if after_target:
+            if target is None or any(reference[k]!=target["bootstrap"][k] for k in ("root","sha256","run_id")):
+                raise Invalid("Completed stage lacks this target's independent bootstrap basis")
+            start=read(base/reference["recheck"]["id"]/"caller.json")["started"]
+            if elapsed(target["ended"],start)>=TARGET_AGE:
+                raise Invalid("Completed stage used an expired target preflight")
+        call_id=reference["recheck"]["id"]
+        if call_id in used:
+            raise Invalid("One bootstrap recheck was reused for multiple stage products")
+        used.add(call_id)
+        historical[name]=reference
+
+    def passed(row):
+        return row.get("status")=="passed"
+
+    if not imported:
+        verify_product("prepare.json","prepare-inputs","bootstrap",passed,preparation=True)
+    verify_product("public-helper.json","prepare-helper" if workflow else "helper","bootstrap_recheck",passed)
+    verify_product("build/receipt.json","build","bootstrap_recheck",passed)
+    verify_product("target-preflight/RESULT.json","target-preflight","bootstrap",lambda _:True)
+    cases=(
+        ("acceptance/receipt.json","baselines",passed),
+        ("oracle-replay/receipt.json","oracle_output_reingest",passed),
+        ("comparator-harbor/receipt.json","author_comparator_ingest",passed),
+        ("judge/receipt/receipt.json","judge",lambda row:row.get("run_status")=="completed"),
+        ("science-controls.json","science-controls",passed),
+        ("role-controls/packet/request.json","controls-export",lambda _:True),
+        ("role-controls/receipt.json","controls-import",lambda _:True),
+        ("comparator/admission.json","comparator",lambda _:True),
+        ("fixture.json","fixture",passed),
+        ("public-boundary-fixture/RESULT.json","public-boundary-fixture",passed),
+    )
+    for name,stage,completed in cases:
+        verify_product(name,stage,"bootstrap_recheck",completed,after_target=True)
+    score_dir=run/"score-attempts"
+    if score_dir.is_dir():
+        for attempt in real_directory(score_dir).iterdir():
+            path=real_directory(attempt)/"attempt.json"
+            if path.is_file():
+                score=read(path)
+                name=(attempt/"harbor/receipt.json").relative_to(run).as_posix()
+                if score.get("status")=="passed" and sha(run/name)!=score.get("official_score_sha256"):
+                    raise Invalid("Completed score lacks its admitted ingest product")
+                verify_product(name,"independent_judge_score","bootstrap_recheck",passed,after_target=True)
+    product=run/"comparator/RESULT.json"
+    if strict and product.is_file() and read(product).get("status")=="completed":
+        binding=read(run/"comparator/admission.json")
+        if binding.get("product_sha256")!=sha(product):
+            raise Invalid("Completed comparator admission does not match its original result")
+    if workflow and (helper:=historical.get("public-helper.json")) is not None:
+        if workflow_state.get("bootstrap_preflight")!=helper:
+            raise Invalid("Workflow helper and controller state disagree about fresh bootstrap")
+    commands=run/"phase-ledger"
+    if strict and commands.is_dir():
+        for path in real_directory(commands).glob("*.json"):
+            row=read(path)
+            name=COMMAND_PRODUCTS.get(row.get("phase"))
+            bound=row.get("binding",{})
+            if (name is None or row.get("status")!="completed" or
+                    bound.get("task_identity") not in (None,seal["task_identity"]) or
+                    bound.get("revision")!=workflow_state.get("revision")):
+                continue
+            require_origin(origin,row)
+            if (bound.get("source")!=seal["source"] or bound.get("owner") not in (run_id,None)
+                    or imported and name=="prepare.json"):
+                raise Invalid("Completed stage ledger belongs to another archive subject")
+            if (name not in historical or row.get("admission_product_sha256")!=sha(run/name)
+                    or row.get("admission_reference")!=historical[name]):
+                raise Invalid(f"Completed stage ledger lacks its admitted product: {name}")
+            directory=base/historical[name]["recheck"]["id"]
+            elapsed(row["started"],read(directory/"caller.json")["started"])
+            elapsed(read(directory/"RESULT.json")["ended"],row["ended"])
+    if strict and "acceptance/receipt.json" not in historical:
+        for path in (run/"acceptance/phase-ledger").glob("baselines-*.json"):
+            row=read(path)
+            require_origin(origin,row)
+            if row["status"]=="completed":
+                raise Invalid("Completed native baselines lack their admitted product")
     if not base.exists() and not base.is_symlink():
         return
     for folder in sorted(real_directory(base).iterdir()):
@@ -445,7 +562,7 @@ def verify_archived_rechecks(run,seal,run_id,*,origin):
         caller=started["caller"]
         if (caller["id"]!=folder.name or caller["run_id"] not in (None,run_id)
                 or caller["task_identity"]!=(seal["task_identity"] if caller["run_id"] is not None else None)
-                or caller["run_id"] is None and caller["phase"]!="prepare-inputs"):
+                or caller["run_id"] is None and (caller["phase"]!="prepare-inputs" or imported)):
             raise Invalid("Archived bootstrap reuse belongs to another caller")
         terminal=folder/"RESULT.json"
         ledger,=real_directory(folder/"phase-ledger").glob("bootstrap-recheck-*.json")
@@ -455,12 +572,29 @@ def verify_archived_rechecks(run,seal,run_id,*,origin):
             raise Invalid("Archived bootstrap reuse ledger has another caller")
         if state["status"]=="completed":
             row=read(terminal)
-            reference={"sha256":started["bootstrap_sha256"],"run_id":row["bootstrap_run_id"],
-                       "recheck":{"id":folder.name,"sha256":sha(terminal)}}
-            bootstrap=verify_bootstrap_recheck(run,reference,profile,phase=caller["phase"],run_id=caller["run_id"],
-                                               task_identity=caller["task_identity"],origin=origin)
-            if bootstrap["runtime"]["project_source"]!=seal["source"]:
-                raise Invalid("Archived bootstrap reuse has a different source")
+            reference={"root":started["bootstrap_root"],"sha256":started["bootstrap_sha256"],
+                       "run_id":row["bootstrap_run_id"],"recheck":{"id":folder.name,"sha256":sha(terminal)}}
+            if folder.name not in used:
+                # A successful precondition followed by a later failure is
+                # retained as an observation, but grants no stage readiness.
+                bootstrap=verify_bootstrap_recheck(run,reference,profile,phase=caller["phase"],run_id=caller["run_id"],
+                                                   task_identity=caller["task_identity"],origin=origin)
+                if bootstrap["runtime"]["project_source"]!=seal["source"]:
+                    raise Invalid("Archived bootstrap reuse has a different source")
+        elif folder.name in used:
+            raise Invalid("A completed stage cites a non-completed bootstrap recheck")
+
+
+def bind_command_product(run,phase_name,ledger):
+    """Record the finished phase's product in the existing launcher ledger."""
+    name=COMMAND_PRODUCTS.get(phase_name)
+    path=run/name if name else None
+    if path is None or not path.is_file():
+        return
+    row=read(path)
+    reference=row.get("bootstrap" if name in ("prepare.json","target-preflight/RESULT.json") else "bootstrap_recheck")
+    if reference is not None:
+        ledger.update(admission_product_sha256=sha(path),admission_reference=reference)
 
 
 def target(run,runtime,task,seal,run_id,root,expected):

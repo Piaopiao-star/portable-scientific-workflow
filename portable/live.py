@@ -97,18 +97,19 @@ def build_accept_export(run, state, command, runtime):
         require_origin(current(), state)
     if command == "build":
         from .evidence_origin import CONTROLLER
+        options={}
         if from_seal(seal).name==OFFICIAL and current()==CONTROLLER:
             from .preflight import bootstrap_reference
             source=state.get("bootstrap_preflight")
             if not source:
                 raise Blocked("Prepare helper with an independent bootstrap preflight anchor first")
-            bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,from_seal(seal),
+            options["bootstrap_recheck"]=bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,from_seal(seal),
                                 phase="build",run_id=state["id"],task_identity=seal["task_identity"])
         if from_seal(seal).name == OFFICIAL:
             from .judge.public_boundary import verify_helper
 
             verify_helper(run / "public-helper.json", seal, state["id"], docker_ready(), live=True)
-        result = fresh_build(task, seal, run / "build")
+        result = fresh_build(task, seal, run / "build", **options)
         proof["build"] = inventory(run / "build")
         move(run, state, "image_audited", proof=proof)
     elif command == "accept":

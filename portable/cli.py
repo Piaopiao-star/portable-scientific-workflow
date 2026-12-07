@@ -151,13 +151,17 @@ def run_phase(run,stage,runtime_root,operation):
     seal_file=run/"frozen/seal.json"
     known=read(state_file) if state_file.is_file() else read(seal_file) if seal_file.is_file() else {}
     context={"run":str(run.absolute()),"owner":known.get("id",run.name),"source":source_identity(),
-             "profile":known.get("profile"),"task_identity":known.get("task_identity")}
+             "profile":known.get("profile"),"task_identity":known.get("task_identity"),"revision":known.get("revision")}
     with phase(root,stage,binding=context) as ledger:
         result=operation()
         ledger["result_status"]=result.get("status",result.get("state"))
         ledger["exit"]=result_exit(result)
         if ledger["exit"]:
             ledger["status"]=result["status"]
+        if not ledger["exit"]:
+            from .preflight import bind_command_product
+
+            bind_command_product(run,stage,ledger)
         if "reward" in result:
             ledger["reward"],ledger["reward_valid"]=result["reward"],result.get("reward_valid")
         return result
@@ -259,13 +263,17 @@ def workflow_operation(opts):
             _, seal, _ = workflow.frozen(run, state)
             from .profiles import from_seal
             from .evidence_origin import CONTROLLER,current
+            options={}
             if current()==CONTROLLER:
                 source,expected=bootstrap_parameters(opts)
-                state["bootstrap_preflight"]=preflight.bootstrap_reference(
+                options["bootstrap_recheck"]=preflight.bootstrap_reference(
                     run,source,expected,opts.runtime_root.resolve(),from_seal(seal),phase="prepare-helper",
                     run_id=state["id"],task_identity=seal["task_identity"])
+            result=prepare_helper(run,seal,state["id"],docker_ready(),**options)
+            if options:
+                state["bootstrap_preflight"]=options["bootstrap_recheck"]
                 write(run/"state.json",state)
-            return prepare_helper(run, seal, state["id"], docker_ready())
+            return result
         if command in {"build", "accept", "public-export"}:
             return live.build_accept_export(run, state, command, opts.runtime_root.resolve())
         if command == "export-task":

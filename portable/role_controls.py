@@ -48,14 +48,15 @@ def export_controls(run,state,runtime):
 
     require_role_backed(state)
     task,seal,_=frozen(run,state)
-    require_target(run,runtime,task,seal,state["id"])
+    gate=require_target(run,runtime,task,seal,state["id"],phase="controls-export")
     folder=run/"role-controls"
     folder.mkdir(mode=0o700)
     packet=folder/"packet"
     packet.mkdir(mode=0o700)
     shutil.copytree(task,packet/"task")
     shutil.copytree(run/"plan",packet/"plan")
-    write(packet/"request.json",{"context":context(run,state,seal),"inputs":inventory(packet),"model":"gpt-6.2-sol","effort":"high"})
+    write(packet/"request.json",{"context":context(run,state,seal),"inputs":inventory(packet),"model":"gpt-6.2-sol","effort":"high",
+                                 **({"bootstrap_recheck":gate["bootstrap_recheck"]} if "bootstrap_recheck" in gate else {})})
     state["controls_request_sha256"]=sha(packet/"request.json")
     write(run/"state.json",state)
     return {"status":"exported","request":str(packet/"request.json"),"phase":PHASE}
@@ -78,7 +79,7 @@ def import_controls(run,state,runtime,artifacts,rollout,turn):
 
     require_role_backed(state)
     task,seal,_=frozen(run,state)
-    require_target(run,runtime,task,seal,state["id"])
+    gate=require_target(run,runtime,task,seal,state["id"],phase="controls-import")
     request=checked_request(run,state,seal)
     signed=claim(request,artifacts)
     model=turn_evidence("Builder",rollout,turn_id=turn,expected_claim=signed)
@@ -86,7 +87,8 @@ def import_controls(run,state,runtime,artifacts,rollout,turn):
     root=run/"role-controls"
     shutil.copytree(artifacts,root/"artifacts")
     shutil.copy2(rollout,root/"rollout.jsonl")
-    write(root/"receipt.json",{"execution_origin":current(),"model":model,"claim":signed})
+    write(root/"receipt.json",{"execution_origin":current(),"model":model,"claim":signed,
+                              **({"bootstrap_recheck":gate["bootstrap_recheck"]} if "bootstrap_recheck" in gate else {})})
     state["controls_receipt_sha256"]=sha(root/"receipt.json")
     write(run/"state.json",state)
     return {"status":"passed","phase":PHASE}

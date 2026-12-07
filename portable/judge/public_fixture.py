@@ -17,7 +17,7 @@ def require_cleanup(cleanup):
         raise Blocked("Public fixture cleanup could not prove absence of owned containers and networks")
 
 
-def exercise(public, seal, build, run_id, destination):
+def exercise(public, seal, build, run_id, destination, *, bootstrap_recheck=None):
     from .local_judge import DockerShell
 
     if (from_seal(seal).name != OFFICIAL or build["task_identity"] != seal["task_identity"]
@@ -63,6 +63,8 @@ def exercise(public, seal, build, run_id, destination):
               "image_id": build["image_id"], "docker_engine_id": build["docker_engine_id"],
               "boundary_sha256": sha(destination / "boundary.json"), "policy_source": policy_implementation_digest(),
               "full_attempt_seconds": from_seal(seal).seconds, "cleanup": shell.cleanup}
+    if bootstrap_recheck is not None:
+        result["bootstrap_recheck"]=bootstrap_recheck
     write(destination / "RESULT.json", result)
     return result
 

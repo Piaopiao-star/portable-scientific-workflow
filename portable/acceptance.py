@@ -748,6 +748,8 @@ def baseline_trials(run, runtime, destination, *, engine_id, run_id, progress):
               "docker_engine_id": engine_id, "lint_sha256": sha(destination / "lint.json"), "trials": results,
               "oracle_output": inventory(oracle, cap=OUTPUT_CAP),
               **({"runtime_closure_sha256":sha(destination/"runtime-closure.json")} if runtime_facts else {})}
+    if "bootstrap_recheck" in progress:
+        result["bootstrap_recheck"]=progress["bootstrap_recheck"]
     write(destination / "receipt.json", result)
     return result
 
@@ -783,7 +785,7 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     live=current()!="offline_synthetic"
     target_gate={}
     if live:
-        target_gate=require_target(run,runtime,task,seal,run_id or run.name,phase="ingest")
+        target_gate=require_target(run,runtime,task,seal,run_id or run.name,phase=kind)
     entries = inventory(output, cap=OUTPUT_CAP)
     destination.mkdir(mode=0o700)
     stage = destination / "frozen-output"

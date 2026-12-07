@@ -192,7 +192,7 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
             shell = DockerShell(stage, destination / "submission", snapshot, fixture=fixture,
                                 memory=memory, submission_limit=submission_limit,
                                 build=args.build,route_evidence=receipt_dir/"route-observations",
-                                run_id=receipt["run_id"])
+                                run_id=receipt["run_id"],delivery_run=None if fixture else destination.parent)
             with shell:
                 missing = (*fixture_private_paths, *((str(auth),) if auth else ()))
                 boundary = shell.audit(missing=missing, host_targets=fixture_host_targets)

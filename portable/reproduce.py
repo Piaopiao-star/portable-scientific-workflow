@@ -70,7 +70,7 @@ def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL, bootstrap=No
 
 def science_controls(run, runtime, task, seal, run_id):
     from .preflight import require_target
-    require_target(run,runtime,task,seal,run_id,phase="science-controls")
+    gate=require_target(run,runtime,task,seal,run_id,phase="science-controls")
     if (seal.get("example") or {}).get("name")!="spatial-domain":
         raise Invalid("Published engineering controls apply only to the spatial example")
     interpreter=component_python(runtime)
@@ -91,6 +91,8 @@ def science_controls(run, runtime, task, seal, run_id):
             "target_preflight_sha256":sha(run/"target-preflight/RESULT.json"),
             "metrics_sha256":sha(run/"scientific-controls/metrics.json"),
             "controls_log_sha256":sha(run/"scientific-controls.log")}
+    if "bootstrap_recheck" in gate:
+        result["bootstrap_recheck"]=gate["bootstrap_recheck"]
     if from_seal(seal).name==OFFICIAL:
         result["equivalence_sha256"]=sha(run/"scientific-equivalence/RESULT.json")
     write(run/"science-controls.json",result)
@@ -152,13 +154,15 @@ def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_ru
         return preflight.target(run,runtime,task,seal,run.name,bootstrap_run,bootstrap_sha)
     if phase == "science-controls":
         return science_controls(run,runtime,task,seal,run.name)
+    options={}
     if current()==CONTROLLER:
         if phase in {"helper","build"}:
             source=preparation["bootstrap"]
-            preflight.bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,profile,
+            options["bootstrap_recheck"]=preflight.bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,profile,
                                           phase=phase,run_id=run.name,task_identity=seal["task_identity"])
-        else:
-            preflight.require_target(run,runtime,task,seal,run.name,phase=phase)
+        elif phase in {"comparator","fixture","public-boundary-fixture"}:
+            gate=preflight.require_target(run,runtime,task,seal,run.name,phase=phase)
+            options["bootstrap_recheck"]=gate["bootstrap_recheck"]
     if phase == "comparator":
         if profile.name != OFFICIAL:
             raise Invalid("comparator belongs to the official profile")
@@ -168,16 +172,20 @@ def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_ru
                    "--task-identity", seal["task_identity"]]
         subprocess.run(command, cwd=ROOT, check=True)
         check_seal(run)
-        return {**read(run / "comparator/RESULT.json"), "profile": profile.receipt(), "source": seal["source"]}
+        result=read(run / "comparator/RESULT.json")
+        if options:
+            write(run/"comparator/admission.json",{"execution_origin":current(),
+                    "product_sha256":sha(run/"comparator/RESULT.json"),**options})
+        return {**result,**options,"profile":profile.receipt(),"source":seal["source"]}
     engine_id = docker_ready()
     from .judge.public_boundary import prepare_helper, verify_helper
 
     if phase == "helper":
-        return prepare_helper(run, seal, run.name, engine_id)
+        return prepare_helper(run, seal, run.name, engine_id, **options)
     if phase == "build":
         if profile.name == OFFICIAL:
             verify_helper(run / "public-helper.json", seal, run.name, engine_id, live=True)
-        result = fresh_build(task, seal, run / "build")
+        result = fresh_build(task, seal, run / "build", **options)
         if profile.name == OFFICIAL:
             register(run, seal, "build", "build/receipt.json")
         return result
@@ -190,11 +198,11 @@ def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_ru
         from .judge.public_fixture import verify_public_fixture
 
         helper = verify_helper(run / "public-helper.json", seal, run.name, engine_id, live=True)
-        result = exercise(task / "environment/public", seal, build, run.name, run / "public-boundary-fixture")
+        result = exercise(task/"environment/public",seal,build,run.name,run/"public-boundary-fixture",**options)
         digest = sha(run / "public-boundary-fixture/RESULT.json")
         verify_public_fixture(run / "public-boundary-fixture", seal, run.name, digest, build, helper_image=helper["image"]["id"])
         register(run, seal, "network_isolation", "public-boundary-fixture/RESULT.json")
-        return result
+        return {**result,**options}
     if phase == "fixture":
         interpreter = component_python(runtime)
         subprocess.run([str(interpreter), "-B", "-m", "portable.judge.fixture", str(run / "fixture"),
@@ -207,7 +215,7 @@ def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_ru
         result = {"status": "passed", "run_kind": "no_model_fixture", "image_id": build["image_id"],
                   "synthetic_transport_network": "none",
                   "profile": profile.receipt(), "source": seal["source"],
-                  "fixture_sha256": sha(run / "fixture/RESULT.json")}
+                  "fixture_sha256":sha(run/"fixture/RESULT.json"),**options}
         write(run / "fixture.json", result)
         return result
     if phase == "baselines":

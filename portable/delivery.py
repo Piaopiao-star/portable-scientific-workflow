@@ -150,10 +150,26 @@ def member_origin(path):
     return "local-evidence-file", "portable_workflow", "original"
 
 
+def delivery_bytes(root, entries, *, cap):
+    from .judge.route_history import NAME, logical_size
+
+    total = sum(row["bytes"] for row in entries.values() if row["type"]=="file")
+    if total>cap:
+        raise Invalid("private delivery exceeds total byte limit")
+    for name,row in entries.items():
+        if row["type"]=="file" and Path(name).name==NAME:
+            stored=row["bytes"]
+            # A compressed frame occupies physical space while its original
+            # bytes and framing consume the same delivery budget.
+            total+=max(0,logical_size(root/name,cap-total+stored)-stored)
+    return total
+
+
 def manifest_inventory(root):
     entries = inventory(root, cap=CAP)
     if len(entries) > MAX_MEMBERS:
         raise Invalid("archive exceeds member limit")
+    delivery_bytes(root,entries,cap=CAP)
     return entries
 
 
@@ -252,8 +268,11 @@ def deliver(run, state, output):
         state = {"state": "task_frozen"}
     else:
         task, seal, _ = frozen(run, state)
-    destination = safe_target(output, run)
+    from .preflight import verify_archived_rechecks
+
     relative = roots(task, seal)
+    verify_archived_rechecks(run,seal,state.get("id",run.name),origin=archive_origin(run))
+    destination = safe_target(output, run)
     run_id = state.get("id", run.name)
     path_key(run_id)
     if "/" in run_id:
@@ -272,13 +291,12 @@ def deliver(run, state, output):
     copy_original(run, run / "frozen/seal.json", destination, raw / "seal.json", origins,authority=authority,frozen=when)
     if relative.parts[0] == "tasks":
         taxonomy_permissions(destination, destination / relative, prepare=True)
-    remaining = CAP - sum(row["bytes"] for row in manifest_inventory(destination).values() if row["type"] == "file")
+    remaining = CAP - delivery_bytes(destination,manifest_inventory(destination),cap=CAP)
     for name in RAW_COMPONENTS:
         source = run / name
         if source.exists() or source.is_symlink():
             if source.is_dir() and not source.is_symlink():
-                remaining -= sum(row["bytes"] for row in inventory(source, cap=remaining).values()
-                                 if row["type"] == "file")
+                remaining -= delivery_bytes(source,inventory(source,cap=remaining),cap=remaining)
             else:
                 sha(source)
                 remaining -= source.stat().st_size
@@ -431,7 +449,7 @@ def verify_archive(root, expected):
 
 
 def archive_origin(raw):
-    for name in ("state.json", "reproduction.json"):
+    for name in ("state.json","reproduction.json","prepare.json"):
         path = raw / name
         if path.is_file():
             record = read(path)

@@ -62,7 +62,7 @@ def public_manifest(root):
 
 class DockerShell:
     def __init__(self, stage, output, public, *, fixture=False, memory=MEMORY_BYTES,
-                 submission_limit=SUBMISSION_OUTPUT_BYTES, build, route_evidence=None, run_id=None):
+                 submission_limit=SUBMISSION_OUTPUT_BYTES, build, route_evidence=None, run_id=None, delivery_run=None):
         if not fixture and (memory, submission_limit) != (MEMORY_BYTES, SUBMISSION_OUTPUT_BYTES):
             raise RunError("Formal Docker limits are fixed")
         self.profile = from_seal(build)
@@ -107,7 +107,7 @@ class DockerShell:
                                 run_id=run_id,stage=None,engine=self.expected_engine_id,
                                 task_identity=build["task_identity"],attempt=self.token)
             self.public_boundary = PublicBoundary(self.docker_call, stage, self.token,
-                                                  route_evidence=route_evidence,route_binding=binding)
+                                                  route_evidence=route_evidence,route_binding=binding,delivery_run=delivery_run)
 
     def command(self, *args):
         cmd = [*self.prefix, *args]

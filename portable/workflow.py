@@ -703,14 +703,15 @@ def revise(run, state, reason):
     prior.mkdir()
     write(prior / "state.json", state)
     for name in ("draft", "private", "frozen", "build", "acceptance", "public", "judge", "score", "score-attempts",
-                 "official-validation", "public-boundary-fixture", "scientific-review-request", "public-helper.json"):
+                 "official-validation", "public-boundary-fixture", "scientific-review-request", "public-helper.json",
+                 "bootstrap-rechecks"):
         path = run / name
         if path.exists():
             path.rename(prior / name)
     shutil.copytree(prior / "draft", run / "draft")
     shutil.copytree(prior / "private", run / "private")
     for key in ("task_identity", "seal_sha256", "proof", "builder_draft", "review_decision",
-                "accepted_score_attempt", "score_attempt", "official_validation", "public_boundary_fixture",
+                "accepted_score_attempt", "score_attempt", "official_validation", "public_boundary_fixture", "bootstrap_preflight",
                 "scientific_review", "scientific_review_request_sha256"):
         state.pop(key, None)
     if from_seal(state).name == OFFICIAL:

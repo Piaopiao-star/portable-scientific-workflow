@@ -64,6 +64,7 @@ portable/judge/public_probe.py
 portable/judge/r2/judge_resources.py
 portable/judge/r2/judge_run.py
 portable/judge/r2/judge_smoke.py
+portable/judge/route_history.py
 portable/judge/scripts/judge_model_catalog.json
 portable/live.py
 portable/native_build.py
