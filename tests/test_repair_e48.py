@@ -472,3 +472,92 @@ class TechnicalClosureTests(unittest.TestCase):
                     with self.assertRaises(Invalid):
                         delivery.verify_archive(archive,digest)
                     changed.write_bytes(saved)
+
+
+class IndependentReviewerTests(unittest.TestCase):
+    def test_actual_turn_consumer_accepts_only_independent_scoped_protocol(self):
+        from uuid import uuid4
+        from portable import workflow
+        from portable.scientific_review import verified_review
+        from test_repair_748 import state_for
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root=Path(scratch).resolve()
+            run,seal=fixture_run(root,lock=False)
+            task=run/"frozen/task"
+            write(run/"config.json",{"test":"offline protocol only"})
+            state=state_for(run,seal)
+            state.update(state="easy",revision=1,history=[],role_import_sha256={},accepted_score_attempt=1,
+                         config_sha256=sha(run/"config.json"))
+            write(run/"state.json",state)
+            judge_thread=str(uuid4())
+            write(run/"judge/receipt/receipt.json",{"thread_id":judge_thread})
+            write(run/"score-attempts/0001/harbor/receipt.json",{"fixture":"score"})
+            write(run/"roles/1-Builder/scientific-controls.json",{"fixture":"isolated control input"})
+            (run/"plan").mkdir()
+            (run/"plan"/"frozen.md").write_text("Only a synthetic role protocol test.")
+            citations=["controls.json","plan/frozen.md"]
+            context={"role":"Reviewer","phase":"scientific-admission","revision":1,
+                     "subject":readiness.subject(seal,state["id"]),"judge_receipt_sha256":"a"*64,"score_receipt_sha256":"b"*64,
+                     "control_packet":{key:{"receipt":citations[0],"attachments":citations[1:]}
+                                       for key in ("public_answer_recovery","comparator","scorer_sensitivity")}}
+            opts=["--run",str(run)]
+            with patch("portable.scientific_review.context_for",return_value=context):
+                exported=cli.run_cli("workflow",["scientific-review-export",*opts])
+                request=Path(exported["request"])
+                artifacts=root/"role-output"
+                write(artifacts/"analysis.json",{"outcome":"approve","context_sha256":identity(context),
+                      "calibration":{"judge":"a"*64,"score":"b"*64},
+                      "controls":{key:{"method":"synthetic protocol control","evidence":citations,"conclusion":"supported"}
+                                  for key in context["control_packet"]}})
+                (artifacts/"review.md").write_text("Synthetic proof of the consumer only.")
+                attested=cli.run_cli("workflow",["role-attest", "--request",str(request),"--artifacts",str(artifacts)])
+                turn=str(uuid4())
+                log=root/"reviewer-rollout.jsonl"
+
+                def record(thread, *, effort):
+                    rows = [
+                        {"type":"session_meta","payload":{"id":thread,"session_id":thread,"cli_version":"0.174.0",
+                                                        "model_provider":"openai"}},
+                        {"type":"event_msg","payload":{"type":"task_started","turn_id":turn}},
+                        {"type":"turn_context","payload":{"turn_id":turn,"model":"gpt-6-astra","effort":effort}},
+                        {"type":"event_msg","payload":{"type":"task_complete","turn_id":turn,
+                                                      "last_agent_message":json.dumps(attested)}}]
+                    log.write_text("".join(json.dumps(row)+"\n" for row in rows))
+
+                args=["scientific-review-import",*opts,"--artifacts",str(artifacts),"--rollout",str(log),"--turn-id",turn]
+                record(judge_thread,effort="ultra")
+                with self.assertRaisesRegex(Invalid,"cannot reuse a Judge"):
+                    cli.run_cli("workflow",args)
+                independent=str(uuid4())
+                record(independent,effort="high")
+                with self.assertRaisesRegex(Invalid,"model mismatch"):
+                    cli.run_cli("workflow",args)
+                record(independent,effort="ultra")
+                accepted=cli.run_cli("workflow",args)
+                updated=read(run/"state.json")
+                self.assertEqual(accepted["decision"],"approve")
+                self.assertFalse(workflow.scientific_example_excluded(task,seal,run=run,state=updated))
+                self.assertEqual(verified_review(run,task,updated,seal)["verdict"],"approve")
+                (run/"roles/1-Reviewer-scientific-admission/rollout.jsonl").write_text("{}\n")
+                with self.assertRaisesRegex(Invalid,"artifacts changed"):
+                    verified_review(run,task,updated,seal)
+
+    def test_helper_cold_start_uses_only_the_locked_platform_and_subject(self):
+        from subprocess import CalledProcessError
+
+        with tempfile.TemporaryDirectory() as scratch:
+            run,seal=fixture_run(Path(scratch))
+            image={"Architecture":"arm64","Os":"linux","Id":"sha256:"+"a"*64,"RootFS":{"Layers":["sha256:"+"b"*64]},
+                   "Config":{"Volumes":None},"RepoDigests":["gogost/gost@"+boundary.NFT_IMAGE.split("@")[1]]}
+            with (patch("portable.images.docker_ready",return_value="fixture-engine"),
+                  patch("portable.images.docker",side_effect=[CalledProcessError(1,["fixture-inspect"]),
+                        SimpleNamespace(stdout="pulled synthetic"),SimpleNamespace(stdout=json.dumps([image])),
+                        SimpleNamespace(stdout=json.dumps([image]))]) as docker):
+                result=boundary.prepare_helper(run,seal,"this-run","fixture-engine")
+                self.assertEqual(result["action"],"pinned_registry_pull")
+                self.assertEqual(docker.call_args_list[1].args,("pull","--platform","linux/arm64",boundary.NFT_IMAGE))
+                path=run/"public-helper.json"
+                self.assertEqual(boundary.verify_helper(path,seal,"this-run","fixture-engine",live=True),result)
+                with self.assertRaises(Invalid):
+                    boundary.verify_helper(path,seal,"different-run","fixture-engine")
