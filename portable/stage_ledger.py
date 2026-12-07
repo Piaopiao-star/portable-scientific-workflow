@@ -8,7 +8,7 @@ import subprocess
 import time
 import sys
 from tempfile import TemporaryDirectory
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 
 from .evidence_origin import current
@@ -153,35 +153,62 @@ def drain(process,owner,seconds=8):
 WARDEN = """
 import json, os, pathlib, subprocess, sys
 root=pathlib.Path(sys.argv[1])
-p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL)
 def store(name,body):
     tmp=root/(name+'.tmp')
     tmp.write_text(json.dumps(body))
     tmp.rename(root/name)
+store('startup',{'pid':os.getpid(),'pgid':os.getpgrp(),'session':os.getsid(0),'argv':sys.orig_argv})
+if sys.stdin.buffer.read(1) != b'1':
+    sys.exit(0)
+p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL)
 store('child',{'pid':p.pid})
 store('exit',{'returncode':p.wait()})
 sys.stdin.buffer.read(1)
 """
 
 
-def run_owned(argv, *, cwd, env, timeout, output, receipt):
+def warden_launch(program, scratch, argv):
+    return [str(program),"-I","-B","-c",WARDEN,str(scratch),*argv]
+
+
+def run_owned(argv, *, cwd, env, timeout, output, receipt, owner_scratch=None):
     started=clock()
     end=started["monotonic"]+timeout
-    process=owner=worker=actual_exit=launcher=None
+    process=owner=worker=actual_exit=launcher=owner_observed=None
+    launch_authorized=False
     primary=None
     cleanup={"confirmed":False,"reason":"process creation or identity not yet confirmed"}
     try:
-        with output.open("x") as log, TemporaryDirectory(dir=receipt.parent,prefix=".owner-") as scratch:
+        if owner_scratch is not None:
+            owner_scratch.mkdir(mode=0o700)
+        scratch_scope=(nullcontext(owner_scratch) if owner_scratch is not None else
+                       TemporaryDirectory(dir=receipt.parent,prefix=".owner-"))
+        with output.open("x") as log, scratch_scope as scratch:
             root=Path(scratch)
             def terminate(_signum,_frame):
                 raise InterruptedError("Owned launcher received SIGTERM")
             flags=signal.signal(signal.SIGTERM,terminate)
             secondary=None
             try:
-                launcher=[str(Path(sys.executable).resolve()),"-I","-B","-c",WARDEN,scratch,*argv]
+                launcher=warden_launch(Path(sys.executable).resolve(),scratch,argv)
                 process=subprocess.Popen(launcher,
                     cwd=cwd,env=env,stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
                 owner=process_identity(process.pid)
+                while not (root/"startup").is_file():
+                    if process.poll() is not None:
+                        raise Invalid("Owned launcher exited before reporting its actual startup")
+                    if time.monotonic()>=end:
+                        raise subprocess.TimeoutExpired(argv,timeout)
+                    time.sleep(.01)
+                owner_observed=read(root/"startup")
+                expected_owner={key:owner[key] for key in ("pid","pgid","session")}
+                if owner_observed!={**expected_owner,"argv":launcher}:
+                    raise Invalid("Observed warden interpreter or invocation changed before launch")
+                if time.monotonic()>=end:
+                    raise subprocess.TimeoutExpired(argv,timeout)
+                launch_authorized=True
+                process.stdin.write(b"1")
+                process.stdin.flush()
                 while not (root/"exit").is_file():
                     if (root/"child").is_file() and worker is None:
                         child=read(root/"child")["pid"]
@@ -207,9 +234,20 @@ def run_owned(argv, *, cwd, env, timeout, output, receipt):
             finally:
                 if owner is not None:
                     try:
+                        if launch_authorized:
+                            # Never certify an empty session while the warden
+                            # may still be in the middle of spawning its child.
+                            handshake_end=time.monotonic()+2
+                            while not (root/"child").is_file() and process.poll() is None:
+                                if time.monotonic()>=handshake_end:
+                                    process.stdin.close()
+                                    raise Invalid("Owned child launch did not settle during cleanup")
+                                time.sleep(.01)
                         cleanup=drain(process,owner)
                         if actual_exit is None and (root/"exit").is_file():
                             actual_exit=read(root/"exit")["returncode"]
+                        if (root/"startup").is_file():
+                            owner_observed=read(root/"startup")
                     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
                         cleanup={"confirmed":False,"reason":str(error),"error_type":type(error).__name__}
                         secondary=error
@@ -228,6 +266,7 @@ def run_owned(argv, *, cwd, env, timeout, output, receipt):
         record={"execution_origin":current(),"argv":argv,"pid":owner["pid"] if owner else None,
                 "pgid":owner["pgid"] if owner else None,"session_leader":owner["session"] if owner else None,
                 "owner":owner,"worker":worker,"launcher_argv":launcher,"exit":actual_exit,
+                "owner_observed":owner_observed,
                 "error_type":type(primary).__name__ if primary else None,
                 "started":started,"ended":clock(),"supervisor_limit_seconds":timeout,"cleanup":cleanup}
         try:

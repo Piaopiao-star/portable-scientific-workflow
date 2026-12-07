@@ -77,11 +77,23 @@ def raw_images(raw):
     return result
 
 
-def validate_graph(expected,approved,owned,loaded,native,raw,*,command,shim,proof_origin):
+def validate_graph(expected,approved,owned,loaded,native,raw,*,command,attempt_dir,shim,proof_origin):
     from .evidence_origin import require_origin
+    from .runtime_binding import harbor_launch
+    from .stage_ledger import warden_launch
 
     require_origin(proof_origin,owned,loaded,native)
     files=approved_bytes(expected,approved)
+    attempt_dir=approved_path(str(attempt_dir))
+    launcher_entry=approved_path(expected["runtime_root"])/"venv/bin/python"
+    interpreter_context={**expected["controller"],"entry":str(launcher_entry)}
+    startup=harbor_launch(Path(expected["harbor"]["path"]),command[1:],attempt_dir/"runtime-loaded.json",
+                         interpreter=launcher_entry,project=approved_path(expected["project_root"]))
+    warden=warden_launch(expected["owner_program"]["path"],attempt_dir/".owner-launch",startup)
+    if (native["attempt_dir"]!=str(attempt_dir) or command[0]!=expected["harbor"]["path"]
+            or owned["argv"]!=startup or owned["launcher_argv"]!=warden or loaded["process_startup_argv"]!=startup
+            or loaded["controller"]!=interpreter_context):
+        raise Invalid("Native attempt startup, owner wrapper or controller search context differs")
     if (loaded["python"]!=expected["python"] or loaded["harbor"]!=expected["harbor"]
             or loaded["argv"]!=command or not loaded["modules"]):
         raise Invalid("Actual Harbor interpreter, entry point or argv differs")
@@ -105,14 +117,13 @@ def validate_graph(expected,approved,owned,loaded,native,raw,*,command,shim,proo
             or (primary["pgid"],primary["session"])!=(owner["pgid"],owner["session"])
             or owned["worker"]!=primary or primary["start"][0]!=owner["start"][0] or primary["start"][1:]<owner["start"][1:]):
         raise Invalid("Harbor interpreter is not the owned process instance")
+    if owned["owner_observed"]!={**{key:owner[key] for key in ("pid","pgid","session")},"argv":warden}:
+        raise Invalid("The running owner did not observe the approved startup")
     nodes={str(owner["pid"]):{"instance":owner,"role":"owner","program":expected["owner_program"],
                              "argv":owned["launcher_argv"]},
            str(primary["pid"]):{"instance":primary,"role":"python","program":expected["python"],"argv":owned["argv"],
                                 "resolved_argv0":expected["python"]["path"]}}
-    if (not owned["launcher_argv"] or owned["launcher_argv"][0]!=expected["owner_program"]["path"]
-            or owned["launcher_argv"][-len(owned["argv"]):]!=owned["argv"]):
-        raise Invalid("Actual owner invocation does not bind native Harbor argv")
-    if not shim["path"].startswith(str(approved_path(native["attempt_dir"]))+"/native-docker-bin/") or not HASH.fullmatch(shim["sha256"]):
+    if shim["path"]!=str(attempt_dir/"native-docker-bin/docker") or not HASH.fullmatch(shim["sha256"]):
         raise Invalid("The attempt-local Docker shim was not approved before launch")
     raw_parents=native["process_parents"]
     if raw_parents.get(str(primary["pid"]))!=primary:
@@ -140,8 +151,9 @@ def validate_graph(expected,approved,owned,loaded,native,raw,*,command,shim,proo
             raise Invalid("Unexpected native process ancestry")
         expected_program=shim if role=="shim" else expected["programs"].get(role) if role!="system" else (
             expected["system_programs"].get(child_program["path"]))
-        if child_program!=expected_program or child_program["path"] not in {
-                item["argv"][0], item.get("resolved_argv0"),item.get("requested_argv0")}:
+        entry_matches=(item["argv"][0]==str(launcher_entry) if role=="python" else
+                       child_program["path"] in {item["argv"][0],item.get("resolved_argv0"),item.get("requested_argv0")})
+        if child_program!=expected_program or not entry_matches:
             raise Invalid("Native child executable does not match its actual argv and approved identity")
         if str(instance["ppid"]) in raw_parents and raw_parents[str(instance["ppid"])]!=parent["instance"]:
             raise Invalid("Raw subprocess record used a different parent launch instance")

@@ -189,9 +189,11 @@ def probe_views(root,task,seal,build,run_id,helper):
 
 def dependency_baseline(root,runtime,profile):
     from .images import docker_ready
+    from .runtime_binding import interpreter_context
 
     if current()!=CONTROLLER:
         raise Blocked("Only the real runtime can propose a dependency baseline")
+    interpreter_context(runtime)
     root.parent.mkdir(parents=True,exist_ok=True)
     root.mkdir(mode=0o700)
     engine=docker_ready()

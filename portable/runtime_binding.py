@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import zipfile
 
 from .integrity import Blocked, Invalid, identity, inventory, parse, path_key, read, sha, write
@@ -193,11 +194,37 @@ def approved_index(runtime, *, observed=None):
     return {"runtime":files,"project":release_inventory()}
 
 
+def interpreter_context(runtime, *, check_harbor=True):
+    """Identify the virtual environment even when its Python is a base-binary link."""
+    from importlib.util import find_spec
+    from .images import ROOT
+
+    runtime=runtime.resolve()
+    prefix=runtime/"venv"
+    entry=Path(sys.executable)
+    site=site_directory(runtime)
+    search=[Path(value).resolve() for value in sys.path if value]
+    base=runtime/"python"
+    if (not sys.flags.isolated or not sys.dont_write_bytecode or not entry.is_absolute()
+            or entry.parent.resolve()!=prefix/"bin" or Path(sys.prefix).resolve()!=prefix
+            or Path(sys.base_prefix).resolve()!=base or entry.resolve()!=(prefix/"bin/python").resolve()
+            or search.count(ROOT)!=1 or search.count(site)!=1 or any(not value for value in sys.path)
+            or any(path not in (ROOT,site) and not path.is_relative_to(base/"lib") for path in search)):
+        raise Blocked("Use the selected runtime's bootstrapped virtual environment for the Harbor controller")
+    if check_harbor:
+        spec=find_spec("harbor")
+        if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(site/"harbor"):
+            raise Blocked("Harbor is missing from the selected runtime's verified site-packages")
+    return {"entry":str(prefix/"bin"/entry.name),"prefix":str(prefix),"base_prefix":str(base),
+            "site":str(site),"search":[str(path) for path in search]}
+
+
 def current_binding(runtime, engine):
     from .images import ROOT, local_docker_env
     from .runtime import component_codex, component_python
 
     root=runtime.resolve()
+    controller=interpreter_context(root)
     boot=read(root/"bootstrap.json")
     record=root/"installed-files.json"
     if boot.get("installed_files_sha256")!=sha(record):
@@ -239,7 +266,7 @@ def current_binding(runtime, engine):
     interpreter=executable(component_python(root))
     harbor=executable(root/"venv/bin/harbor")
     codex=executable(component_codex(root))
-    owner=executable(__import__("sys").executable)
+    owner=executable(sys.executable)
     if owner!=interpreter:
         raise Blocked("Native subprocess controller must use the verified runtime interpreter")
     image_api=DarwinImages()
@@ -252,6 +279,7 @@ def current_binding(runtime, engine):
         code[name]["required"]=True
     return {"runtime_root":str(root),"project_root":str(ROOT),"bootstrap_sha256":sha(root/"bootstrap.json"),
             "installation_sha256":sha(record),"project_source":source_identity(),"engine":engine,
+            "controller":controller,
             "python":interpreter,"harbor":harbor,"codex":codex,"compose":compose,"modules":code,
             "owner_program":owner,"programs":{"python":interpreter,"docker":compose["docker"],"compose":compose["plugin"]},
             "system_programs":system,"native_cache":{"uuid":image_api.cache},
@@ -259,11 +287,11 @@ def current_binding(runtime, engine):
             "agent_selectors":["oracle","nop","portable.harbor_ingest:SubmissionIngest"]}
 
 
-def harbor_launch(executable, args, report):
+def harbor_launch(executable, args, report, *, interpreter=None, project=None):
     from .images import ROOT
     code=("import sys; sys.path.insert(0,sys.argv.pop(1)); "
           "from portable.runtime_binding import run_harbor; run_harbor()")
-    return [str(executable.with_name("python")),"-I","-B","-c",code,str(ROOT),
+    return [str(interpreter or executable.with_name("python")),"-I","-B","-c",code,str(project or ROOT),
             str(executable),str(report),*args]
 
 
@@ -304,6 +332,9 @@ def run_harbor():
     binding=read(out.parent/"execution-binding.json")
     shim=binding["shim"]
     expected=binding["approval"]
+    context=interpreter_context(runtime)
+    if context!={**expected["controller"],"entry":str(runtime/"venv/bin/python")}:
+        raise Blocked("Actual Harbor virtual environment differs from the approved runtime")
     natives=DarwinImages(track=True)
     if natives.cache!=expected["native_cache"]["uuid"]:
         raise Blocked("Native cache changed between preparation and launch")
@@ -329,7 +360,9 @@ def run_harbor():
     finally:
         try:
             write(out,{"python":executable(sys.executable),"harbor":executable(selected),"execution_origin":CONTROLLER,
-                       "argv":claim,"process":actual,"modules":loaded_files(runtime,ROOT),"children":children,
+                       "argv":claim,"process":actual,"controller":context,
+                       "process_startup_argv":sys.orig_argv,
+                       "modules":loaded_files(runtime,ROOT),"children":children,
                        "native_cache_uuid":natives.cache,
                        "native_images":[fingerprint(name,(runtime,),natives) for name in natives.snapshot()]})
         except (OSError,ValueError,RuntimeError) as error:

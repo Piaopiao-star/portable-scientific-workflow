@@ -208,6 +208,30 @@ class ScoreRecoveryTests(unittest.TestCase):
 
 
 class LauncherTests(unittest.TestCase):
+    def test_shell_selects_the_running_venv_and_ignores_outer_import_paths(self):
+        with tempfile.TemporaryDirectory() as stage:
+            root=Path(stage).resolve()
+            runtime=root/"with spaces"
+            base=runtime/"python/bin/python3.12"
+            base.parent.mkdir(parents=True)
+            base.symlink_to(sys.executable)
+            venv=runtime/"venv"
+            subprocess.run([sys.executable,"-I","-B","-m","venv","--without-pip",str(venv)],check=True,timeout=20)
+            shell=('. ./scripts/launcher.sh; select_runtime --runtime-root "$1"; select_python workflow; '
+                   'exec "$controller_python" -I -B -c "$2" "$project_root"')
+            probe=('import sys; sys.path.insert(0,sys.argv[1]); import portable.acceptance; '
+                   'print(sys.executable); print(sys.prefix); assert "foreign module" not in sys.path')
+            launch=["/bin/sh","-c",shell,"./scripts/workflow",str(runtime),probe]
+            env={"PATH":os.environ["PATH"],"PYTHONPATH":str(root/"foreign module")}
+            for override in ({},{"PORTABLE_BOOTSTRAP_PYTHON":str(venv/"bin/python")}):
+                result=subprocess.run(launch,cwd=ROOT,env={**env,**override},capture_output=True,text=True,timeout=15)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(result.stdout.splitlines(),[str(venv/"bin/python"),str(venv)])
+            (venv/"bin/python").unlink()
+            result=subprocess.run(launch,cwd=ROOT,env=env,capture_output=True,text=True,timeout=15)
+            self.assertEqual(result.returncode,2)
+            self.assertIn("virtual environment is missing or invalid",result.stderr)
+
     def test_runtime_resolution_and_old_or_missing_system_python(self):
         with tempfile.TemporaryDirectory() as stage:
             root = Path(stage).resolve()

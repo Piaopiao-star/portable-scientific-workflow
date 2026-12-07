@@ -23,7 +23,7 @@ def recovery_sources(audit):
     return {audit["label_object_sha256"],*audit["query_position_object_sha256"]}
 
 
-def scorer_parts(task,entries):
+def scorer_trees(task,entries):
     result={}
     for name in CORE:
         row=entries.get(name,{})
@@ -39,8 +39,45 @@ def scorer_parts(task,entries):
                 left=body[0].value
                 if isinstance(left,ast.Constant) and isinstance(left.value,str):
                     del body[0]
-        result[name]=identity(ast.dump(tree,include_attributes=False))
+        result[name]=tree
     return result
+
+
+def inert_tail(reference, candidate):
+    """Accept a preserved scoring core plus declarations with no import-time work."""
+    if len(candidate.body)<len(reference.body):
+        return False
+    core=candidate.body[:len(reference.body)]
+    if ast.dump(ast.Module(body=core,type_ignores=[]))!=ast.dump(reference):
+        return False
+    occupied=set()
+    for node in ast.walk(reference):
+        if isinstance(node,ast.Name):
+            occupied.add(node.id)
+        elif isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+            occupied.add(node.name)
+        elif isinstance(node,ast.alias):
+            occupied.add(node.asname or node.name.split(".")[0])
+    for node in candidate.body[len(core):]:
+        if isinstance(node,ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0],ast.Name):
+            name=node.targets[0].id
+            try:
+                ast.literal_eval(node.value)
+            except (TypeError,ValueError):
+                return False
+        elif isinstance(node,ast.FunctionDef):
+            args=node.args
+            arguments=[*args.posonlyargs,*args.args,*args.kwonlyargs,args.vararg,args.kwarg]
+            if (node.decorator_list or node.returns or node.type_params or args.defaults
+                    or any(args.kw_defaults) or any(arg and arg.annotation for arg in arguments)):
+                return False
+            name=node.name
+        else:
+            return False
+        if name in occupied or name.startswith("__"):
+            return False
+        occupied.add(name)
+    return True
 
 
 def frozen_relation(task,seal):
@@ -53,11 +90,9 @@ def frozen_relation(task,seal):
     use_original_lock=origin.get("data_lock_sha256")==audit["data_lock_sha256"]
     public_match=seal["hashes"]["public"]==audit["public_identity"]
     shared=recovery_sources(audit)<=originals or use_original_lock or public_match
-    current=scorer_parts(task,entries)
-    # The static scorer implementation is already release-anchored. Ignore
-    # formatting/comments/docstrings, but never execute the submitter's code.
-    reference=scorer_parts(REFERENCE,{name:{"type":"file","bytes":(REFERENCE/name).stat().st_size} for name in CORE})
-    matched=sorted(name for name,value in current.items() if reference.get(name)==value)
+    current=scorer_trees(task,entries)
+    reference=scorer_trees(REFERENCE,{name:{"type":"file","bytes":(REFERENCE/name).stat().st_size} for name in CORE})
+    matched=sorted(name for name,tree in current.items() if name in reference and inert_tail(reference[name],tree))
     instructions=(task/"instruction.md").read_text() if entries["instruction.md"]["bytes"]<=2_000_000 else ""
     contract=re.sub(r"\s+"," ",instructions.casefold())
     named_target=("cortical" in contract and "domain" in contract and

@@ -103,7 +103,7 @@ def bootstrap(profile, root):
         with tempfile.TemporaryDirectory(dir=root) as stage, tarfile.open(archive, "r:gz") as bundle:
             bundle.extractall(stage, filter="data")
             (Path(stage) / "python").rename(root / "python")
-    observed = subprocess.check_output([str(python), "--version"], text=True, timeout=15).strip()
+    observed = subprocess.check_output([str(python), "-I", "--version"], text=True, timeout=15).strip()
     if observed != "Python " + python_lock["version"]:
         raise Invalid("Python installation version differs from the lock")
     if codex_lock:
@@ -127,8 +127,9 @@ def bootstrap(profile, root):
         version = subprocess.check_output([str(binary), "--version"], text=True, timeout=15).strip()
         if version != "codex-cli " + codex_lock["version"]:
             raise Invalid("unexpected Codex version")
-    build_env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1"}
-    subprocess.run([str(python), "-B", "-m", "venv", "--clear", str(root / "venv")],
+    build_env={key:value for key,value in os.environ.items() if not key.startswith("PYTHON")}
+    build_env["PYTHONDONTWRITEBYTECODE"]="1"
+    subprocess.run([str(python), "-I", "-B", "-m", "venv", "--clear", str(root / "venv")],
                    check=True,env=build_env)
     requirements = [ROOT / "locks" / detected[1]]
     if profile == "macos-arm64":
@@ -139,17 +140,17 @@ def bootstrap(profile, root):
     if wheelhouse.exists():
         shutil.rmtree(wheelhouse)
     wheelhouse.mkdir()
-    subprocess.run([str(interpreter),"-B","-m","pip","--isolated","download","--index-url",
+    subprocess.run([str(interpreter),"-I","-B","-m","pip","--isolated","download","--index-url",
                     "https://pypi.org/simple/","--dest",str(wheelhouse),"--require-hashes","--only-binary=:all:",
                     *lock_args],check=True)
-    subprocess.run([str(interpreter),"-B","-m","pip","--isolated","install","--no-index","--find-links",
+    subprocess.run([str(interpreter),"-I","-B","-m","pip","--isolated","install","--no-index","--find-links",
                     str(wheelhouse),"--require-hashes","--only-binary=:all:",*lock_args],check=True)
-    subprocess.run([str(interpreter),"-B","-m","pip","--isolated","check"],check=True)
+    subprocess.run([str(interpreter),"-I","-B","-m","pip","--isolated","check"],check=True)
     result = {"status": "passed", "profile": profile, "python": observed,
               "lock_sha256": {p.name: sha(p) for p in requirements},
               "upstream_sha256": sha(ROOT / "locks/upstream.json")}
     if codex_lock:
-        harbor = subprocess.check_output([str(root / "venv/bin/harbor"), "--version"], text=True).strip()
+        harbor = subprocess.check_output([str(root / "venv/bin/harbor"), "--version"], text=True,env=build_env).strip()
         if "0.28.0" not in harbor:
             raise Invalid("installed Harbor is not the locked release")
         result.update(codex=version, harbor=harbor, codex_sha256=sha(binary))

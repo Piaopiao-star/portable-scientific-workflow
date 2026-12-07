@@ -32,7 +32,7 @@ select_runtime() {
 }
 
 supports_controller() {
-    "$1" -B -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' >/dev/null 2>&1
+    "$1" -I -B -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' >/dev/null 2>&1
 }
 
 select_python() {
@@ -42,17 +42,25 @@ select_python() {
         printf '%s\n' 'PORTABLE_BOOTSTRAP_PYTHON must name an executable Python 3.12 or newer.' >&2
         exit 2
     fi
+    if [ "${1-}" != bootstrap ] && { [ -e "$portable_root/bootstrap.json" ] || [ -e "$portable_root/venv" ]; }; then
+        controller_python="$portable_root/venv/bin/python"
+        if supports_controller "$controller_python"; then return 0; fi
+        printf '%s\n' "The installed controller virtual environment is missing or invalid. Run scripts/bootstrap for $portable_root." >&2
+        exit 2
+    fi
     controller_python="$portable_root/python/bin/python3.12"
     if supports_controller "$controller_python"; then return 0; fi
     controller_python=python3
     supports_controller "$controller_python"
 }
 
+controller_entry='import sys; sys.path.insert(0, sys.argv.pop(1)); from portable.cli import main; raise SystemExit(main())'
+
 launch_controller() {
     select_runtime "$@"
-    if ! select_python; then
+    if ! select_python "$1"; then
         printf '%s\n' "Python 3.12 or newer is required before loading the controller. Run scripts/bootstrap for $portable_root or set PORTABLE_BOOTSTRAP_PYTHON to an existing interpreter." >&2
         exit 2
     fi
-    PYTHONPATH="$project_root" exec "$controller_python" -B -m portable.cli "$@"
+    exec "$controller_python" -I -B -c "$controller_entry" "$project_root" "$@"
 }

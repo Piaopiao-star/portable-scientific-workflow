@@ -2,8 +2,8 @@
 set -eu
 . "$(dirname -- "$0")/launcher.sh"
 select_runtime "$@"
-if select_python; then
-    PYTHONPATH="$project_root" exec "$controller_python" -B -m portable.cli bootstrap "$@"
+if select_python bootstrap; then
+    exec "$controller_python" -I -B -c "$controller_entry" "$project_root" bootstrap "$@"
 fi
 boot_profile=
 boot_runtime=$portable_root
@@ -56,5 +56,5 @@ if [ ! -x "$boot_runtime/python/bin/python3.12" ]; then
     tar -xzf "$boot_asset" -C "$boot_temp"
     mv -- "$boot_temp/python" "$boot_runtime/python"
 fi
-PYTHONPATH="$project_root" "$boot_runtime/python/bin/python3.12" -B -m portable.cli bootstrap \
+"$boot_runtime/python/bin/python3.12" -I -B -c "$controller_entry" "$project_root" bootstrap \
     --profile "$boot_profile" --runtime-root "$boot_runtime"

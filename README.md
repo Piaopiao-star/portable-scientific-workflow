@@ -101,7 +101,7 @@ done
 
 [locks/upstream.json](locks/upstream.json) 保存官方渠道、制品 SHA256、版本和核查时间。Harbor 0.28.0、Codex 0.174.0 和 CPython 3.12.16 固定。准备、Harbor、科学镜像和 verifier 的 PyPI 脚本使用适用平台的完整精确版本和 wheel 哈希。哈希列表有多个上游制品时，由包管理器按本机 ABI 匹配。镜像基础层锁包含 OCI index、Linux arm64 manifest 与 config。基础环境的系统包以及镜像内置 pip 随基础镜像 digest 固定。Docker Desktop 作为 Mac 本机前置环境，由运行时探针验证功能与实际版本。
 
-所有 `scripts/` 入口按 `--runtime-root`、`PORTABLE_RUNTIME_ROOT`、项目根下 `.runtime/` 的顺序选择运行时根。显式相对路径及环境变量中的相对路径以命令工作目录为准。路径含空格时应加引号。启动器先尝试显式 `PORTABLE_BOOTSTRAP_PYTHON`，否则尝试选中运行时的 `python/bin/python3.12`，再尝试 PATH 上满足 3.12+ 的 `python3`。缺少可用解释器时，`bootstrap` 可以安装锁定解释器，其他入口会给出清楚的前置错误。该根包含独立 Python、venv、Codex 和按摘要缓存的下载。 `bootstrap` 用缓存重新建 venv 并核验锁。数据缓存命中仍强制核验尺寸和摘要。上游对象不可读、尺寸变动、摘要不符时停止，错误包含原始 URL。只有明确处置损坏缓存后才重新取原站。
+所有 `scripts/` 入口按 `--runtime-root`、`PORTABLE_RUNTIME_ROOT`、项目根下 `.runtime/` 的顺序选择运行时根。显式相对路径及环境变量中的相对路径以命令工作目录为准。路径含空格时应加引号。 `bootstrap` 安装环境时可使用锁定的独立 Python。完成安装后，A、B 和其他操作入口默认使用该根的 `venv/bin/python`，并以隔离模式加载当前项目。Harbor 预检逐项验证解释器入口、venv/base prefix、模块搜索路径和已装 Harbor。显式设置 `PORTABLE_BOOTSTRAP_PYTHON` 时，执行 Harbor 的入口仍要求同一已核运行时环境。安装前可用满足 3.12+ 的解释器运行无需 Harbor 的命令。运行时缺失或损坏时按错误提示运行 `bootstrap`。该根包含独立 Python、venv、Codex 和按摘要缓存的下载。 `bootstrap` 用缓存重新建 venv 并核验锁。数据缓存命中仍强制核验尺寸和摘要。上游对象不可读、尺寸变动、摘要不符时停止，错误包含原始 URL。只有明确处置损坏缓存后才重新取原站。
 
 例如可以为整组命令指定同一个含空格的运行时根。
 

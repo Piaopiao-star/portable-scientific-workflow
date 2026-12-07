@@ -345,7 +345,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
               "mac_validation_argv": MAC_VALIDATION,
               "mac_engineering_validation_argv": MAC_ENGINEERING_VALIDATION,
               "mac_validation_inputs": {
-                  "DEPENDENCY_SHA256":"operator-approved and run-external dependency approval digest, fixed before the canary",
+                  "DEPENDENCY_SHA256":"operator-approved, run-external digest of the default bootstrapped venv, its prefix and search paths, and native dependencies, fixed before the canary",
                   "BOOTSTRAP_SHA256":"independent run-external ledger digest of real completed bootstrap and exact cleanup",
                   "B_PREPARE_SHA256":"independently fixed inputs-only prepare.json digest before B starts",
                   "B_SEAL_SHA256":"independently fixed second prepare seal.json digest before B starts",

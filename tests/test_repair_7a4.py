@@ -17,6 +17,7 @@ from portable.evidence_origin import CONTROLLER, OFFLINE, offline_io
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.native_build import shim_source
 from portable.profiles import OFFICIAL, PROFILES
+from portable.runtime_binding import harbor_launch
 
 
 def coherent_invocation(root):
@@ -34,6 +35,11 @@ def coherent_invocation(root):
         approval[name]={"path":str(path),"sha256":sha(path)}
     approval["programs"]={key:approval[key] for key in ("python","docker","compose")}
     approval["owner_program"]=approval["python"]
+    runtime=Path(approval["runtime_root"])
+    approval["controller"]={"entry":str(runtime/"venv/bin/python"),"prefix":str(runtime/"venv"),
+                            "base_prefix":str(runtime/"python"),
+                            "site":str(runtime/"venv/lib/python3.12/site-packages"),
+                            "search":[approval["project_root"],str(runtime/"venv/lib/python3.12/site-packages")]}
     approved={"project":{},"runtime":{}}
     for name,path in (("harbor","harbor/__init__.py"),("harbor.trial.trial","harbor/trial/trial.py"),
                       ("harbor.agents.nop","harbor/agents/nop.py")):
@@ -72,11 +78,16 @@ def coherent_invocation(root):
     write(stage/"shim-execs/event.json",{"execution_origin":OFFLINE,"scope_sha256":scope,"instance":shim_pid,
           "script":binding["shim"],"image":approval["owner_program"],"docker_argv":docker_child["argv"],
           "start":clock(0),"end":clock(1),"exit":0})
+    startup=harbor_launch(Path(command[0]),command[1:],stage/"runtime-loaded.json",
+                          interpreter=approval["controller"]["entry"],project=approval["project_root"])
     own={"execution_origin":OFFLINE,"exit":0,"error_type":None,"pid":100,"pgid":100,
-         "owner":owner,"worker":launcher,"argv":[approval["python"]["path"],"fixture",*command],
+         "owner":owner,"worker":launcher,"argv":startup,
          "cleanup":{"confirmed":True,"initial_members":[]},"started":clock(0),"ended":clock(1)}
-    own["launcher_argv"]=[approval["python"]["path"],"warden",*own["argv"]]
+    own["launcher_argv"]=stage_ledger.warden_launch(approval["owner_program"]["path"],stage/".owner-launch",startup)
+    own["owner_observed"]={key:owner[key] for key in ("pid","pgid","session")}
+    own["owner_observed"]["argv"]=own["launcher_argv"]
     write(stage/"nop-owned.json",own)
+    write(stage/".owner-launch/startup",own["owner_observed"])
     write(stage/"native-cleanup.json",{"confirmed":True})
     write(stage/"observer.json",{"tempdir":str(stage/"tmp")})
     programs=[approval[key]["path"] for key in ("python","python","python","docker","compose")]
@@ -99,7 +110,8 @@ def coherent_invocation(root):
             if key!="loader_image_uuid"}
     loaded={"execution_origin":OFFLINE,"native_cache_uuid":Images.cache,"python":approval["python"],
             "harbor":approval["harbor"],"argv":command,"native_images":[python],"modules":modules,
-            "process":launcher,"children":[shim_child]}
+            "process":launcher,"children":[shim_child],"process_startup_argv":startup,
+            "controller":approval["controller"]}
     write(stage/"runtime-loaded.json",loaded)
     result={"subject":attempt,"execution_origin":OFFLINE,"exit":0,"error":None,"loader":{"status":"passed"},
             "started_utc":"2026-12-07T00:00:00Z","finished_utc":"2026-12-07T00:00:01Z",
@@ -118,6 +130,7 @@ class LoadedNativeGraph(unittest.TestCase):
             def run():
                 for key in ("runtime-loaded","native-loader"):
                     outcome[key.replace("-","_")+"_sha256"]=sha(stage/(key+".json"))
+                outcome["owned_sha256"]=sha(stage/"nop-owned.json")
                 report=root/"nop-command-result.json"
                 write(report,outcome)
                 # Final Engine is a substitute. The entire original dependency,
@@ -148,6 +161,15 @@ class LoadedNativeGraph(unittest.TestCase):
                 ("shim-execs/event.json",lambda row: row["instance"]["start"].__setitem__(2,0)),
                 ("approved-files.json",lambda row: row["runtime"].update({"harbor/trial/trial.py":"c"*64})),
                 ("execution-binding.json",lambda row: row["approval"]["compose"].update(plugin={})),
+                ("nop-owned.json",lambda row: row.update(argv=[row["argv"][0],"-I","-B","-c","pass"])),
+                ("nop-owned.json",lambda row: row["launcher_argv"].__setitem__(4,"pass")),
+                ("nop-owned.json",lambda row: row["launcher_argv"].pop(2)),
+                ("nop-owned.json",lambda row: row["argv"].__setitem__(5,"/wrong/project")),
+                ("nop-owned.json",lambda row: row["argv"].__setitem__(7,"/unrelated/attempt/runtime-loaded.json")),
+                ("nop-owned.json",lambda row: row["launcher_argv"].__setitem__(5,"/unrelated/attempt/.owner-launch")),
+                ("runtime-loaded.json",lambda row: row["process_startup_argv"].reverse()),
+                ("runtime-loaded.json",lambda row: row["controller"].update(prefix="/wrong/runtime")),
+                (".owner-launch/startup",lambda row: row["argv"].__setitem__(4,"pass")),
             ]
             for name,mutation in changes:
                 with self.subTest(file=name,case=changes.index((name,mutation))):
@@ -161,7 +183,9 @@ class LoadedNativeGraph(unittest.TestCase):
 
 class NativeFinalization(unittest.TestCase):
     def test_child_exit_loader_cleanup_and_failed_receipt_keep_separate_states(self):
-        for case in ("valid","unsupported","missing","nonzero","timeout","cancel","write_failure","lost_cleanup"):
+        for case in ("valid","unsupported","missing","nonzero","timeout","cancel","write_failure","lost_cleanup",
+                     "loader_interrupt","loader_system_exit","nonzero_then_cancel","registry_interrupt",
+                     "registry_write_failure","result_interrupt","nonzero_then_write_failure"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, offline_io():
                 root=Path(tmp).resolve(); stage=root/"nop-runtime"
                 runtime=root/"runtime"; args=PROFILES[OFFICIAL].receipt()
@@ -184,9 +208,10 @@ class NativeFinalization(unittest.TestCase):
                         if case!="lost_cleanup":
                             write(stage/"native-cleanup.json",{"confirmed":True})
                 def launch(*_args,**opts):
-                    write(opts["receipt"],{"exit":17 if case=="nonzero" else -15 if case in {"timeout","cancel"} else 0,
+                    nonzero=case.startswith("nonzero")
+                    write(opts["receipt"],{"exit":17 if nonzero else -15 if case in {"timeout","cancel"} else 0,
                                           "cleanup":{"confirmed":True}})
-                    if case=="nonzero":
+                    if nonzero:
                         raise subprocess.CalledProcessError(17,["anonymous"])
                     if case=="timeout":
                         raise subprocess.TimeoutExpired(["anonymous"],1)
@@ -197,9 +222,23 @@ class NativeFinalization(unittest.TestCase):
                         raise Blocked("anonymous missing current loader")
                     if case=="missing":
                         raise FileNotFoundError("anonymous missing trace")
+                    if case in {"loader_interrupt","nonzero_then_cancel"}:
+                        raise KeyboardInterrupt("anonymous dependency cancellation")
+                    if case=="loader_system_exit":
+                        raise SystemExit(9)
+                failed_writes=set()
                 def transaction(path,body):
-                    if case=="write_failure" and path.name=="nop-command-result.json":
+                    if case in {"write_failure","nonzero_then_write_failure"} and path.name=="nop-command-result.json":
                         raise PermissionError("anonymous publication write failure")
+                    if path.parent.name=="cleanup-index" and body.get("confirmed"):
+                        if case=="registry_write_failure":
+                            raise PermissionError("anonymous cleanup index write failure")
+                        if case=="registry_interrupt" and path not in failed_writes:
+                            failed_writes.add(path)
+                            raise KeyboardInterrupt("anonymous cleanup index cancellation")
+                    if case=="result_interrupt" and path.name=="nop-command-result.json" and path not in failed_writes:
+                        failed_writes.add(path)
+                        raise SystemExit(9)
                     write(path,body)
                 with (patch.object(acceptance,"install_shim",side_effect=install),
                       patch.object(acceptance,"harbor_env",return_value={}),
@@ -212,21 +251,39 @@ class NativeFinalization(unittest.TestCase):
                       patch.object(acceptance,"write",side_effect=transaction)):
                     call=lambda:acceptance.run_trial(Path("/offline/harbor"),root/"task",root,"nop","nop",
                                                       attempt_subject=attempt,runtime=runtime)
-                    if case in {"cancel","write_failure"}:
-                        with self.assertRaises(KeyboardInterrupt if case=="cancel" else PermissionError):
+                    raised={"cancel":KeyboardInterrupt,"write_failure":PermissionError,
+                            "loader_interrupt":KeyboardInterrupt,"loader_system_exit":SystemExit,
+                            "nonzero_then_cancel":subprocess.CalledProcessError,"registry_interrupt":KeyboardInterrupt,
+                            "result_interrupt":SystemExit,"nonzero_then_write_failure":subprocess.CalledProcessError}
+                    if case in raised:
+                        with self.assertRaises(raised[case]) as reported:
                             call()
+                        if case in {"loader_system_exit","result_interrupt"}:
+                            self.assertEqual(reported.exception.code,9)
+                        if case.startswith("nonzero"):
+                            self.assertEqual(reported.exception.returncode,17)
                     else:
                         call()
                 own=read(next((runtime/"cleanup-index").glob("*.json")))
-                self.assertEqual(own["confirmed"],case!="lost_cleanup")
-                if case=="write_failure":
+                self.assertEqual(own["confirmed"],case not in {"lost_cleanup","registry_write_failure"})
+                if case in {"lost_cleanup","registry_write_failure"}:
+                    with self.assertRaises(Blocked):
+                        stage_ledger.require_clean((runtime/"cleanup-index",))
+                if case in {"write_failure","nonzero_then_write_failure"}:
                     self.assertFalse((root/"nop-command-result.json").exists())
                     continue
                 result=read(root/"nop-command-result.json")
-                self.assertEqual(result["exit"],17 if case=="nonzero" else -15 if case in {"timeout","cancel"} else 0)
-                self.assertEqual(result["loader"]["status"],{"unsupported":"blocked","missing":"evidence_incomplete"}.get(case,"passed"))
-                self.assertEqual(result["error_type"],{"unsupported":"Blocked","missing":"FileNotFoundError","nonzero":"CalledProcessError",
-                    "timeout":"TimeoutExpired","cancel":"KeyboardInterrupt"}.get(case))
+                self.assertEqual(result["exit"],17 if case.startswith("nonzero") else -15 if case in {"timeout","cancel"} else 0)
+                unavailable={"missing","loader_interrupt","loader_system_exit","nonzero_then_cancel"}
+                self.assertEqual(result["loader"]["status"],"blocked" if case=="unsupported" else
+                                 "evidence_incomplete" if case in unavailable else "passed")
+                self.assertEqual(result["error_type"],{"unsupported":"Blocked","missing":"FileNotFoundError",
+                    "nonzero":"CalledProcessError","timeout":"TimeoutExpired","cancel":"KeyboardInterrupt",
+                    "loader_interrupt":"KeyboardInterrupt","loader_system_exit":"SystemExit",
+                    "nonzero_then_cancel":"CalledProcessError","registry_interrupt":"KeyboardInterrupt",
+                    "registry_write_failure":"PermissionError","result_interrupt":"SystemExit"}.get(case))
+                if case=="nonzero_then_cancel":
+                    self.assertEqual(result["secondary_errors"][0]["type"],"KeyboardInterrupt")
                 self.assertEqual(result["cleanup"]["confirmed"],case!="lost_cleanup")
 
 
@@ -237,7 +294,7 @@ class OwnedTimeout(unittest.TestCase):
             receipt=root/"timeout-owned.json"
             child=[sys.executable,"-I","-B","-c","import time; time.sleep(20)"]
             with self.assertRaises(subprocess.TimeoutExpired):
-                stage_ledger.run_owned(child,cwd=root,env={},timeout=.5,
+                stage_ledger.run_owned(child,cwd=root,env={},timeout=2,
                                        output=root/"timeout.log",receipt=receipt)
             record=read(receipt)
             self.assertEqual(record["error_type"],"TimeoutExpired")
@@ -402,22 +459,27 @@ class PublicRecoveryProtocol(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, offline_io():
             root=Path(tmp).resolve()
-            for label in ("original","cosmetic","different"):
+            for label in ("original","cosmetic","unused_constant","unused_function","shadowing","evaluated_default","different"):
                 run=root/label; (run/"private").mkdir(parents=True)
                 source=risk_review.audit_record()
                 write(run/"private/raw/retrieval.json",[{"sha256":value} for value in risk_review.recovery_sources(source)])
                 task=run/"draft/task"; shutil.copytree(OFFICIAL_TASK,task)
                 if label!="original":
                     core=task/"tests/public_score.py"
-                    if label=="cosmetic":
-                        core.write_text(core.read_text()+"\n# Cosmetic scorer revision.\n")
+                    additions={"cosmetic":"\n# Cosmetic scorer revision.\n",
+                               "unused_constant":"\n_anonymous_marker = ('example', 3)\n",
+                               "unused_function":"\ndef _anonymous_probe(value):\n    return value\n",
+                               "shadowing":"\nTHRESHOLDS = {}\n",
+                               "evaluated_default":"\ndef _anonymous_probe(value=unknown()):\n    return value\n"}
+                    if label in additions:
+                        core.write_text(core.read_text()+additions[label])
                     else:
                         core.write_text("def grade(*unused):\n    return {'dispersion_description': 'offline'}\n")
                 task_modes(task,prepare=True)
                 seal=workflow.seal_task(run,example={"name":label,"seed_commitment":identity(label)},profile_name=OFFICIAL)
                 actual,again=workflow.check_seal(run)
                 self.assertEqual(again,seal)
-                if label=="different":
+                if label in {"different","shadowing","evaluated_default"}:
                     self.assertEqual(assessment(seal)["state"],"pending")
                     self.assertEqual(seal["scientific_relation"]["status"],"shared_sources_unresolved")
                 else:
