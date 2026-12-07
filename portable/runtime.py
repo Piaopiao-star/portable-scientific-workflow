@@ -3,15 +3,17 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .images import ROOT
-from .integrity import HASH, Blocked, Invalid, path_key, read, sha, write
+from .integrity import HASH, Blocked, Invalid, path_key, read, real_directory, regular, sha, write
 
 PROFILES = {
     ("Darwin", "arm64"): ("macos-arm64", "prep-aarch64-apple-darwin.txt"),
@@ -87,6 +89,61 @@ def component_codex(root):
     return root.resolve() / "bin/codex"
 
 
+def install_packages(root,interpreter,requirements,tmp,build_env):
+    if real_directory(tmp).parent!=root:
+        raise Invalid("pip needs an attempt-local temporary directory")
+    cache=root/"pip-cache"
+    try:
+        real_directory(cache)
+    except FileNotFoundError:
+        real_directory(cache.parent)
+        cache.mkdir(mode=0o700)
+    # Reuse only this runtime's cache. Detect links without following them or
+    # sweeping the user's public pip cache.
+    for directory, names, files in os.walk(cache,followlinks=False):
+        for name in names:
+            real_directory(Path(directory)/name)
+        for name in files:
+            regular(Path(directory)/name)
+
+    wheelhouse=root/"wheels"
+    if wheelhouse.exists() or wheelhouse.is_symlink():
+        real_directory(wheelhouse)
+        shutil.rmtree(wheelhouse)
+    wheelhouse.mkdir()
+    lock_args=[arg for lock in requirements for arg in ("-r",str(lock))]
+    env={key:value for key,value in build_env.items()
+         if not key.startswith("PIP_") and key!="SOURCE_DATE_EPOCH"}
+    env.update(PIP_CONFIG_FILE=os.devnull,**{key:str(tmp) for key in ("TMPDIR","TMP","TEMP")})
+    pip=[str(interpreter),"-I","-B","-m","pip","--isolated","--disable-pip-version-check","--cache-dir",str(cache)]
+    calls=[
+        ["download","--index-url","https://pypi.org/simple/","--dest",str(wheelhouse),
+         "--require-hashes","--only-binary=:all:",*lock_args],
+        ["install","--no-index","--find-links",str(wheelhouse),"--require-hashes","--only-binary=:all:",*lock_args],
+        ["check"],
+    ]
+    cached=set()
+    downloaded=set()
+    for args in calls:
+        try:
+            command=subprocess.run([*pip,*args],check=True,env=env,text=True,
+                                   stdout=subprocess.PIPE if args[0]=="download" else None)
+        except subprocess.CalledProcessError as error:
+            if error.stdout:
+                sys.stdout.write(error.stdout)
+            raise
+        if args[0]=="download":
+            sys.stdout.write(command.stdout)
+            for line in command.stdout.splitlines():
+                match=re.match(r"\s*(Using cached|Downloading)\s+(\S+\.whl)(?=\s|$)",line)
+                if match:
+                    (cached if match[1]=="Using cached" else downloaded).add(match[2])
+    return {"cache_dir":str(cache),"temporary_dir":str(tmp),"configured_cache_scope":"selected_runtime_only",
+            "whole_host_write_set":"not_observed",
+            "config_file":os.devnull,"version_check":False,"argv":[[*pip,*args] for args in calls],
+            "download_stdout_cache_hits":sorted(cached),"download_stdout_downloads":sorted(downloaded)}
+
+
 def bootstrap(profile, root):
     detected = PROFILES.get((platform.system(), platform.machine()))
     if not detected or detected[0] != profile:
@@ -127,28 +184,20 @@ def bootstrap(profile, root):
         version = subprocess.check_output([str(binary), "--version"], text=True, timeout=15).strip()
         if version != "codex-cli " + codex_lock["version"]:
             raise Invalid("unexpected Codex version")
-    build_env={key:value for key,value in os.environ.items() if not key.startswith("PYTHON")}
+    build_env={key:value for key,value in os.environ.items() if not key.startswith(("PYTHON","PIP_"))}
     build_env["PYTHONDONTWRITEBYTECODE"]="1"
-    subprocess.run([str(python), "-I", "-B", "-m", "venv", "--clear", str(root / "venv")],
-                   check=True,env=build_env)
     requirements = [ROOT / "locks" / detected[1]]
     if profile == "macos-arm64":
         requirements.append(ROOT / "locks/harbor-macos-arm64.txt")
     interpreter = component_python(root)
-    lock_args=[arg for lock in requirements for arg in ("-r",str(lock))]
-    wheelhouse=root/"wheels"
-    if wheelhouse.exists():
-        shutil.rmtree(wheelhouse)
-    wheelhouse.mkdir()
-    subprocess.run([str(interpreter),"-I","-B","-m","pip","--isolated","download","--index-url",
-                    "https://pypi.org/simple/","--dest",str(wheelhouse),"--require-hashes","--only-binary=:all:",
-                    *lock_args],check=True)
-    subprocess.run([str(interpreter),"-I","-B","-m","pip","--isolated","install","--no-index","--find-links",
-                    str(wheelhouse),"--require-hashes","--only-binary=:all:",*lock_args],check=True)
-    subprocess.run([str(interpreter),"-I","-B","-m","pip","--isolated","check"],check=True)
+    with tempfile.TemporaryDirectory(dir=root,prefix=".pip-tmp-") as stage:
+        venv_env={**build_env,**{key:stage for key in ("TMPDIR","TMP","TEMP")}}
+        subprocess.run([str(python),"-I","-B","-m","venv","--clear",str(root/"venv")],
+                       check=True,env=venv_env)
+        pip_scope=install_packages(root,interpreter,requirements,Path(stage),build_env)
     result = {"status": "passed", "profile": profile, "python": observed,
               "lock_sha256": {p.name: sha(p) for p in requirements},
-              "upstream_sha256": sha(ROOT / "locks/upstream.json")}
+              "upstream_sha256": sha(ROOT / "locks/upstream.json"),"pip_scope":pip_scope}
     if codex_lock:
         harbor = subprocess.check_output([str(root / "venv/bin/harbor"), "--version"], text=True,env=build_env).strip()
         if "0.28.0" not in harbor:

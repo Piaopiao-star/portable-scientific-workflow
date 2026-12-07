@@ -7,11 +7,22 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
 
-from .integrity import Blocked, Invalid, identity, inventory, parse, path_key, read, sha, write
+from .integrity import Blocked, Invalid, identity, inventory, parse, path_key, read, real_directory, regular, sha, write
+
+
+ENTRY_CACHE_TAG = "cpython-312"
+PIP_WHEEL_INSTALLER = "pip/_internal/operations/install/wheel.py"
+COMPILE_ENTRY = """from importlib._bootstrap_external import _code_to_timestamp_pyc
+import sys
+source = sys.stdin.buffer.read()
+code = compile(source, sys.argv[1], "exec", dont_inherit=True, optimize=0)
+sys.stdout.buffer.write(_code_to_timestamp_pyc(code, int(sys.argv[2]), len(source)))
+"""
 
 
 def executable(path):
@@ -48,9 +59,34 @@ def site_directory(runtime):
     return sites[0]
 
 
-def validate_wheels(wheels, installed, requirements):
+def wheel_script(archive, name, distribution, digest, encoding, size, runtime):
+    data=archive.read(name)
+    member_hash=hashlib.sha256(data)
+    check=base64.urlsafe_b64encode(member_hash.digest()).decode().rstrip("=")
+    info=archive.getinfo(name)
+    permissions=info.external_attr>>16
+    if (archive.namelist().count(name)!=1 or stat.S_IFMT(permissions) not in (0,stat.S_IFREG)
+            or encoding!="sha256="+check or len(data)!=int(size)):
+        raise Invalid("Locked wheel script bytes or type differ from the wheel RECORD")
+    transform="identity"
+    if data.startswith(b"#!python"):
+        first,newline,rest=data.partition(b"\n")
+        if first.rstrip(b"\r") not in (b"#!python",b"#!pythonw") or not newline:
+            raise Invalid("Unsupported wheel Python script shebang")
+        data=b"#!"+os.fsencode(runtime/"venv/bin/python")+b"\n"+rest
+        transform="pip-python-shebang"
+    return {"distribution":distribution,"wheel_sha256":digest,"member":name,"member_sha256":member_hash.hexdigest(),
+            "scheme":"scripts","transform":transform,
+            "source_sha256":hashlib.sha256(data).hexdigest(),"source_bytes":len(data),
+            "mode":"0711" if permissions&0o111 else "0600"}
+
+
+def validate_wheels(runtime, requirements):
+    installed=real_directory(site_directory(runtime))
+    wheels=real_directory(runtime/"wheels")
     approved=locked_wheels(requirements)
     matched={}
+    scripts={}
     for wheel in sorted(wheels.glob("*.whl")):
         fingerprint=sha(wheel)
         if fingerprint not in approved:
@@ -68,14 +104,20 @@ def validate_wheels(wheels, installed, requirements):
                 path_key(name)
                 if name==record:
                     continue
-                if ".data/" in name:
-                    base,relative=name.split(".data/",1)
+                scheme_prefix=distribution.removesuffix(".dist-info")+".data/"
+                if name.startswith(scheme_prefix):
+                    relative=name.removeprefix(scheme_prefix)
                     zone,_,content=relative.partition("/")
                     if zone in {"purelib","platlib"}:
                         target=installed/content
+                    elif zone=="scripts" and content.endswith(".py"):
+                        if "/" in content or content.casefold() in scripts:
+                            raise Invalid("Wheel Python script has a conflicting or unsupported install path")
+                        script=wheel_script(archive,name,distribution,fingerprint,encoding,size,runtime)
+                        scripts[content.casefold()]=(content,script)
+                        continue
                     elif zone in {"data","scripts","headers"}:
-                        # pip uses scheme-specific paths and regenerates shebangs. They are
-                        # independently frozen in the complete installation/entry-point tree.
+                        # Other installed resources retain their existing inventory policy.
                         continue
                     else:
                         raise Invalid("Unsupported wheel installation data scheme")
@@ -89,28 +131,107 @@ def validate_wheels(wheels, installed, requirements):
         raise Invalid("Installed distribution has no matching locked wheel")
     if set(matched) - installed_dist:
         raise Invalid("Locked runtime wheel was not installed")
-    return matched
+    return matched,dict(scripts.values())
 
 
 def spec_digest(path):
     return base64.urlsafe_b64encode(bytes.fromhex(sha(path))).decode().rstrip("=")
 
 
-def installation(runtime):
+def installer_identity(runtime,site):
+    wheels=list((runtime/"python/lib/python3.12/ensurepip/_bundled").glob("pip-*.whl"))
+    if len(wheels)!=1:
+        raise Invalid("Pinned Python does not provide a unique bundled installer")
+    wheel=wheels[0]
+    with zipfile.ZipFile(wheel) as archive:
+        digest=hashlib.sha256(archive.read(PIP_WHEEL_INSTALLER)).hexdigest()
+    if sha(site/PIP_WHEEL_INSTALLER)!=digest:
+        raise Invalid("Installed pip wheel transformer differs from the pinned bundled installer")
+    return {"bundled_wheel":wheel.name,"wheel_sha256":sha(wheel),"script_installer_sha256":digest}
+
+
+def generated_entrypoints(runtime,site,bin_dir,scripts):
+    cache=bin_dir/"__pycache__"
+    real_directory(cache)
+    if stat.S_IMODE(cache.lstat().st_mode)!=0o700:
+        raise Invalid("Unexpected permissions on runtime entry-point cache directory")
+    expected={f"{Path(source).stem}.{ENTRY_CACHE_TAG}.pyc":source for source in scripts}
+    if not expected or {path.name for path in cache.iterdir()}!=set(expected):
+        raise Invalid("Unexpected file, directory or missing generated runtime entry-point cache")
+    result={"__pycache__":{"type":"directory","mode":"0700"}}
+    installer=installer_identity(runtime,site)
+    interpreter=runtime/"python/bin/python3.12"
+    for name,source in sorted(expected.items()):
+        source_file=bin_dir/source
+        generated=cache/name
+        source_info=regular(source_file)
+        cache_info=regular(generated)
+        claim=scripts[source]
+        raw=source_file.read_bytes()
+        if (format(stat.S_IMODE(source_info.st_mode),"04o")!=claim["mode"]
+                or len(raw)!=claim["source_bytes"] or hashlib.sha256(raw).hexdigest()!=claim["source_sha256"]):
+            raise Invalid("Installed wheel script does not match its approved source and mode: "+source)
+        if stat.S_IMODE(cache_info.st_mode)!=0o600:
+            raise Invalid("Unexpected generated runtime entry-point cache mode: "+name)
+        # pip casts compileall's input from the installed RECORD path, preserving
+        # the relative steps as part of co_filename even on a canonical root.
+        record_source=os.path.relpath(source_file,site)
+        record_cache=os.path.relpath(generated,site)
+        record_file=site/claim["distribution"]/"RECORD"
+        real_directory(record_file.parent)
+        regular(record_file)
+        with record_file.open(newline="",encoding="utf-8") as stream:
+            rows=[row for row in csv.reader(stream) if row and row[0] in (record_source,record_cache)]
+        installed_digest=base64.urlsafe_b64encode(bytes.fromhex(claim["source_sha256"])).decode().rstrip("=")
+        if sorted(rows)!=sorted([[record_source,"sha256="+installed_digest,str(len(raw))],[record_cache,"",""]]):
+            raise Invalid("Installed RECORD does not agree with the approved script/cache mapping")
+        compiled=subprocess.run([str(interpreter),"-I","-S","-B","-c",COMPILE_ENTRY,str(site/record_source),
+                                 str(source_info.st_mtime_ns//10**9)],input=raw,capture_output=True,
+                                check=True,timeout=15,env={}).stdout
+        if cache_info.st_size!=len(compiled) or generated.read_bytes()!=compiled:
+            raise Invalid("Generated entry-point bytecode does not match its approved compiler, header and body: "+name)
+        result[source]={"type":"file","mode":claim["mode"],"bytes":len(raw),
+                        "sha256":claim["source_sha256"],"wheel_source":claim}
+        result[f"__pycache__/{name}"]={"type":"file","mode":"0600","bytes":len(compiled),
+                                      "sha256":hashlib.sha256(compiled).hexdigest(),"source":source,
+                                      "record_path":record_cache,"invalidation":"timestamp","optimization":0,
+                                      "compiler":{"path":"python/bin/python3.12","sha256":sha(interpreter.resolve()),
+                                                  "cache_tag":ENTRY_CACHE_TAG},"installer":installer}
+    return result
+
+
+def installation(runtime,scripts,*,python_installation=None):
     site=site_directory(runtime)
+    real_directory(site)
+    bin_dir=real_directory(runtime/"venv/bin")
     paths={}
-    for path in sorted((runtime/"venv/bin").iterdir()):
-        if path.is_dir():
+    regular_names=set()
+    for path in sorted(bin_dir.iterdir()):
+        if path.name.casefold() in regular_names:
+            raise Invalid("Case-colliding runtime entry-point paths")
+        regular_names.add(path.name.casefold())
+        mode=path.lstat().st_mode
+        if path.name=="__pycache__":
+            paths.update(generated_entrypoints(runtime,site,bin_dir,scripts))
+        elif stat.S_ISDIR(mode):
             raise Invalid("Unexpected runtime entry-point directory")
-        if path.is_symlink():
+        elif path.suffix==".pyc":
+            raise Invalid("Unexpected runtime entry-point bytecode outside its approved cache")
+        elif stat.S_ISLNK(mode):
             target=path.resolve(strict=True)
             if not target.is_relative_to(runtime):
                 raise Invalid("Runtime interpreter links outside its locked root")
             paths[path.name]={"link":os.readlink(path),"sha256":sha(target)}
+        elif path.name in scripts:
+            # The complete script/cache pair comes from generated_entrypoints.
+            continue
         else:
             paths[path.name]={"sha256":sha(path)}
+    if scripts and "__pycache__" not in paths:
+        raise Invalid("Approved runtime entry-point scripts lack their generated cache")
     # Compiled module caches are part of this inventory too. Normal workflows use -B.
-    return {"site":inventory(site),"bin":paths,"python_installation":python_tree(runtime/"python")}
+    return {"site":inventory(site),"bin":paths,"python_installation":(
+        python_tree(runtime/"python") if python_installation is None else python_installation)}
 
 
 def python_tree(root):
@@ -169,14 +290,29 @@ def validate_python_source(runtime,archive,expected):
 
 
 def freeze(runtime, requirements, *, python_archive, python_sha256):
-    site=site_directory(runtime)
-    items=validate_wheels(runtime/"wheels",site,requirements)
-    tree=installation(runtime)
     python_source=validate_python_source(runtime,python_archive,python_sha256)
+    items,scripts=validate_wheels(runtime,requirements)
+    tree=installation(runtime,scripts)
+    if identity(tree["python_installation"])!=python_source:
+        raise Invalid("Pinned interpreter installation changed during freeze")
     result={"wheel_sources":items,"install_tree":tree,"install_sha256":identity(tree),
             "python_source":{"archive_sha256":python_sha256,"files_sha256":python_source}}
     write(runtime/"installed-files.json",result)
     return sha(runtime/"installed-files.json")
+
+
+def verify_installed_runtime(runtime,requirements,manifest):
+    # Check the compiler and stdlib before invoking the bytecode verifier.
+    observed_python=python_tree(runtime/"python")
+    if observed_python!=manifest["install_tree"]["python_installation"]:
+        raise Invalid("Pinned interpreter installation changed since bootstrap")
+    items,scripts=validate_wheels(runtime,requirements)
+    if items!=manifest["wheel_sources"]:
+        raise Invalid("Installed runtime wheel set differs from bootstrap")
+    observed=installation(runtime,scripts,python_installation=observed_python)
+    if observed!=manifest["install_tree"] or identity(observed)!=manifest["install_sha256"]:
+        raise Invalid("Actual installed runtime changed since bootstrap")
+    return observed
 
 
 def approved_index(runtime, *, observed=None):
@@ -190,8 +326,13 @@ def approved_index(runtime, *, observed=None):
     files.update({f"python/{name}":row["sha256"] for name,row in tree["python_installation"].items()
                   if "sha256" in row})
     files.update({f"venv/bin/{name}":row["sha256"] for name,row in tree["bin"].items()
-                  if "link" not in row})
-    return {"runtime":files,"project":release_inventory()}
+                  if "sha256" in row and "link" not in row})
+    index={"runtime":files,"project":release_inventory()}
+    derived={f"venv/bin/{name}":row for name,row in tree["bin"].items()
+             if name=="__pycache__" or name.startswith("__pycache__/") or "wheel_source" in row}
+    if derived:
+        index["entrypoint_cache"]=derived
+    return index
 
 
 def interpreter_context(runtime, *, check_harbor=True):
@@ -236,11 +377,7 @@ def current_binding(runtime, engine):
             manifest["python_source"]["files_sha256"]!=identity(manifest["install_tree"]["python_installation"])
             or sha(root/"downloads"/distribution)!=distribution):
         raise Invalid("Actual bootstrap did not bind the approved interpreter distribution")
-    if validate_wheels(root/"wheels",site_directory(root),locks)!=manifest["wheel_sources"]:
-        raise Invalid("Installed runtime wheel set differs from bootstrap")
-    observed=installation(root)
-    if observed!=manifest["install_tree"] or identity(observed)!=manifest["install_sha256"]:
-        raise Invalid("Actual installed runtime changed since bootstrap")
+    observed=verify_installed_runtime(root,locks,manifest)
     env=local_docker_env()
     selected=shutil.which("docker",path=env.get("PATH"))
     if not selected:
@@ -272,6 +409,7 @@ def current_binding(runtime, engine):
     image_api=DarwinImages()
     from .recovery import propose
     recovery=propose(engine,owner,compose["docker"],env,image_api)
+    index=approved_index(root,observed=observed)
     system={}
     for candidate in ("/bin/bash","/bin/sh","/usr/bin/git","/usr/bin/uname"):
         if Path(candidate).is_file():
@@ -285,7 +423,8 @@ def current_binding(runtime, engine):
             "python":interpreter,"harbor":harbor,"codex":codex,"compose":compose,"modules":code,
             "owner_program":owner,"programs":{"python":interpreter,"docker":compose["docker"],"compose":compose["plugin"]},
             "system_programs":system,"native_cache":{"uuid":image_api.cache},
-            "file_index_sha256":identity(approved_index(root,observed=observed)),
+            "file_index_sha256":identity(index),
+            **({"entrypoint_cache_sha256":identity(index["entrypoint_cache"])} if "entrypoint_cache" in index else {}),
             "agent_selectors":["oracle","nop","portable.harbor_ingest:SubmissionIngest"]}
 
 

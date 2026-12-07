@@ -105,6 +105,10 @@ done
 
 所有 `scripts/` 入口按 `--runtime-root`、`PORTABLE_RUNTIME_ROOT`、项目根下 `.runtime/` 的顺序选择运行时根。显式相对路径及环境变量中的相对路径以命令工作目录为准。路径含空格时应加引号。 `bootstrap` 安装环境时可使用锁定的独立 Python。完成安装后，A、B 和其他操作入口默认使用该根的 `venv/bin/python`，并以隔离模式加载当前项目。Harbor 预检逐项验证解释器入口、venv/base prefix、模块搜索路径和已装 Harbor。显式设置 `PORTABLE_BOOTSTRAP_PYTHON` 时，执行 Harbor 的入口仍要求同一已核运行时环境。安装前可用满足 3.12+ 的解释器运行无需 Harbor 的命令。运行时缺失或损坏时按错误提示运行 `bootstrap`。该根包含独立 Python、venv、Codex 和按摘要缓存的下载。 `bootstrap` 用缓存重新建 venv 并核验锁。数据缓存命中仍强制核验尺寸和摘要。上游对象不可读、尺寸变动、摘要不符时停止，错误包含原始 URL。只有明确处置损坏缓存后才重新取原站。
 
+`bootstrap` 对 pip download、install 和 check 显式使用所选 runtime 内的 `pip-cache` 和该次创建的临时目录。它禁用 pip 版本检查与外部 pip 配置，保留固定索引、wheel 哈希与无索引安装约束。新 runtime 建立自己的缓存，复用同一 runtime 时仍重验 wheel 哈希。安装回执记录实际 argv 和 pip 输出中可识别的下载与缓存命中，宿主机完整写入集合未观测。
+
+wheel 安装时由锁定 Python 脚本生成的 `venv/bin/__pycache__` 按实际文件封存。绑定会核验 wheel 原件、pip shebang 变换、脚本和缓存模式及完整字节码。正式启动前按同一规则重验，无法绑定来源、路径、类型或内容时停止相应阶段。
+
 例如可以为整组命令指定同一个含空格的运行时根。
 
 ```sh

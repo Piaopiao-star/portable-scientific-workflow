@@ -29,6 +29,20 @@ def approved_path(path):
 def approved_bytes(expected,approved):
     if identity(approved)!=expected["file_index_sha256"]:
         raise Invalid("Approved execution source-file manifest changed")
+    generated=approved.get("entrypoint_cache")
+    if generated is not None or "entrypoint_cache_sha256" in expected:
+        bin_cache="venv/bin/__pycache__"
+        if (not generated or identity(generated)!=expected.get("entrypoint_cache_sha256")
+                or generated.get(bin_cache)!={"type":"directory","mode":"0700"}):
+            raise Invalid("Approved generated entry-point inventory changed")
+        sources={key for key,row in generated.items() if "wheel_source" in row}
+        caches={key for key,row in generated.items() if "source" in row}
+        if (set(generated)!=sources|caches|{bin_cache} or len(caches)!=len(sources)
+                or not all(key.startswith(bin_cache+"/") and len(Path(key).parts)==4 for key in caches)
+                or not all(key.startswith("venv/bin/") and len(Path(key).parts)==3 for key in sources)
+                or {f"venv/bin/{generated[key]['source']}" for key in caches}!=sources
+                or any(generated[key]["sha256"]!=approved["runtime"].get(key) for key in sources|caches)):
+            raise Invalid("Approved generated entry points do not map to the indexed installed files")
     if identity(approved["project"])!=expected["project_source"]["source_tree_sha256"]:
         raise Invalid("Approved project tree does not match the sealed source")
     root=approved_path(expected["project_root"])

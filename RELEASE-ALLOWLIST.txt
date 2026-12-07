@@ -122,6 +122,7 @@ tests/test_repair_7a4.py
 tests/test_repair_d165.py
 tests/test_repair_e48.py
 tests/test_repair_ec18.py
+tests/test_runtime_binding.py
 tests/test_stage_b.py
 tests/test_workflow.py
 vendor/terminal-bench-science/.github/pull_request_template.md
