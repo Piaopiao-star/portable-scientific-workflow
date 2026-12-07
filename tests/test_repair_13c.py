@@ -109,7 +109,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(launcher.call_count,1)
 
     def test_public_launcher_drains_owned_local_group_and_refuses_unclean_followup(self):
-        with tempfile.TemporaryDirectory() as stage:
+        with tempfile.TemporaryDirectory() as stage, offline_io():
             root=Path(stage).resolve()
             stem=[sys.executable,"-I","-B","-c"]
             stage_ledger.run_owned([*stem,"print('complete')"],cwd=root,env={},timeout=8,

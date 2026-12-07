@@ -435,7 +435,7 @@ def archive_origin(raw):
 
 def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     from .official import verify_official_receipt
-    from .acceptance import verify_baselines_receipt
+    from .acceptance import verify_archived_ingest_recovery, verify_baselines_receipt
     from .images import verified_build
     from .judge.public_boundary import verify_helper
     from .judge.public_fixture import verify_public_fixture
@@ -445,6 +445,8 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     binding = subject(seal, run_id)
     state_path, reproduction = raw / "state.json", raw / "reproduction.json"
     official = runtime = network = build_hash = state = None
+    ingests=tuple(raw/name for name in ("oracle-replay","comparator-harbor")
+                  if (raw/name/"receipt.json").is_file())
     if state_path.is_file():
         if reproduction.exists():
             raise Invalid("private delivery mixes workflow and standalone controller records")
@@ -494,10 +496,13 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     if official:
         location, checksum = official
         collected.append(verify_official_receipt(location, seal, task, run_id, checksum))
+    approved_runtime=None
+    if (network or runtime or ingests) and scope=="live_controller":
+        from .preflight import verify_archived_target
+        approved_runtime=verify_archived_target(raw,task,seal,run_id)["runtime"]
+        for destination in ingests:
+            verify_archived_ingest_recovery(destination,seal,run_id,approved_runtime,scope)
     if network or runtime:
-        if scope=="live_controller":
-            from .preflight import verify_archived_target
-            verify_archived_target(raw,task,seal,run_id)
         if not build_hash or sha(raw / "build/receipt.json") != build_hash:
             raise Invalid("archived image receipt does not match the run proof")
         build = verified_build(task, seal, raw / "build")
@@ -508,7 +513,8 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
         if not official:
             raise Invalid("Runtime or network cannot precede this task's official checks")
         if runtime:
-            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id, runtime, engine_id=engine, task=task))
+            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id, runtime, engine_id=engine, task=task,
+                                                       approved_runtime=approved_runtime))
         if network:
             location, checksum = network
             collected.append(verify_public_fixture(location, seal, run_id, checksum, build,

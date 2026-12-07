@@ -21,8 +21,8 @@ STAGING_PHRASE = b"portable preflight marker\n"
 
 
 @contextmanager
-def _canary_capability(run, seal):
-    token = _CANARY.set((run, seal["task_identity"]))
+def _canary_capability(run, seal, runtime_approval=None):
+    token = _CANARY.set((run, seal["task_identity"],runtime_approval))
     try:
         yield
     finally:
@@ -30,7 +30,8 @@ def _canary_capability(run, seal):
 
 
 def canary_allowed(run, seal):
-    return _CANARY.get() == (run.resolve(), seal["task_identity"])
+    current_canary=_CANARY.get()
+    return bool(current_canary and current_canary[:2]==(run.resolve(),seal["task_identity"]))
 
 
 def canary_task(root, profile):
@@ -84,8 +85,10 @@ def closure(runtime, engine):
     return current_binding(runtime,engine)
 
 
-def dependency_record(root,runtime,engine):
+def dependency_record(root,runtime,engine,*,approved):
     result=closure(runtime,engine)
+    if result!=approved:
+        raise Blocked("Native dependencies differ from the externally approved bootstrap basis")
     write(root/"runtime-closure.json",result)
     return result
 
@@ -140,7 +143,8 @@ def verify_bootstrap(root,expected,runtime,profile,*,engine=None):
     build=verified_build(task,seal,ev/"build")
     if profile.name==OFFICIAL:
         verify_helper(ev/"canary/public-helper.json",seal,row["run_id"],engine,live=True)
-    verify_baselines_receipt(ev/"native",seal,row["run_id"],row["baseline_sha256"],engine_id=engine,task=task)
+    verify_baselines_receipt(ev/"native",seal,row["run_id"],row["baseline_sha256"],engine_id=engine,task=task,
+                             approved_runtime=facts)
     verify_loaded_materials(ev/"native")
     verify_target_probes(ev/"boundary",ev/"modes",seal,build,row["run_id"],row["helper_image"])
     require_clean((ev,runtime/"cleanup-index"))
@@ -253,7 +257,7 @@ def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None
         helper=None
         if profile.name==OFFICIAL:
             helper=prepare_helper(canary,seal,run_id,engine)["image"]["id"]
-        with _canary_capability(canary,seal):
+        with _canary_capability(canary,seal,runtime_facts):
             build=fresh_build(task,seal,ev/"build")
             probe_views(ev,task,seal,build,run_id,helper)
             from .judge.fixture import full_attempt
@@ -347,7 +351,7 @@ def target(run,runtime,task,seal,run_id,root,expected):
 
 def require_target(run,runtime,task,seal,run_id):
     if canary_allowed(run,seal):
-        return
+        return {"runtime":_CANARY.get()[2]}
     from .images import docker_ready, verified_build
     from .judge.public_boundary import verify_helper
 
@@ -425,7 +429,7 @@ def verify_archived_target(run,task,seal,run_id):
         if helper!=row["helper_image"] or canary_helper!=bootstrap_row["helper_image"]:
             raise Invalid("Archived preflight helper changed")
     verify_baselines_receipt(base/"native",canary,basis["run_id"],bootstrap_row["baseline_sha256"],
-                             engine_id=engine,task=legacy_task)
+                             engine_id=engine,task=legacy_task,approved_runtime=bootstrap_row["runtime"])
     verify_target_probes(base/"boundary",base/"modes",canary,canary_build,basis["run_id"],bootstrap_row["helper_image"])
     verify_target_probes(folder/"probes/boundary",folder/"probes/modes",seal,build,run_id,row["helper_image"])
     require_clean((run,))

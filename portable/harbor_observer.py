@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 from .evidence_origin import require_origin
-from .integrity import Invalid, identity, parse, read, sha, write
+from .integrity import Blocked, Invalid, identity, parse, read, sha, write
 from .native_build import verify_native_build, verify_sidecar_image
 from .network_controls import (CONTAINER_CLOCK, HOST, METHOD, TARGETS, clock_sample, host_request_batch, host_window,
                                issue_pin, pinned_request, pinned_tls, range_clock, request_batch, time_span, validate_pair_set)
@@ -415,8 +415,11 @@ class DockerEventConnection(http.client.HTTPConnection):
 
 
 @contextmanager
-def observe(job, root, env, *, subject, task):
+def observe(job, root, env, *, subject, task, recovery=None):
     """A successful Engine HTTP handshake precedes Harbor; observers have bounded shutdown."""
+    if recovery is None:
+        raise Blocked("Missing qualified native observer recovery capability")
+    recovery.require_scope(subject,root,env)
     stream = root / "docker-events.jsonl"
     captured = root / "inspect"
     captured.mkdir()
@@ -426,7 +429,6 @@ def observe(job, root, env, *, subject, task):
     ended = threading.Event()
     conn = response = engine_socket = reader = timer = None
     stream_open, engine = False, None
-    options = {"env": env, "text": True, "timeout": 8, "capture_output": True}
 
     def watch():
         while not done.is_set():
@@ -437,11 +439,8 @@ def observe(job, root, env, *, subject, task):
                 failures.append("tmp watch: " + str(error))
             done.wait(0.03)
 
-    def docker(*args):
-        result = subprocess.run(["docker", *args], **options)
-        if result.returncode:
-            raise Invalid(f"Docker {args[0]} returned {result.returncode}: {result.stderr[:300]}")
-        return result.stdout
+    def docker(*args, cleanup=False):
+        return recovery.docker(args,cleanup=cleanup)
 
     def inspect(cid, project, service, role):
         try:
@@ -554,7 +553,7 @@ def observe(job, root, env, *, subject, task):
                 output = roles["output_content"]
                 probe["output_content"] = {k: probe["content"].pop(k) for k in output}
             write(captured / (cid + ".probe.json"), probe)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, KeyError, Blocked, subprocess.SubprocessError) as error:
             failures.append(f"live {service} {cid}: {error}")
 
     def capture():
@@ -631,11 +630,13 @@ def observe(job, root, env, *, subject, task):
         if conn:
             conn.close()
         residual = {}
-        cleanup = {"confirmed":False,"projects":[],"removed":[],"left":[],"errors":[]}
+        cleanup = {"confirmed":False,"projects":[],"removed":[],"left":[],"errors":[],
+                   "recovery_scope_sha256":identity(recovery.scope),"engine":engine,
+                   "endpoint":recovery.plan["endpoint"]}
         from .stage_ledger import clock
         cleanup["started"]=clock()
         try:
-            if docker("info","--format","{{.ID}}").strip()!=engine or not stream_open:
+            if not stream_open or docker("info","--format","{{.ID}}",cleanup=True).strip()!=engine:
                 raise Invalid("Native cleanup cannot verify the originating Engine")
             candidates=set(project for _,project in inspections.values())
             if job.is_dir():
@@ -643,26 +644,29 @@ def observe(job, root, env, *, subject, task):
                     if trial_root.is_dir() and not trial_root.is_symlink():
                         candidates.update(projects(trial_root.name))
             cleanup["projects"]=sorted(candidates)
+            recovery.allow_projects(candidates,inspections)
             for project in sorted(candidates):
                 exact="label="+PROJECT_KEY+"="+project
                 for kind,listing in (("container",("ps","-aq","--no-trunc")),("network",("network","ls","-q","--no-trunc")),("volume",("volume","ls","-q"))):
-                    for obj in docker(*listing,"--filter",exact).split():
+                    for obj in docker(*listing,"--filter",exact,cleanup=True).split():
                         valid=re.fullmatch(r"[a-f0-9]{64}",obj) if kind!="volume" else re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}",obj)
                         if not valid:
                             raise Invalid("Unexpected native cleanup object identity")
-                        details=parse(docker(kind,"inspect","--format","{{json .}}",obj))
+                        details=parse(docker(kind,"inspect","--format","{{json .}}",obj,cleanup=True))
                         labels=details["Config"]["Labels"] if kind=="container" else details["Labels"]
                         if labels.get(PROJECT_KEY)!=project:
                             raise Invalid("Native cleanup object changed owner")
-                        docker(kind,"rm",*(["-f"] if kind=="container" else []),obj)
+                        if docker("info","--format","{{.ID}}",cleanup=True).strip()!=engine:
+                            raise Invalid("Native cleanup Engine changed before removing an owned object")
+                        docker(kind,"rm",*(["-f"] if kind=="container" else []),obj,cleanup=True)
                         cleanup["removed"].append({"kind":kind,"id":obj,"project":project})
-                    for obj in docker(*listing,"--filter",exact).split():
+                    for obj in docker(*listing,"--filter",exact,cleanup=True).split():
                         cleanup["left"].append({"kind":kind,"id":obj,"project":project})
             for cid in inspections:
-                residual[cid]=cid in docker("ps","-aq","--no-trunc","--filter",f"id={cid}").split()
+                residual[cid]=cid in docker("ps","-aq","--no-trunc","--filter",f"id={cid}",cleanup=True).split()
             cleanup["confirmed"]=not cleanup["left"] and not any(residual.values()) and not any(
                 thread and thread.is_alive() for thread in (reader,timer,*workers))
-        except (OSError,KeyError,TypeError,ValueError,subprocess.SubprocessError) as error:
+        except (OSError,KeyError,TypeError,ValueError,Blocked,subprocess.SubprocessError) as error:
             cleanup["errors"].append(type(error).__name__+": "+str(error)[:180])
             failures.append("cleanup probe: "+str(error)[:180])
         finally:

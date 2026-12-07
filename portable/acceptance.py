@@ -19,7 +19,7 @@ from .native_build import install_shim, role_contracts
 from .images import ROOT, docker_ready, local_docker_env
 from .integrity import HASH, OUTPUT_CAP, Blocked, Invalid, identity, inventory, read, real_directory, sha, subtree, verify, write
 from .workflow import check_seal
-from .stage_ledger import clock, elapsed, phase as ledger_phase, require_clean, run_owned
+from .stage_ledger import clock, elapsed, failure, phase as ledger_phase, raise_operation, require_clean, run_owned
 
 INGEST_SELECTOR = "portable.harbor_ingest:SubmissionIngest"
 TRIAL_AGENTS = {"oracle": "oracle", "nop": "nop", INGEST_SELECTOR: "submission-ingest"}
@@ -346,6 +346,7 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
     observer_started=False
     registry=None
     child_exit=None
+    recovery=None
     if runtime is not None:
         registry=runtime/"cleanup-index"/f"{uuid4().hex}.json"
     cleanup={"owned":"not_started","engine":"not_started","confirmed":False}
@@ -356,7 +357,8 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
         if primary is None:
             primary=error
         elif error is not primary:
-            errors.append({"stage":stage,"type":type(error).__name__,"reason":str(error)})
+            facts=failure(error)
+            errors.append({"stage":stage,"type":facts.pop("error_type"),"reason":str(error),**facts})
 
     def digest(path):
         try:
@@ -387,7 +389,7 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
         if Path(resolved)!=tmp or Path(resolved).resolve()!=tmp.resolve():
             raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")
         write(command_path,{"argv":command,"tempfile_gettempdir":resolved})
-        if live:
+        if live or attempt_subject.get("runtime_closure",{}).get("recovery"):
             approval=attempt_subject["runtime_closure"]
             files=approved_index(Path(approval["runtime_root"]))
             from .execution_graph import approved_bytes
@@ -395,17 +397,20 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
             write(observation/"approved-files.json",files)
             write(observation/"execution-binding.json",{"approval":approval,
                    "attempt_sha256":identity(attempt_subject),"shim":resolved_program(observation/"native-docker-bin/docker")})
+            if current()!="offline_synthetic" or approval.get("recovery"):
+                from .recovery import qualify
+                recovery=qualify(attempt_subject,observation,observer_env)
             trace=str(observation/"native-loader.log")
             env.update(DYLD_PRINT_LIBRARIES="1",DYLD_PRINT_TO_FILE=trace,PORTABLE_LOADER_LOG=trace)
         # The observer has its own controller process tree, separate from the owned
         # Harbor trace. Its commands never become members of the Harbor launch graph.
         observer_started=True
-        with observe(destination/"jobs"/name,observation,observer_env,subject=attempt_subject,task=task):
+        with observe(destination/"jobs"/name,observation,observer_env,subject=attempt_subject,task=task,recovery=recovery):
             runner_called=True
             try:
                 run_owned(harbor_launch(executable,args,observation/"runtime-loaded.json"),
                           cwd=ROOT,env=env,timeout=budget,output=destination/(name+".log"),receipt=owned,
-                          owner_scratch=observation/".owner-launch")
+                          owner_scratch=observation/".owner-launch",recovery=recovery)
                 child_exit=0
             except BaseException as error:
                 remember("child",error)
@@ -437,7 +442,15 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
             except BaseException as error:
                 loader={"status":"blocked" if isinstance(error,Blocked) else "evidence_incomplete",
                         "type":type(error).__name__,"reason":str(error)}
+                if isinstance(error,SystemExit):
+                    loader["error_code"]=failure(error)["error_code"]
                 remember("dependency_observation",error)
+        if recovery is not None:
+            try:
+                recovery.finish(observation/"recovery-actions.json",
+                                owner=recovery.owner,engine=read(native_cleanup) if native_cleanup.is_file() else None)
+            except BaseException as error:
+                remember("recovery_evidence",error)
         native_sha=digest(native_cleanup)
         if registry is not None:
             publish(registry,lambda:{"confirmed":cleanup["confirmed"],"cleanup":cleanup,
@@ -446,10 +459,19 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
         observed_digests={"owned_sha256":digest(owned),"native_cleanup_sha256":native_sha,
                           "native_loader_sha256":digest(observation/"native-loader.json"),
                           "runtime_loaded_sha256":digest(observation/"runtime-loaded.json"),
+                          "recovery_actions_sha256":digest(observation/"recovery-actions.json"),
                           "observer_sha256":digest(observer),"command_sha256":digest(command_path)}
+        def outcome():
+            if primary is not None:
+                return failure(primary)
+            if not cleanup["confirmed"]:
+                return {"status":"evidence_incomplete","exit":1}
+            return {"status":"completed","exit":0}
+
         published=publish(command_result,lambda:{"subject":attempt_subject,"exit":child_exit,
                 "error":str(primary) if primary is not None else None,
                 "error_type":type(primary).__name__ if primary is not None else None,
+                "operation":outcome(),
                 "loader":loader,"cleanup":cleanup,"secondary_errors":errors,
                 "started_utc":started,"finished_utc":datetime.now(timezone.utc).isoformat(),
                 "started_clock":started_clock,"finished_clock":clock(),
@@ -460,10 +482,11 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
             primary.add_note(f"Native command evidence could not be published to {command_result.name}")
             for error in errors:
                 primary.add_note(f"{error['stage']}: {error['type']}: {error['reason']}")
-            raise primary
+            raise_operation(primary)
     if primary is not None and (not runner_called or abort or isinstance(primary,InterruptedError)):
-        raise primary
-    return {"observer_sha256":artifact_digest(observer),"command_result_sha256":artifact_digest(command_result)}
+        raise_operation(primary)
+    return {"status":outcome()["status"],"operation_exit":outcome()["exit"],"observer_sha256":artifact_digest(observer),
+            "command_result_sha256":artifact_digest(command_result)}
 
 
 def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id, origin=None, task=None, original_task=None, runtime_closure=None):
@@ -560,6 +583,11 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
                 raise Invalid("Raw native process graph or executable material changed")
             if receipt["owner_observed"]!=read(owned.parent/".owner-launch/startup"):
                 raise Invalid("The raw owner startup record differs from its receipt")
+            if attempt["execution_origin"]!="offline_synthetic" or "recovery" in binding["approval"]:
+                from .recovery import verify_recovery
+                if command_result["recovery_actions_sha256"]!=sha(owned.parent/"recovery-actions.json"):
+                    raise Invalid("The raw native recovery record changed")
+                verify_recovery(owned.parent,attempt,attempt_path,receipt,cleanup)
             expected=attempt["runtime_closure"]
             from .native_build import shim_source
             import hashlib
@@ -586,7 +614,7 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
         return {"status": "evidence_incomplete", "reason": str(error)}
 
 
-def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=None, task=None):
+def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=None, task=None, approved_runtime=None):
     if sha(destination / "receipt.json") != expected:
         raise Invalid("Harbor acceptance differs from the trusted receipt")
     result = read(destination / "receipt.json")
@@ -597,6 +625,9 @@ def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=N
             or result.get("status") != "passed" or set(result["trials"]) != {"oracle", "nop"}
             or result["lint_sha256"] != sha(destination / "lint.json") or read(destination / "lint.json") != []):
         raise Invalid("Harbor acceptance has no trusted proof for this frozen run")
+    if scope!="offline_synthetic" and approved_runtime is None:
+        from .preflight import verify_archived_target
+        approved_runtime=verify_archived_target(destination.parent,task,seal,run_id)["runtime"]
     for agent, reward in (("oracle", 1), ("nop", 0)):
         row = result["trials"][agent]
         from .integrity import path_key
@@ -623,8 +654,11 @@ def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=N
         dependency=destination/"runtime-closure.json"
         if scope!="offline_synthetic" and (not dependency.is_file() or sha(dependency)!=result.get("runtime_closure_sha256")):
             raise Invalid("Missing native runtime actual dependency binding")
+        facts=read(dependency) if dependency.is_file() else None
+        if scope!="offline_synthetic" and (facts is None or facts!=approved_runtime):
+            raise Invalid("Native recovery origin differs from the independently anchored dependency baseline")
         attempt = attempt_subject(seal, run_id, agent, "baselines/" + agent, engine_id=result["docker_engine_id"], origin=scope, task=task,
-                                  original_task=raw["task_id"]["path"],runtime_closure=read(dependency) if dependency.is_file() else None)
+                                  original_task=raw["task_id"]["path"],runtime_closure=facts)
         engineering = check_trial_engineering(destination, agent, row["engine_observation"], attempt,
                                               row["trial"], from_seal(seal))
         if engineering["status"] != "passed" or engineering != row["engineering"]:
@@ -668,8 +702,8 @@ def baseline_trials(run, runtime, destination, *, engine_id, run_id, progress):
     from .preflight import dependency_record, require_target
     runtime_facts = None
     if current()!="offline_synthetic":
-        require_target(run,runtime,task,seal,run_id)
-        runtime_facts=dependency_record(destination,runtime,engine_id)
+        approval=require_target(run,runtime,task,seal,run_id)["runtime"]
+        runtime_facts=dependency_record(destination,runtime,engine_id,approved=approval)
     progress.update(subject=subject(seal, run_id),task_identity=seal["task_identity"])
     with verifier_serial(runtime):
         require_clean((run, runtime / "cleanup-index"))
@@ -683,8 +717,8 @@ def baseline_trials(run, runtime, destination, *, engine_id, run_id, progress):
         for name, expected in (("oracle", 1), ("nop", 0)):
             attempt = attempt_subject(seal, run_id, name, "baselines/" + name, engine_id=engine_id, task=task, runtime_closure=runtime_facts)
             progress["remaining_phases"][name] = "started"
-            if runtime_facts and dependency_record(destination,runtime,engine_id)!=runtime_facts:
-                raise Blocked("Same-runtime Harbor dependency changed between Oracle and Nop")
+            if runtime_facts:
+                dependency_record(destination,runtime,engine_id,approved=runtime_facts)
             with ledger_phase(destination / "phase-ledger", name, binding=attempt,
                               remaining=tuple(k for k,v in progress["remaining_phases"].items() if v=="not_run")) as ledger:
                 observations = run_trial(executable, task, destination, name, name, attempt_subject=attempt, runtime=runtime)
@@ -720,21 +754,39 @@ def bytes_only(entries):
             for key, row in sorted(entries.items()) if row["type"] == "file"]
 
 
+def verify_archived_ingest_recovery(destination,seal,run_id,approval,scope):
+    receipt=read(destination/"receipt.json")
+    require_origin(scope,receipt)
+    if scope=="offline_synthetic" or receipt["status"]!="passed":
+        return
+    attempt=receipt["subject"]
+    if (receipt["producer"]!="harbor_output_ingest_v2" or receipt["task_identity"]!=seal["task_identity"]
+            or attempt["run_id"]!=run_id or attempt["runtime_closure"]!=approval
+            or read(destination/"runtime-closure.json")!=approval
+            or attempt["agent_selector"]!=INGEST_SELECTOR):
+        raise Invalid("Archived ingest recovery does not use the approved run and runtime")
+    gate=check_trial_engineering(destination,"submission",receipt["engine_observation"],attempt,
+                                 receipt["trial"],from_seal(seal))
+    if gate["status"]!="passed" or gate!=receipt["engineering"]:
+        raise Invalid("Archived ingest recovery evidence did not pass qualification")
+
+
 def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id, origin=None, run_id=None):
     task, seal = check_seal(run)
     require_engine(engine_id)
     executable = harbor_cli(runtime)
     task_source = task_receipt(executable, task)
     from .preflight import dependency_record, require_target
-    if current()!="offline_synthetic":
-        require_target(run,runtime,task,seal,run_id or run.name)
+    live=current()!="offline_synthetic"
+    if live:
+        approval=require_target(run,runtime,task,seal,run_id or run.name)["runtime"]
     entries = inventory(output, cap=OUTPUT_CAP)
     destination.mkdir(mode=0o700)
     stage = destination / "frozen-output"
     shutil.copytree(output, stage)
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
-    runtime_facts=dependency_record(destination,runtime,engine_id) if current()!="offline_synthetic" else None
+    runtime_facts=dependency_record(destination,runtime,engine_id,approved=approval) if live else None
     attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind, runtime_closure=runtime_facts,
                               output=identity(entries), output_files=entries, engine_id=engine_id, task=task)
     with verifier_serial(runtime):

@@ -155,8 +155,9 @@ def run_phase(run,stage,runtime_root,operation):
     with phase(root,stage,binding=context) as ledger:
         result=operation()
         ledger["result_status"]=result.get("status",result.get("state"))
-        if result.get("status")=="user_author_draft":
-            ledger["exit"]=1
+        ledger["exit"]=result_exit(result)
+        if ledger["exit"]:
+            ledger["status"]=result["status"]
         if "reward" in result:
             ledger["reward"],ledger["reward_valid"]=result["reward"],result.get("reward_valid")
         return result
@@ -366,19 +367,30 @@ def run_cli(entry, args):
                            delivery_manifest_sha256=opts.delivery_manifest_sha256)
 
 
-def main():
-    os.umask(0o077)
-    try:
-        output = run_cli(sys.argv[1], sys.argv[2:])
-    except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        status = "blocked" if isinstance(error, Blocked) else "failed"
-        print(json.dumps({"status": status, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
-        return 3 if status == "blocked" else 1
-    print(json.dumps(output, ensure_ascii=False, sort_keys=True))
+def result_exit(output):
     status=output.get("status")
     if status=="blocked":
         return 3
-    return 1 if status in {"user_author_draft","failed","policy_failed","evidence_incomplete"} else 0
+    if status=="cancelled":
+        return 130
+    if status in {"user_author_draft","failed","policy_failed","evidence_incomplete","infrastructure_failed"}:
+        code=output.get("operation_exit")
+        return code if type(code) is int and 1<=code<=255 else 1
+    return 0
+
+
+def main():
+    from .stage_ledger import failure
+
+    os.umask(0o077)
+    try:
+        output = run_cli(sys.argv[1], sys.argv[2:])
+    except (KeyboardInterrupt,OSError,KeyError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+        result=failure(error)
+        print(json.dumps({**result,"error":str(error)},ensure_ascii=False),file=sys.stderr)
+        return result["exit"]
+    print(json.dumps(output, ensure_ascii=False, sort_keys=True))
+    return result_exit(output)
 
 
 if __name__ == "__main__":

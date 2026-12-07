@@ -270,6 +270,8 @@ def current_binding(runtime, engine):
     if owner!=interpreter:
         raise Blocked("Native subprocess controller must use the verified runtime interpreter")
     image_api=DarwinImages()
+    from .recovery import propose
+    recovery=propose(engine,owner,compose["docker"],env,image_api)
     system={}
     for candidate in ("/bin/bash","/bin/sh","/usr/bin/git","/usr/bin/uname"):
         if Path(candidate).is_file():
@@ -279,7 +281,7 @@ def current_binding(runtime, engine):
         code[name]["required"]=True
     return {"runtime_root":str(root),"project_root":str(ROOT),"bootstrap_sha256":sha(root/"bootstrap.json"),
             "installation_sha256":sha(record),"project_source":source_identity(),"engine":engine,
-            "controller":controller,
+            "controller":controller,"recovery":recovery,
             "python":interpreter,"harbor":harbor,"codex":codex,"compose":compose,"modules":code,
             "owner_program":owner,"programs":{"python":interpreter,"docker":compose["docker"],"compose":compose["plugin"]},
             "system_programs":system,"native_cache":{"uuid":image_api.cache},

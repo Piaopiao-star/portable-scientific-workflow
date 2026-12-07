@@ -63,6 +63,8 @@ Mac 验收者在两条链外核验 bootstrap 的真实安装依赖清单、固�
 
 依赖批准在 canary 前完成。验收者核已固定源码、解释器发行包、锁定 wheel 及有效安装映射，以及本机受信 Docker、Compose、系统程序、加载上下文和共享缓存身份，再在 run 外保存 `dependency-baseline.json` 的摘要、适用候选、profile/backend、runtime 和 Engine。真实启动来源、逐进程 argv/退出和装载原件用于验证这份批准。短命子进程或共享缓存成员无法取得可归属证据时，保留原退出与清理结论并阻断验收。历史归档用封存的批准及原件重验。实时复用还核当前安装身份。
 
+同一外锚包含独立的最小恢复资格。验收者还应核实际 `/bin/ps`、控制器的 libproc、Docker 程序及其有限加载条件、批准的本机 Unix socket 和 Engine。每次 native attempt 只可回收本次 warden 启动实例关联的进程与本次 Engine 的精确对象。该资格在启动前固定，完整工作装载图缺失仍可使用已授权的清理。运行时若恢复程序、共享缓存、路径或端点变更，停止新恢复调用并保留未知状态及原因。
+
 ## 通用命令的工程验收入口
 
 A 的两次 prepare 使用同一新私有种子。独立验收者核对 29 项固定来源回执与输入制备日志、私有与公开清单、逐项路径/模式/字节，以及 source、profile 和实际 backend。验收者在两个运行根以外固定第二次 prepare 的 `prepare.json` 与 `frozen/seal.json` 摘要，分别作为 `B_PREPARE_SHA256` 和 `B_SEAL_SHA256` 交给控制器。每条链产出归档后，验收者通过独立交付记录固定归档命令返回的 manifest SHA256。验证时从该记录输入，归档内部内容不能作为期望摘要的来源。

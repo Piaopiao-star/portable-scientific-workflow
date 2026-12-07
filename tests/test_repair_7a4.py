@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -184,8 +185,8 @@ class LoadedNativeGraph(unittest.TestCase):
 class NativeFinalization(unittest.TestCase):
     def test_child_exit_loader_cleanup_and_failed_receipt_keep_separate_states(self):
         for case in ("valid","unsupported","missing","nonzero","timeout","cancel","write_failure","lost_cleanup",
-                     "loader_interrupt","loader_system_exit","nonzero_then_cancel","registry_interrupt",
-                     "registry_write_failure","result_interrupt","nonzero_then_write_failure"):
+                     "loader_interrupt","loader_system_exit","loader_zero","loader_none","nonzero_then_cancel",
+                     "registry_interrupt","registry_write_failure","result_interrupt","nonzero_then_write_failure"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, offline_io():
                 root=Path(tmp).resolve(); stage=root/"nop-runtime"
                 runtime=root/"runtime"; args=PROFILES[OFFICIAL].receipt()
@@ -226,6 +227,10 @@ class NativeFinalization(unittest.TestCase):
                         raise KeyboardInterrupt("anonymous dependency cancellation")
                     if case=="loader_system_exit":
                         raise SystemExit(9)
+                    if case=="loader_zero":
+                        raise SystemExit(0)
+                    if case=="loader_none":
+                        raise SystemExit()
                 failed_writes=set()
                 def transaction(path,body):
                     if case in {"write_failure","nonzero_then_write_failure"} and path.name=="nop-command-result.json":
@@ -251,19 +256,24 @@ class NativeFinalization(unittest.TestCase):
                       patch.object(acceptance,"write",side_effect=transaction)):
                     call=lambda:acceptance.run_trial(Path("/offline/harbor"),root/"task",root,"nop","nop",
                                                       attempt_subject=attempt,runtime=runtime)
-                    raised={"cancel":KeyboardInterrupt,"write_failure":PermissionError,
-                            "loader_interrupt":KeyboardInterrupt,"loader_system_exit":SystemExit,
-                            "nonzero_then_cancel":subprocess.CalledProcessError,"registry_interrupt":KeyboardInterrupt,
-                            "result_interrupt":SystemExit,"nonzero_then_write_failure":subprocess.CalledProcessError}
-                    if case in raised:
-                        with self.assertRaises(raised[case]) as reported:
-                            call()
-                        if case in {"loader_system_exit","result_interrupt"}:
-                            self.assertEqual(reported.exception.code,9)
-                        if case.startswith("nonzero"):
-                            self.assertEqual(reported.exception.returncode,17)
-                    else:
-                        call()
+                    def operation(*_):
+                        return cli.run_phase(root/"task","actual-operation",runtime,call)
+                    with (patch.object(cli,"run_cli",side_effect=operation),
+                          patch("sys.argv",["controller","workflow"]),
+                          contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO())):
+                        previous=os.umask(0o077)
+                        try:
+                            exit_code=cli.main()
+                        finally:
+                            os.umask(previous)
+                codes={"valid":0,"unsupported":3,"nonzero":17,"nonzero_then_cancel":17,"nonzero_then_write_failure":17,
+                       "cancel":130,"loader_interrupt":130,"registry_interrupt":130,
+                       "loader_system_exit":9,"result_interrupt":9}
+                self.assertEqual(exit_code,codes.get(case,1))
+                ledger=read(next(cli.phase_directory(root/"task",runtime).glob("*.json")))
+                self.assertEqual(ledger["exit"],17 if case=="nonzero" else exit_code)
+                if case in {"loader_system_exit","result_interrupt","loader_zero","loader_none"}:
+                    self.assertEqual(ledger["error_code"],{"loader_zero":0,"loader_none":None}.get(case,9))
                 own=read(next((runtime/"cleanup-index").glob("*.json")))
                 self.assertEqual(own["confirmed"],case not in {"lost_cleanup","registry_write_failure"})
                 if case in {"lost_cleanup","registry_write_failure"}:
@@ -274,22 +284,24 @@ class NativeFinalization(unittest.TestCase):
                     continue
                 result=read(root/"nop-command-result.json")
                 self.assertEqual(result["exit"],17 if case.startswith("nonzero") else -15 if case in {"timeout","cancel"} else 0)
-                unavailable={"missing","loader_interrupt","loader_system_exit","nonzero_then_cancel"}
+                unavailable={"missing","loader_interrupt","loader_system_exit","loader_zero","loader_none","nonzero_then_cancel"}
                 self.assertEqual(result["loader"]["status"],"blocked" if case=="unsupported" else
                                  "evidence_incomplete" if case in unavailable else "passed")
                 self.assertEqual(result["error_type"],{"unsupported":"Blocked","missing":"FileNotFoundError",
                     "nonzero":"CalledProcessError","timeout":"TimeoutExpired","cancel":"KeyboardInterrupt",
                     "loader_interrupt":"KeyboardInterrupt","loader_system_exit":"SystemExit",
+                    "loader_zero":"SystemExit","loader_none":"SystemExit",
                     "nonzero_then_cancel":"CalledProcessError","registry_interrupt":"KeyboardInterrupt",
                     "registry_write_failure":"PermissionError","result_interrupt":"SystemExit"}.get(case))
                 if case=="nonzero_then_cancel":
                     self.assertEqual(result["secondary_errors"][0]["type"],"KeyboardInterrupt")
                 self.assertEqual(result["cleanup"]["confirmed"],case!="lost_cleanup")
+                self.assertEqual(result["operation"]["exit"],17 if case=="nonzero" else exit_code)
 
 
 class OwnedTimeout(unittest.TestCase):
     def test_timeout_drains_owned_worker_but_rejects_reused_start_authority(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, offline_io():
             root=Path(directory)
             receipt=root/"timeout-owned.json"
             child=[sys.executable,"-I","-B","-c","import time; time.sleep(20)"]
@@ -372,7 +384,7 @@ class PublicBootstrapIntegration(unittest.TestCase):
                 stages=[]
                 context={}
                 @contextlib.contextmanager
-                def observer(job,observation,env,*,subject,task):
+                def observer(job,observation,env,*,subject,task,recovery=None):
                     self.assertEqual(subject["execution_origin"],OFFLINE)
                     name=job.name
                     context.update(task=task,subject=subject,name=name)

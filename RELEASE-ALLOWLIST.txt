@@ -75,6 +75,7 @@ portable/preflight.py
 portable/process_capture.py
 portable/profiles.py
 portable/readiness.py
+portable/recovery.py
 portable/release.py
 portable/reproduce.py
 portable/risk_review.py
@@ -119,6 +120,7 @@ tests/test_repair_748.py
 tests/test_repair_7a4.py
 tests/test_repair_d165.py
 tests/test_repair_e48.py
+tests/test_repair_ec18.py
 tests/test_stage_b.py
 tests/test_workflow.py
 vendor/terminal-bench-science/.github/pull_request_template.md
