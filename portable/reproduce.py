@@ -11,14 +11,14 @@ from .images import ROOT, docker_ready, fresh_build, verified_build
 from .integrity import Invalid, identity, inventory, read, real_directory, sha, verify, write
 from .runtime import component_codex, component_python, download_spatial
 from .workflow import check_seal, seal_task
-from .profiles import OFFICIAL, from_seal
+from .profiles import OFFICIAL, PROFILES, from_seal
 from .task_modes import task_modes
 
 EXAMPLE = ROOT / "examples/spatial-domain"
 OFFICIAL_TASK = ROOT / "tasks/life-sciences/biology/spatial-domain"
 
 
-def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL):
+def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL, bootstrap=None):
     runtime_pin = read(runtime / "bootstrap.json")
     interpreter = component_python(runtime)
     if subprocess.check_output([str(interpreter), "--version"], text=True).strip() != runtime_pin["python"]:
@@ -44,36 +44,51 @@ def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL):
         subprocess.run([str(interpreter), "-I", "-B", str(EXAMPLE / "prepare_inputs.py"),
                         "--raw", str(raw), "--private", str(private), "--task", str(task)],
                        env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    if profile_name == OFFICIAL:
-        task_modes(task, prepare=True)
+    task_modes(task, prepare=True)
     write(private / "manifest.json", inventory(private))
     seal = seal_task(run, example={"name": "spatial-domain", "origin": "pinned sourced example",
                                    "data_lock_sha256": sha(EXAMPLE / "data.lock.json"),
                                    "prep_runtime": runtime_pin,
                                    "seed_commitment": read(private / "data-provenance.json")[
                                        "preparation_seed_commitment"]}, profile_name=profile_name)
+    result = {"status": "passed", "run_kind": "example_preparation_inputs_v2", "task_identity": seal["task_identity"],
+              "science_controls": "not_run", "bootstrap": bootstrap,
+              "not_historical_identity": True, "original_sources": 29, "execution_origin": current(), "profile": seal["profile"],
+              "backend": seal.get("backend"), "seal_file_sha256": sha(run / "frozen/seal.json"),
+              "source": seal["source"], "data": seal["data"],
+              "public_identity": seal["hashes"]["public"],
+              "private_manifest_sha256": sha(private / "manifest.json"),
+              "prepare_log_sha256": sha(run / "prepare.log")}
+    write(run / "prepare.json", result)
+    return result
+
+
+def science_controls(run, runtime, task, seal, run_id):
+    from .preflight import require_target
+    require_target(run,runtime,task,seal,run_id)
+    if (seal.get("example") or {}).get("name")!="spatial-domain":
+        raise Invalid("Published engineering controls apply only to the spatial example")
+    interpreter=component_python(runtime)
+    env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1","OPENBLAS_NUM_THREADS":"1","OMP_NUM_THREADS":"1",
+         "MKL_NUM_THREADS":"1","NUMEXPR_NUM_THREADS":"1"}
     with (run / "scientific-controls.log").open("x") as log:
         controls = [str(interpreter), "-I", "-B", str(EXAMPLE / "scientific_controls.py"),
                     "--evidence", str(run / "scientific-controls")]
         subprocess.run(controls, env={**env, "PORTABLE_CONTROL_TASK": str(run / "frozen/task")},
                        stdout=log, stderr=subprocess.STDOUT, check=True)
     check_seal(run)
-    if profile_name == OFFICIAL:
+    if from_seal(seal).name == OFFICIAL:
         subprocess.run([str(interpreter), "-B", "-m", "portable.scientific_equivalence",
                         str(run / "frozen/task"), str(run / "scientific-equivalence")],
                        cwd=ROOT, env=env, check=True)
-    result = {"status": "passed", "run_kind": "example_preparation", "task_identity": seal["task_identity"],
-              "not_historical_identity": True, "original_sources": 29, "execution_origin": current(), "profile": seal["profile"],
-              "backend": seal.get("backend"), "seal_file_sha256": sha(run / "frozen/seal.json"),
-              "source": seal["source"], "data": seal["data"],
-              "public_identity": seal["hashes"]["public"],
-              "private_manifest_sha256": sha(private / "manifest.json"),
-              "science_controls_sha256": sha(run / "scientific-controls/metrics.json")}
-    if profile_name == OFFICIAL:
-        result["scientific_equivalence_sha256"] = sha(run / "scientific-equivalence/RESULT.json")
-        result["prepare_log_sha256"] = sha(run / "prepare.log")
-        result["controls_log_sha256"] = sha(run / "scientific-controls.log")
-    write(run / "prepare.json", result)
+    result={"kind":"same_input_controls_v1","status":"passed","execution_origin":current(),
+            "task_identity":seal["task_identity"],"run_id":run_id,
+            "target_preflight_sha256":sha(run/"target-preflight/RESULT.json"),
+            "metrics_sha256":sha(run/"scientific-controls/metrics.json"),
+            "controls_log_sha256":sha(run/"scientific-controls.log")}
+    if from_seal(seal).name==OFFICIAL:
+        result["equivalence_sha256"]=sha(run/"scientific-equivalence/RESULT.json")
+    write(run/"science-controls.json",result)
     return result
 
 
@@ -112,9 +127,13 @@ def validate_official(run, task, seal, runtime):
 
 
 
-def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
-    if phase == "prepare":
-        return prepare(run, runtime, seed_file, profile_name=profile_name)
+def reproduce(run,runtime,phase,seed_file,profile_name=OFFICIAL, *, bootstrap_run=None, bootstrap_sha=None):
+    from . import preflight
+    from .evidence_origin import CONTROLLER
+
+    if phase in {"prepare","prepare-inputs"}:
+        reference=preflight.bootstrap_reference(run,bootstrap_run,bootstrap_sha,runtime,PROFILES[profile_name]) if current()==CONTROLLER else None
+        return prepare(run,runtime,seed_file,profile_name=profile_name,bootstrap=reference)
     task, seal = check_seal(run)
     profile = from_seal(seal, profile_name)
     preparation = read(run / "prepare.json")
@@ -124,6 +143,16 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
         raise Invalid("example preparation receipt differs from the task freeze")
     if phase == "official":
         return validate_official(run, task, seal, runtime)
+    if phase == "target-preflight":
+        return preflight.target(run,runtime,task,seal,run.name,bootstrap_run,bootstrap_sha)
+    if phase == "science-controls":
+        return science_controls(run,runtime,task,seal,run.name)
+    if current()==CONTROLLER:
+        if phase in {"helper","build"}:
+            source=preparation["bootstrap"]
+            preflight.bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,profile)
+        else:
+            preflight.require_target(run,runtime,task,seal,run.name)
     if phase == "comparator":
         if profile.name != OFFICIAL:
             raise Invalid("comparator belongs to the official profile")

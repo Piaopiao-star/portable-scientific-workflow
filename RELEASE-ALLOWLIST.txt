@@ -7,6 +7,7 @@ ROLE-PROTOCOL.md
 THIRD_PARTY.md
 VALIDATION.md
 examples/domain.example.json
+examples/public-risk.template.json
 examples/spatial-domain/data.lock.json
 examples/spatial-domain/prepare_inputs.py
 examples/spatial-domain/scientific_controls.py
@@ -44,6 +45,7 @@ portable/auth/protocol/release-tag.json
 portable/auth/protocol/tag-object.json
 portable/auth/test_auth_preflight.py
 portable/cli.py
+portable/compose_contract.py
 portable/delivery.py
 portable/evidence_origin.py
 portable/harbor_ingest.py
@@ -64,17 +66,23 @@ portable/judge/r2/judge_smoke.py
 portable/judge/scripts/judge_model_catalog.json
 portable/live.py
 portable/native_build.py
+portable/native_loader.py
 portable/native_trajectory.py
 portable/network_controls.py
 portable/official.py
+portable/preflight.py
 portable/profiles.py
 portable/readiness.py
 portable/release.py
 portable/reproduce.py
+portable/risk_review.py
+portable/role_controls.py
 portable/runtime.py
+portable/runtime_binding.py
 portable/scientific_equivalence.py
 portable/scientific_policy.py
 portable/scientific_review.py
+portable/stage_ledger.py
 portable/task_modes.py
 portable/workflow.py
 schemas/official-v1.json
@@ -104,6 +112,7 @@ tasks/life-sciences/biology/spatial-domain/tests/test.sh
 tasks/life-sciences/biology/spatial-domain/tests/test_outputs.py
 tasks/life-sciences/biology/spatial-domain/tests/verify.py
 tests/test_official.py
+tests/test_repair_13c.py
 tests/test_repair_748.py
 tests/test_repair_d165.py
 tests/test_repair_e48.py

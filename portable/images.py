@@ -204,7 +204,9 @@ def fresh_build(task, seal, destination):
     package_versions = dict(re.findall(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+-]+)(?:[ \\]|$)",
                                        (context / "requirements.txt").read_text(), re.MULTILINE))
     if not package_versions:
-        raise Invalid("science image requires hashed exact requirements")
+        from .preflight import canary_allowed
+        if not canary_allowed(task.parent.parent,seal):
+            raise Invalid("science image requires hashed exact requirements")
     public = {name: {k: v for k, v in row.items() if k != "executable"}
               for name, row in subtree(seal["task"], "environment/public").items()}
     forbidden = private_fingerprints(seal["task"], seal["private"])

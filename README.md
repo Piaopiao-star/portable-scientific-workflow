@@ -14,8 +14,11 @@ export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 mkdir -p .private
 (umask 077 && .runtime/venv/bin/python -c 'import secrets; print(secrets.token_hex(16))' > .private/repro-seed.hex)
 r() { ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro "$@"; }
-r --phase prepare --seed-file .private/repro-seed.hex
-./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro-second-prepare --phase prepare --seed-file .private/repro-seed.hex
+./scripts/workflow preflight-bootstrap --run runs/bootstrap-preflight --profile official-tbs-62f1ce92 > evidence-local/bootstrap-preflight.stdout
+# 从独立验收记录取摘要，然后继续输入准备
+: "${BOOTSTRAP_SHA256:?需要独立固定的 bootstrap preflight 摘要}"
+r --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
+./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro-second-prepare --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 .runtime/venv/bin/python -c 'import json; from pathlib import Path; a,b=[json.loads(Path(f"runs/{n}/frozen/seal.json").read_text()) for n in ("repro","repro-second-prepare")]; assert all(a[k]==b[k] for k in ("task","private","hashes","data"))'
 ./scripts/workflow export-task --run runs/repro --output runs/repro-export
 official_exit=0
@@ -23,6 +26,8 @@ r --phase official > evidence-local/official.stdout || official_exit=$?
 test "$official_exit" -eq 1 && .runtime/venv/bin/python -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/official.stdout || exit 1
 r --phase helper
 r --phase build
+r --phase target-preflight --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
+r --phase science-controls
 r --phase fixture
 r --phase public-boundary-fixture
 r --phase baselines
@@ -45,15 +50,17 @@ done
 
 默认题目 profile 是 `official-tbs-62f1ce92`。旧离线题用 `--profile legacy-r2-7200-offline` 从全新 run 开始。已经封存的 run 拒绝不同 profile。Bootstrap 的参数选择宿主平台。官方草稿检查和通用流程的 `validate-official` 预期 exit 1，须核验 `RESULT.json` 显示 `user_author_draft`、`official_static_pass=false` 与 `technical_structure=passed_with_author_draft` 后才继续验收静态结构。其余失败留存原样输出并阻断。当前官方仓库、作者和发布状态在 [VALIDATION.md](VALIDATION.md)。
 
-`prepare` 下载并核验 29 个固定原站对象，生成公开输入、独立私有真值及可信任务封存，同时运行科学错误和合法等价控制。重复运行用新的 `--run-root`。可从私有路径传 `--seed-file` 固定 128 位十六进制种子。在同一锁和数值环境内，同一原站输入、种子重复生成相同内容。默认生成新种子并记录 commitment。新任务使用独立的 task identity，历史任务有自己的冻结摘要。
+`prepare-inputs` 下载并核验 29 个固定原站对象，生成公开输入、独立私有真值及可信任务封存。回执 `example_preparation_inputs_v2` 标记 `science_controls=not_run`。本次目标 preflight 通过后，`science-controls` 独立执行并记录科学错误和合法等价控制。重复运行用新的 `--run-root`。可从私有路径传 `--seed-file` 固定 128 位十六进制种子。在同一锁和数值环境内，同一原站输入、种子重复生成相同内容。默认生成新种子并记录 commitment。新任务使用独立的 task identity，历史任务有自己的冻结摘要。
 
 `helper` 校验固定 registry digest 的 Linux arm64 辅助镜像和本次 Docker engine。冷启动只拉取固定制品，已验证缓存透明记录。 `build` 从固定基础镜像和本次公开上下文重新构建，按本次镜像 ID 导出并审计各解码层和合并文件系统。可复用基础镜像缓存，每次重建候选的任务层。全新且经过审计的构建回执才允许后续阶段。 `fixture` 使用封闭网络与 loopback 的合成 Responses 测试真实 app-server 和容器边界。联网策略另由 `public-boundary-fixture` 测试，覆盖 API 停滞、两次工具调用共享截止时间、后代清理、聚合 OOM、输出超限、链接及认证协议。 `baselines` 依次运行 Harbor ALL lint、Oracle 和 Nop，核对 Harbor 0.28.0 实际 agent、任务 checksum、trial 目录、有效完成时间、`reward_valid=true`、trial/step 无异常，以及 Oracle=1、Nop=0。 `frozen-output-ingest` 另存本次 Oracle 的输出，以官方 Harbor trial 加项目适配器导入数据，核验导入前后字节和 reward=1。该路径不会执行模型或运行提交源码。
 
 源码包发布入口要求独立 Git checkout 且状态干净。下载源码 tar 后可运行其余复现命令，打包时使用对应 commit 的干净 Git 副本。版本候选、校验和和源码包写到 `--output`。修复候选使用独立输出目录，旧版本包保留原处。
 
+Mac 验收者在两条链外核验 bootstrap 的真实安装依赖清单、固定 marker 试验、非 root 模式、实际退出与清理，再固定 `BOOTSTRAP_SHA256`、源码、profile/backend、Engine 和操作者。运行时、镜像、Compose 或拓扑变化、过期、失败与残留会要求重做受影响验证。Bootstrap 不提供历史 live DNS pin。每条链围绕其新容器取得本次目标网络证据，正式 Judge 还会重新核 live 边界。
+
 ## 通用命令的工程验收入口
 
-A 的两次 prepare 使用同一新私有种子。独立验收者核对 29 项固定来源回执与制备控制、私有与公开清单、逐项路径/模式/字节，以及 source、profile 和实际 backend。验收者在两个运行根以外固定第二次 prepare 的 `prepare.json` 与 `frozen/seal.json` 摘要，分别作为 `B_PREPARE_SHA256` 和 `B_SEAL_SHA256` 交给控制器。每条链产出归档后，验收者通过独立交付记录固定归档命令返回的 manifest SHA256。验证时从该记录输入，归档内部内容不能作为期望摘要的来源。
+A 的两次 prepare 使用同一新私有种子。独立验收者核对 29 项固定来源回执与输入制备日志、私有与公开清单、逐项路径/模式/字节，以及 source、profile 和实际 backend。验收者在两个运行根以外固定第二次 prepare 的 `prepare.json` 与 `frozen/seal.json` 摘要，分别作为 `B_PREPARE_SHA256` 和 `B_SEAL_SHA256` 交给控制器。每条链产出归档后，验收者通过独立交付记录固定归档命令返回的 manifest SHA256。验证时从该记录输入，归档内部内容不能作为期望摘要的来源。
 
 ```sh
 set -e
@@ -64,8 +71,9 @@ w engineering-import-prepared --prepared-run runs/repro-second-prepare --prepare
 b_official_exit=0
 w validate-official > evidence-local/engineering-B-official.stdout || b_official_exit=$?
 test "$b_official_exit" -eq 1 && .runtime/venv/bin/python -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/engineering-B-official.stdout || exit 1
-w prepare-helper
+w prepare-helper --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 w build
+w target-preflight --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 w accept
 w public-export
 w fixture-public
@@ -96,7 +104,7 @@ done
 export PORTABLE_RUNTIME_ROOT="$PWD/.runtime/mac arm64"
 ./scripts/bootstrap --profile macos-arm64
 ./scripts/check --suite source --evidence evidence-local/source
-./scripts/reproduce --example spatial-domain --phase prepare --run-root runs/repro
+./scripts/reproduce --example spatial-domain --phase prepare-inputs --run-root runs/repro --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 ```
 
 安装不改全局 Python、登录状态、网络代理或共享 Docker daemon 设置。控制器在 learner 之外使用该机器已登录的 ChatGPT 账号，正式 Judge 的 `--auth-file` 指向本机原位账号文件。空白控制器工作目录、隔离 Codex home 和 macOS Seatbelt 策略延用历史设计。控制器内部只建立原位只读引用。learner 无账户文件、Docker socket、私有目录或家目录挂载。日志与产物默认保留于本机。打包无需登录，也不会调用真实 Judge。手动检查账户类型的命令只读账户状态，不开线程。
@@ -119,7 +127,7 @@ mkdir -p evidence-local
 
 | 角色 | 工作输入 | 要交回的科学产物 |
 |---|---|---|
-| Lead | 领域和问题 | `research.md`、`sources.json`、`plan.md` |
+| Lead | 领域和问题 | `research.md`、`sources.json`、`plan.md` 和科学准入所需的 `public-risk.json` |
 | Builder | 已冻结计划 | `handoff.md`、`scientific-controls.json`，并在可信工作区填充 `draft/task/` 与 `private/` |
 | Judge | 指令、本次审计镜像、只读公开输入 | 独立容器产生 `submission/output/`；控制器产生线程、模型、用量、提交清单和隔离回执 |
 | Reviewer | 完整冻结计划、任务、独立分数、真实 Judge/验收证据 | hard-review 的 `review.md`、`decision.json`，科学准入的 `review.md`、`analysis.json` |
@@ -130,6 +138,8 @@ mkdir -p evidence-local
 ./scripts/workflow role-import --role Lead --run runs/new-domain \
   --request '<控制器导出的 request.json>' --artifacts '<角色产物目录>' \
   --rollout '<真实角色本机的 rollout.jsonl>' --turn-id '<完成的 Codex turn ID>'
+./scripts/workflow risk-review-export --run runs/new-domain --scope plan
+# 候选输入还未完全确定时可先冻结技术草稿，输入冻结后由独立 Reviewer 用 --scope target。
 ./scripts/workflow freeze-plan --run runs/new-domain
 ./scripts/workflow role-export --role Builder --run runs/new-domain
 ```
@@ -146,8 +156,11 @@ Builder 在自己的可信工作区编写标准 Harbor 任务。任务放在 `dr
 ```sh
 ./scripts/workflow freeze-task --run runs/new-domain
 ./scripts/workflow validate-official --run runs/new-domain
-./scripts/workflow prepare-helper --run runs/new-domain
+./scripts/workflow prepare-helper --run runs/new-domain --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 ./scripts/workflow build --run runs/new-domain
+./scripts/workflow target-preflight --run runs/new-domain --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
+./scripts/workflow controls-export --run runs/new-domain
+# 完成同实例 Builder 控制并实际导入后，继续需科学准入的步骤。
 ./scripts/workflow accept --run runs/new-domain --runtime-root .runtime
 ./scripts/workflow public-export --run runs/new-domain
 ./scripts/workflow fixture-public --run runs/new-domain

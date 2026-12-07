@@ -75,12 +75,20 @@ def import_prepared_engineering(run, source, *, expected_receipt, expected_seal)
         raise Invalid("The externally fixed preparation receipt or seal does not match")
     built = read(prepare)
     require_origin(current(), built)
-    controls = {"prepare.json": expected_receipt, "scientific-controls/metrics.json": built.get("science_controls_sha256"),
-                "scientific-equivalence/RESULT.json": built.get("scientific_equivalence_sha256"),
-                "prepare.log": built.get("prepare_log_sha256"), "scientific-controls.log": built.get("controls_log_sha256")}
+    inputs_only=built.get("run_kind")=="example_preparation_inputs_v2"
+    controls={"prepare.json":expected_receipt,"prepare.log":built.get("prepare_log_sha256")}
+    if inputs_only:
+        if built.get("science_controls")!="not_run" or any(name.startswith(("scientific-controls","scientific-equivalence"))
+                                                           for name in original):
+            raise Invalid("Prepared inputs cannot claim or carry later science controls")
+    else:
+        controls.update({"scientific-controls/metrics.json":built.get("science_controls_sha256"),
+                         "scientific-equivalence/RESULT.json":built.get("scientific_equivalence_sha256"),
+                         "scientific-controls.log":built.get("controls_log_sha256")})
     if (seal["role_backed"] is not False or seal["source"] != source_identity() or seal.get("backend") != backend_contract(profile)
             or (seal.get("example") or {}).get("name") != "spatial-domain"
-            or built.get("status") != "passed" or built.get("run_kind") != "example_preparation"
+            or built.get("status") != "passed" or built.get("run_kind") not in {"example_preparation","example_preparation_inputs_v2"}
+            or (current()=="live_controller" and not inputs_only)
             or built.get("source") != seal["source"] or built.get("profile") != seal["profile"]
             or built.get("backend") != seal["backend"] or built.get("seal_file_sha256") != expected_seal
             or built.get("data") != seal["data"] or built.get("task_identity") != seal["task_identity"]
@@ -132,10 +140,9 @@ def prepared_inventory(root, allowed=None):
     entries = inventory(root, cap=24 * 1024**3)
     names = {name.split("/", 1)[0] for name in entries}
     if allowed is not None:
-        if names - allowed or not {"draft", "frozen", "private", "prepare.json", "scientific-controls",
-                                   "scientific-equivalence"} <= names:
+        if names - allowed or not {"draft","frozen","private","prepare.json"} <= names:
             raise Invalid("Unapproved material mixed into the standalone preparation")
-        if any(name not in {"phase-status", "phase-status/prepare.json"}
+        if any(name not in {"phase-status", "phase-status/prepare.json","phase-status/prepare-inputs.json"}
                for name in entries if name.startswith("phase-status")):
             raise Invalid("Prepared input contains a prior runtime stage")
         if any(name != "frozen/seal.json" and name != "frozen/task" and not name.startswith("frozen/task/")
@@ -272,7 +279,7 @@ def turn_evidence(role, rollout, *, turn_id, launch=None, expected_claim=None):
             "lineage": lineage, "artifact_attestation": expected_claim, "status": "completed"}
 
 
-def check_role_thread(run, state, evidence, *, current_role_dir=None):
+def check_role_thread(run, state, evidence, *, current_role_dir=None, require_judge=True):
     thread = evidence["thread_id"]
     for role_name, expected in state.get("role_import_sha256", {}).items():
         path_key(role_name)
@@ -285,14 +292,21 @@ def check_role_thread(run, state, evidence, *, current_role_dir=None):
             raise Invalid("previous role evidence changed")
         if read(role_dir / "model.json")["thread_id"] == thread:
             raise Invalid("role thread has already been used by this run")
+    if (run/"role-controls/receipt.json").is_file() and read(run/"role-controls/receipt.json")["model"]["thread_id"]==thread:
+        raise Invalid("Cannot reuse the post-preflight Builder thread")
+    risk_records=[run/"risk-review/receipt.json",run/"target-risk-review/receipt.json",
+                  *(run/"revisions").glob("*/risk-review/receipt.json"),
+                  *(run/"revisions").glob("*/target-risk-review/receipt.json")]
+    if any(risk.is_file() and read(risk)["model"]["thread_id"]==thread for risk in risk_records):
+        raise Invalid("Reviewer cannot reuse a public-risk thread")
     judges = [run / "judge/receipt/receipt.json", *(run / "revisions").glob("*/judge/receipt/receipt.json")]
     for judge in judges:
         if not judge.is_file():
-            if judge == judges[0]:
+            if require_judge and judge == judges[0]:
                 raise Invalid("current Judge identity evidence is missing")
             continue
         judge_thread = read(judge).get("thread_id")
-        if judge == judges[0] and not judge_thread:
+        if require_judge and judge == judges[0] and not judge_thread:
             raise Invalid("current Judge thread identity is unknown")
         if judge_thread == thread:
             raise Invalid("Reviewer cannot reuse a Judge thread")
@@ -342,7 +356,7 @@ def verify_request(run, state, role, request):
 def export_role(run, state, role):
     require_role_backed(state)
     allowed = {"Lead": "initialized", "Builder": "plan_frozen", "Reviewer": "hard_pending_review"}
-    require(state, allowed[role])
+    require(state, *(("plan_frozen","plan_technical_draft") if role=="Builder" else (allowed[role],)))
     destination = run / "role-exports" / (role + "-" + uuid4().hex)
     destination.mkdir(mode=0o700)
     if role == "Builder":
@@ -368,6 +382,7 @@ def export_role(run, state, role):
     model, effort = ROLES[role]
     request = {"role": role, "model": model, "effort": effort, "revision": state["revision"],
                "run_config": read(run / "config.json"), "required_files": sorted(ROLE_FILES[role]),
+               "optional_technical_draft_files": ["public-risk.json"] if role == "Lead" and from_seal(state).name == OFFICIAL else [],
                "inputs": inventory(destination), "task_identity": state.get("task_identity"),
                "profile": from_seal(state).receipt()}
     if role == "Reviewer":
@@ -385,9 +400,15 @@ def role_claim(request, artifacts):
         from .scientific_review import claim
 
         return claim(request, artifacts)
+    if header.get("context",{}).get("phase") == "builder-scientific-controls":
+        from .role_controls import claim
+        return claim(request,artifacts)
+    if header.get("context",{}).get("phase") == "public-risk-preflight":
+        from .risk_review import claim
+        return claim(request,artifacts)
     role = header["role"]
     files = inventory(artifacts)
-    if set(files) != ROLE_FILES[role] or any(x["type"] != "file" or not x["bytes"] for x in files.values()):
+    if not ROLE_FILES[role] <= set(files) <= ROLE_FILES[role] | set(header.get("optional_technical_draft_files", [])) or any(x["type"] != "file" or not x["bytes"] for x in files.values()):
         raise Invalid("role artifacts differ from the declared protocol")
     claim = {"role": role, "request_sha256": sha(request), "artifacts_sha256": identity(files)}
     if role == "Reviewer":
@@ -401,12 +422,12 @@ def role_claim(request, artifacts):
 def import_role(run, state, role, request, artifacts, rollout, turn_id, launch=None):
     require_role_backed(state)
     requirements = {"Lead": "initialized", "Builder": "plan_frozen", "Reviewer": "hard_pending_review"}
-    require(state, requirements[role])
+    require(state, *(("plan_frozen","plan_technical_draft") if role=="Builder" else (requirements[role],)))
     saved, header = verify_request(run, state, role, request)
     if role == "Reviewer":
         reviewer_request(run, state, header)
     files = inventory(artifacts)
-    if set(files) != ROLE_FILES[role] or any(x["type"] != "file" or not x["bytes"] for x in files.values()):
+    if not ROLE_FILES[role] <= set(files) <= ROLE_FILES[role] | set(header.get("optional_technical_draft_files", [])) or any(x["type"] != "file" or not x["bytes"] for x in files.values()):
         raise Invalid("role artifacts differ from the declared protocol")
     claim = role_claim(request, artifacts)
     evidence = turn_evidence(role, rollout, turn_id=turn_id, launch=launch, expected_claim=claim)
@@ -416,6 +437,9 @@ def import_role(run, state, role, request, artifacts, rollout, turn_id, launch=N
         raise Invalid("role thread has already been used by this run")
     details = {"role_import_sha256": {**state.get("role_import_sha256", {})}}
     if role == "Lead":
+        from .risk_review import proposal
+        if from_seal(state).name == OFFICIAL:
+            proposal(artifacts)
         sources = read(artifacts / "sources.json")
         if (not isinstance(sources, list) or not sources or not all(
                 isinstance(row, dict) and isinstance(row.get("url"), str)
@@ -424,8 +448,10 @@ def import_role(run, state, role, request, artifacts, rollout, turn_id, launch=N
                 and type(row.get("bytes")) is int and row["bytes"] > 0 for row in sources)):
             raise Invalid("Lead must supply real-source URL, retrieval time, size and SHA256")
     if role == "Builder":
-        if read(artifacts / "scientific-controls.json").get("status") != "passed":
-            raise Invalid("Builder must submit passing scientific controls")
+        controls=read(artifacts/"scientific-controls.json")
+        expected="pending" if from_seal(state).name==OFFICIAL else "passed"
+        if controls.get("status")!=expected:
+            raise Invalid("Builder input handoff must declare separately gated controls")
         draft = inventory(run / "draft", cap=4 * PUBLIC_CAP)
         details["builder_draft"] = draft
     if role == "Reviewer":
@@ -459,6 +485,11 @@ def freeze_plan(run, state):
         raise Invalid("Lead import changed after the completed turn")
     dst = run / "plan"
     shutil.copytree(role, dst)
+    if from_seal(state).name == OFFICIAL:
+        from .risk_review import plan_status
+        risk = plan_status(run,state)
+        return move(run,state,"plan_frozen" if risk["status"]=="admitted" else "plan_technical_draft",
+                    plan_manifest=inventory(dst), scientific_plan=risk)
     return move(run, state, "plan_frozen", plan_manifest=inventory(dst))
 
 
@@ -536,6 +567,9 @@ def seal_task(run, state=None, *, example=None, profile_name=None):
     if profile.name == OFFICIAL:
         record["backend"] = backend_contract(profile)
     record["scientific_policy"] = assessment(record)
+    if profile.name == OFFICIAL:
+        from .risk_review import seal_status
+        record["scientific_preflight"] = seal_status(run,state,record)
     record["task_identity"] = identity(record)
     write(frozen_root / "seal.json", record)
     if state is not None:
@@ -557,6 +591,12 @@ def seal_fields(seal):
         if seal["scientific_policy"] != assessment(seal):
             raise Invalid("frozen scientific exclusion differs from fixed policy")
         extended.add("scientific_policy")
+    if "scientific_preflight" in seal:
+        if seal["scientific_preflight"].get("status") not in {"admitted","pending","blocked"}:
+            raise Invalid("Invalid target public-risk status")
+        if assessment(seal)["state"] == "blocked" and seal["scientific_preflight"]["status"]!="blocked":
+            raise Invalid("Known public recovery cannot be overridden")
+        extended.add("scientific_preflight")
     expected = common if seal.get("schema") == 1 else common | extended
     if seal.get("schema") not in (1, 2) or set(seal) != expected:
         raise Invalid("invalid task seal schema or unknown fields")
@@ -653,6 +693,19 @@ def revise(run, state, reason):
                 "accepted_score_attempt", "score_attempt", "official_validation", "public_boundary_fixture",
                 "scientific_review", "scientific_review_request_sha256"):
         state.pop(key, None)
+    if from_seal(state).name == OFFICIAL:
+        for name in ("risk-review","target-risk-review","target-preflight","role-controls"):
+            if (run/name).exists():
+                (run/name).rename(prior/name)
+        for key in ("risk_request_sha256","risk_receipt_sha256","scientific_plan","controls_request_sha256","controls_receipt_sha256","target_risk_request_sha256","target_risk_receipt_sha256"):
+            state.pop(key,None)
+        if (run/"plan").exists():
+            (run/"plan").rename(prior/"plan")
+        old_lead=run/"roles"/f"{state['revision']}-Lead"
+        shutil.copytree(old_lead,run/"roles"/f"{state['revision']+1}-Lead")
+        state["role_import_sha256"][f"{state['revision']+1}-Lead"]=identity(inventory(old_lead))
+        return move(run,state,"researched", revision=state["revision"]+1,
+                    revision_reason=reason, role_requests={})
     return move(run, state, "plan_frozen", revision=state["revision"] + 1,
                 revision_reason=reason, role_requests={})
 

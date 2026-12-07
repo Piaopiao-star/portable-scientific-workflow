@@ -1,4 +1,5 @@
 """Sealed task exports and full private archival with an external trust root."""
+import datetime as dt
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +19,7 @@ ARCHIVE = "archive-manifest.json"
 CAP = 24 * 1024**3
 MAX_MEMBERS = 30000
 RAW_COMPONENTS = ("prepare.json", "prepare.log", "scientific-controls", "scientific-controls.log",
-                  "scientific-equivalence", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
+                  "scientific-equivalence", "science-controls.json", "risk-review", "target-risk-review", "role-controls", "target-preflight", "phase-ledger", "historical-authority", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
                   "acceptance", "oracle-replay", "public", "judge", "score", "score-attempts",
                   "roles", "plan", "phase-status", "state.json", "config.json", "archive.json",
                   "revisions", "official-validation", "public-boundary-fixture", "public-helper.json", "reproduction.json", "scientific-review-request", "engineering-import.json")
@@ -92,6 +93,7 @@ def export_task(run, output, state=None):
     validate_export_record = {"schema": 2, "kind": "local_frozen_task_export",
                               "subject": subject(seal, run_id),
                               "task_path": relative.as_posix(), "seal": seal, "data": data_binding(seal),
+                              "scientific_preflight":seal.get("scientific_preflight"),
                               "task_runtime_mode_policy": TASK_MODE_POLICY if relative.parts[0] == "tasks" else None,
                               "readiness": operational_readiness(seal=seal, task=stage)}
     write(output / EXPORT, validate_export_record)
@@ -110,7 +112,7 @@ def verify_export(task):
             break
     else:
         raise Invalid("task root has no sealed project export manifest")
-    if (set(payload) != {"schema", "kind", "task_path", "seal", "data", "readiness", "task_runtime_mode_policy", "subject"} or payload["schema"] != 2
+    if (set(payload) != {"schema", "kind", "task_path", "seal", "data", "readiness", "task_runtime_mode_policy", "subject","scientific_preflight"} or payload["schema"] != 2
             or payload["kind"] != "local_frozen_task_export"):
         raise Invalid("malformed sealed task export")
     seal = payload["seal"]
@@ -124,6 +126,8 @@ def verify_export(task):
         raise Invalid("export task mode policy changed")
     if official:
         taxonomy_permissions(root, task)
+    if payload["scientific_preflight"]!=seal.get("scientific_preflight"):
+        raise Invalid("Export changed the sealed scientific preflight status")
     if payload["data"] != data_binding(seal):
         raise Invalid("exported data differs from sealed data binding")
     if payload["subject"] != subject(seal, payload["subject"]["run_id"]):
@@ -151,15 +155,70 @@ def manifest_inventory(root):
     return entries
 
 
-def copy_original(run, source, output, destination, origins):
+def mode_authority(run,seal):
+    root=run/"historical-authority"
+    anchor=root/"binding.json"
+    if not anchor.is_file():
+        return None
+    binding=read(anchor)
+    mode_file=root/"manifest.json"
+    if sha(mode_file)!=binding["external_sha256"]:
+        raise Invalid("Historical authority differs from its independent expected digest")
+    evidence=read(mode_file)
+    if (set(evidence)!={"schema","subject","source_archive_sha256","members"} or evidence["schema"]!=1
+            or evidence["subject"]!=binding["subject"] or evidence["subject"]["task_identity"]!=seal["task_identity"]
+            or not HASH.fullmatch(evidence["source_archive_sha256"]) or not isinstance(evidence["members"],dict)):
+        raise Invalid("Invalid historical original mode authority")
+    for name,row in evidence["members"].items():
+        if (path_key(name).split("/")[0] not in set(RAW_COMPONENTS)-{"historical-authority"}
+                or set(row)!={"type","sha256","mode"} or row["type"] not in {"file","directory"}
+                or type(row["mode"]) is not int or not 0<=row["mode"]<=0o7777
+                or (row["type"]=="file" and (not isinstance(row["sha256"],str) or not HASH.fullmatch(row["sha256"])))
+                or (row["type"]=="directory" and row["sha256"] is not None)):
+            raise Invalid("Invalid historical authority member")
+    return {"binding":binding,"evidence":evidence}
+
+
+def attach_mode_authority(run,seal,source,expected,run_id):
+    if not HASH.fullmatch(expected) or sha(source)!=expected:
+        raise Invalid("Historical authority requires its independent digest")
+    authority=run/"historical-authority"
+    authority.mkdir(mode=0o700)
+    shutil.copy2(source,authority/"manifest.json")
+    write(authority/"binding.json",{"external_sha256":expected,"subject":{"task_identity":seal["task_identity"],"run_id":run_id}})
+    try:
+        mode_authority(run,seal)
+    except BaseException:
+        shutil.rmtree(authority)
+        raise
+
+
+def origin_mode(origin, source, row, authority, frozen):
+    work=stat.S_IMODE(source.lstat().st_mode)
+    if authority and origin.split("/")[0] not in {"frozen","historical-authority"}:
+        claimed=authority["evidence"]["members"].get(origin)
+        if claimed is None:
+            return {"kind":"unknown","observed_at":None,"authority_sha256":None,
+                    "reason":"historical_source_member_mode_unavailable"}, None, work
+        if (row["type"],row.get("sha256"))!=(claimed["type"],claimed["sha256"]):
+            raise Invalid("Historical authority bytes or type differ from the working artifact")
+        return {"kind":"historical_manifest","observed_at":None,"reason":None,
+                "authority_sha256":authority["binding"]["external_sha256"]}, claimed["mode"], work
+    return {"kind":"first_controller_freeze","observed_at":frozen,
+            "authority_sha256":None,"reason":None}, work, work
+
+
+def copy_original(run, source, output, destination, origins, *, authority=None, frozen=None):
     if source.is_dir() and not source.is_symlink():
         contents = manifest_inventory(source)
+        original_modes={name:stat.S_IMODE((source/name).lstat().st_mode) for name in ("",*contents)}
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, destination)
         verify(destination, contents, cap=CAP)
         paths = ["", *contents]
     else:
         before = sha(source)
+        original_modes={"":stat.S_IMODE(source.lstat().st_mode)}
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
         if sha(destination) != before:
@@ -168,7 +227,12 @@ def copy_original(run, source, output, destination, origins):
     for name in paths:
         full = destination / name
         origin = (source / name).relative_to(run).as_posix()
-        origins[full.relative_to(output).as_posix()] = (origin, stat.S_IMODE((source / name).lstat().st_mode))
+        original=source/name
+        row={"type":"directory","sha256":None} if original.is_dir() else {"type":"file","sha256":sha(original)}
+        evidence,mode,work=origin_mode(origin,original,row,authority,frozen or dt.datetime.now(dt.timezone.utc).isoformat())
+        if work!=original_modes[name] or stat.S_IMODE(full.lstat().st_mode)!=work:
+            raise Invalid("Original permissions changed while creating the preservation copy")
+        origins[full.relative_to(output).as_posix()] = (origin,mode,work,evidence)
 
 
 def deliver(run, state, output):
@@ -194,8 +258,10 @@ def deliver(run, state, output):
     raw = destination / "evidence" / run_id / "raw"
     raw.mkdir(parents=True)
     origins = {}
-    copy_original(run, task, destination, destination / relative, origins)
-    copy_original(run, run / "frozen/seal.json", destination, raw / "seal.json", origins)
+    authority=mode_authority(run,seal)
+    when=dt.datetime.now(dt.timezone.utc).isoformat()
+    copy_original(run, task, destination, destination / relative, origins,authority=authority,frozen=when)
+    copy_original(run, run / "frozen/seal.json", destination, raw / "seal.json", origins,authority=authority,frozen=when)
     if relative.parts[0] == "tasks":
         taxonomy_permissions(destination, destination / relative, prepare=True)
     remaining = CAP - sum(row["bytes"] for row in manifest_inventory(destination).values() if row["type"] == "file")
@@ -210,18 +276,20 @@ def deliver(run, state, output):
                 remaining -= source.stat().st_size
             if remaining < 0:
                 raise Invalid("private delivery exceeds total byte limit")
-            copy_original(run, source, destination, raw / name, origins)
+            copy_original(run, source, destination, raw / name, origins,authority=authority,frozen=when)
     profile = from_seal(seal)
     verify(destination / relative, seal["task"], cap=CAP)
     roots(destination / relative, seal)
+    if authority and set(authority["evidence"]["members"])-{x[0] for x in origins.values()}:
+        raise Invalid("Historical authority names members missing from the delivery")
     members = {}
     for name, value in manifest_inventory(destination).items():
         mode = stat.S_IMODE((destination / name).lstat().st_mode)
-        origin, initial_mode = origins.get(name, (None, None))
+        origin, initial_mode, work_mode, mode_source = origins.get(name,(None,None,None,None))
         kind, producer, lineage = member_origin(name)
         if value["type"] == "directory" and origin is None:
             lineage = "derived"
-        members[name] = {**value, "archive_mode": mode, "original_mode": initial_mode,
+        members[name] = {**value, "archive_mode": mode, "original_mode": initial_mode,"workcopy_mode":work_mode,"mode_authority":mode_source,
                          "origin": origin, "source_sha256": value.get("sha256") if origin else None,
                          "format": kind, "producer": producer, "native_or_derived": lineage,
                          "profile": profile.name, "task_identity": seal["task_identity"], "run_id": run_id}
@@ -230,7 +298,8 @@ def deliver(run, state, output):
     record = {"schema": 1, "kind": "complete_private_delivery", "run_id": run_id, "outcome": outcome,
               "task_path": relative.as_posix(), "seal_path": (raw / "seal.json").relative_to(destination).as_posix(),
               "task_identity": seal["task_identity"], "profile": profile.receipt(), "members": members, "execution_origin": origin,
-              "source": seal.get("source"), "data": data_binding(seal), "readiness": readiness}
+              "source": seal.get("source"), "data": data_binding(seal), "readiness": readiness,
+              "original_modes_complete":all(row["original_mode"] is not None for row in members.values() if row["origin"])}
     write(destination / ARCHIVE, record)
     digest = sha(destination / ARCHIVE)
     verify_archive(destination, digest)
@@ -244,7 +313,7 @@ def verify_archive(root, expected):
         raise Invalid("archive manifest does not match external trusted digest")
     record = read(root / ARCHIVE)
     required = {"schema", "kind", "run_id", "outcome", "task_path", "seal_path", "task_identity",
-                "profile", "members", "source", "data", "readiness", "execution_origin"}
+                "profile", "members", "source", "data", "readiness", "execution_origin","original_modes_complete"}
     if (not isinstance(record, dict) or set(record) != required or record["schema"] != 1
             or record["kind"] != "complete_private_delivery" or record["outcome"] not in
             {"easy", "bench_output", "invalid", "incomplete"}):
@@ -254,7 +323,7 @@ def verify_archive(root, expected):
     members = record["members"]
     if not isinstance(members, dict) or set(members) != set(observed):
         raise Invalid("archive inventory has missing or unlisted members")
-    extra = {"archive_mode", "original_mode", "origin", "source_sha256", "format", "producer",
+    extra = {"archive_mode", "original_mode", "mode_authority","workcopy_mode", "origin", "source_sha256", "format", "producer",
              "native_or_derived", "profile", "task_identity", "run_id"}
     run_id = path_key(record["run_id"])
     if "/" in run_id or record["seal_path"] != f"evidence/{run_id}/raw/seal.json":
@@ -267,6 +336,11 @@ def verify_archive(root, expected):
             or record["source"] != seal.get("source")):
         raise Invalid("archive task, source, data or profile identity mismatch")
     verify(task_path, seal["task"], cap=CAP)
+    raw = (root / record["seal_path"]).parent
+    authority=mode_authority(raw,seal)
+    if authority and authority["binding"]["subject"]["run_id"]!=run_id:
+        raise Invalid("Historical mode source is bound to another run")
+    all_known=True
     if profile.name == OFFICIAL:
         taxonomy_permissions(root, task_path)
     for name, entry in members.items():
@@ -282,22 +356,48 @@ def verify_archive(root, expected):
         expected_kind, expected_producer, expected_lineage = member_origin(name)
         if origin is None:
             expected_lineage = "derived"
-            if observed_row["type"] != "directory" or entry["original_mode"] is not None:
+            if observed_row["type"] != "directory" or entry["original_mode"] is not None or entry["mode_authority"] is not None or entry["workcopy_mode"] is not None:
                 raise Invalid(f"missing source provenance at {name}")
         elif (path_key(origin) != ("frozen/task/" + name[len(record["task_path"]) + 1:]
                                   if name.startswith(record["task_path"] + "/")
                                   else "frozen/task" if name == record["task_path"]
                                   else "frozen/seal.json" if name == record["seal_path"]
-                                  else name.removeprefix(f"evidence/{run_id}/raw/"))
-              or type(entry["original_mode"]) is not int
-              or not 0 <= entry["original_mode"] <= 0o7777):
+                                  else name.removeprefix(f"evidence/{run_id}/raw/"))):
             raise Invalid(f"invalid original mode at {name}")
+        if origin is not None:
+            mode=entry["mode_authority"]
+            own=mode["kind"]=="first_controller_freeze"
+            if set(mode)!={"kind","observed_at","authority_sha256","reason"} or type(entry["workcopy_mode"]) is not int:
+                raise Invalid("Missing original mode authority")
+            if own:
+                stamp=dt.datetime.fromisoformat(mode["observed_at"])
+                if stamp.tzinfo is None or mode["authority_sha256"] is not None or mode["reason"] is not None or (
+                        entry["workcopy_mode"]!=entry["original_mode"]
+                        or (authority and origin.split("/")[0] not in {"frozen","historical-authority"})):
+                    raise Invalid("Invalid first-freeze mode authority")
+            else:
+                if not authority:
+                    raise Invalid("Missing cited historical mode authority")
+                claimed=authority["evidence"]["members"].get(origin)
+                if claimed:
+                    if (mode["kind"]!="historical_manifest" or mode["authority_sha256"]!=authority["binding"]["external_sha256"]
+                            or entry["original_mode"]!=claimed["mode"] or (claimed["type"],claimed["sha256"])!=(
+                                observed_row["type"],observed_row.get("sha256"))):
+                        raise Invalid("Historical original mode or bytes changed")
+                elif mode["kind"]!="unknown" or entry["original_mode"] is not None or not mode["reason"]:
+                    raise Invalid("Unknown historical mode was guessed")
+            if entry["original_mode"] is None:
+                all_known=False
+            elif type(entry["original_mode"]) is not int or not 0<=entry["original_mode"]<=0o7777:
+                raise Invalid("Invalid original mode bits")
         if ((entry["format"], entry["producer"], entry["native_or_derived"]) !=
                 (expected_kind, expected_producer, expected_lineage)
                 or entry["source_sha256"] != (observed_row.get("sha256") if origin else None)):
             raise Invalid(f"archive original provenance mismatch at {name}")
-    raw = root / record["seal_path"]
-    raw = raw.parent
+    if authority and set(authority["evidence"]["members"])-{row["origin"] for row in members.values()}:
+        raise Invalid("Historical authority lists unavailable originals")
+    if all_known is not record["original_modes_complete"]:
+        raise Invalid("Archive claims unverified historical mode completeness")
     if record["outcome"] in {"easy", "bench_output"}:
         from .workflow import scientific_example_excluded
 
@@ -308,7 +408,7 @@ def verify_archive(root, expected):
     validate_readiness(record["readiness"], expected=archive_readiness(raw, task_path, seal, run_id))
     readiness = archive_readiness(raw, task_path, seal, run_id, verified_archive=expected)
     return {"status": "passed", "readiness": readiness, "manifest_sha256": expected, "task_identity": seal["task_identity"],
-            "outcome": record["outcome"], "members": len(members), "subject": subject(seal, run_id),
+            "outcome": record["outcome"], "original_modes_complete": all_known, "members": len(members), "subject": subject(seal, run_id),
             "execution_origin": evidence_origin(record)}
 
 
@@ -387,6 +487,9 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
         location, checksum = official
         collected.append(verify_official_receipt(location, seal, task, run_id, checksum))
     if network or runtime:
+        if scope=="live_controller":
+            from .preflight import verify_archived_target
+            verify_archived_target(raw,task,seal,run_id)
         if not build_hash or sha(raw / "build/receipt.json") != build_hash:
             raise Invalid("archived image receipt does not match the run proof")
         build = verified_build(task, seal, raw / "build")
@@ -413,5 +516,6 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     if any(row.origin != scope for row in collected if row.axis in {"runtime_reproduction", "network_isolation"}):
         raise Invalid("Archived runtime proofs have mixed execution provenance")
     if verified_archive:
-        collected.append(VerifiedEvidence("archive_integrity", "passed", verified_archive, binding))
+        if read(raw.parent.parent.parent / ARCHIVE).get("original_modes_complete") is True:
+            collected.append(VerifiedEvidence("archive_integrity", "passed", verified_archive, binding))
     return operational_readiness(seal=seal, task=task, run_id=run_id, evidence=collected)

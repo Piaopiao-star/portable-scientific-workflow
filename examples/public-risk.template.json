@@ -1,0 +1,11 @@
+{
+  "objective": "unknown",
+  "scoring_target": "Describe the measured target and whether its intended value may be public.",
+  "source_sha256": null,
+  "available_fields": [],
+  "method": "Describe how source fields could recover this task's measured target.",
+  "finding": "unknown",
+  "public_identity": null,
+  "scoring_identity": null,
+  "evidence": []
+}

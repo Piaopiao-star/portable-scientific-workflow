@@ -41,3 +41,10 @@ Mac 由可信操作者在新根按 README 执行，串行使用已有本机 Dock
 | H1 | 用新根、同 seed 的第二次 prepare 和运行根以外的双摘要创建新的工程 UUID，原 seal 字节保留。两链独立验实际 build、Oracle/Nop/纯输出 replay、G1、归档与打包。B 不继承 A 工程通过，无角色或科学归档权限。 |
 
 Mac 以 [README 的两个公开入口](README.md#通用命令的工程验收入口) 和候选中 `mac_validation_argv`、`mac_engineering_validation_argv` 为准。任一非作者静态诊断、资源不符、实际 role/Engine/构建配置身份不符、网络证据不足、输出不符或清理残留应停止推进并保留前置通过及实际退出码。作者诊断保留原始 exit 1。每条链分别在运行根以外固定归档摘要再验证，重打同一包比对字节。root staging 转 UID 1000 用 022、027、077，保留坏模式负例；工程过程不得把历史 tar 的模式覆盖为本次执行模式。Docker Desktop 动态结果、当前机器 TUN 适用性、新 seed comparator/ingest 与实际跨 owner 模式均待新 Mac 验收。
+
+## 13c 独审增量
+
+- 原生 Compose 收录按序原件、非敏感插值、实际 renderer 和 Engine，重放固定 Harbor 合同使用的有限 merge。把运行身份和渲染后的资源、权限、用户、命令、网络与 OCI/inspect 核为同一链。未覆盖的 Compose 字段或外部 task Compose 拒绝。
+- A 和 B 均使用外部固定的基础设施 preflight，实际目标独立重验权限和 live 边界。只有 `prepare-inputs` 可以作为新版本的 H1 无环输入。原始科学控制、评分、工程基线各自按阶段记录。Mac 真实无科学 canary 验证固定 Harbor 调用、资源、精确模式、live 拓扑、退出和清理，也运行一段 loopback no-model Judge 工具通路。
+- Docker Desktop 与 Compose 的解析后程序、实际 installed wheel/Python 文件、真实加载的 agent、宿主进程 native loader 搜索上下文与可归属镜像需有证据。Mac 的签名/加载器若无法交出完整可核观察，结果暂不具备动态准入。测试中的替身不生成真实动态通过。
+- 原生 launch 失败保留真实退出、控制器阶段与有效官方 reward 的区别。归档重验模式来源、实际运行前置证据和残留；历史来源清单缺项明确标 unknown。明确运行、准备与有界清理的不同时间窗。I02 所依赖的十题自定义提前计时接线不适用当前原生 Harbor 路径；I04 selector/本机库与 G3 正常返回内部失败是本项目防回归控制。

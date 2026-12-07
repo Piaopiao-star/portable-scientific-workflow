@@ -464,7 +464,11 @@ def observe(job, root, env, *, subject, task):
             compose_files = labels["com.docker.compose.project.config_files"].split(",")
             write(captured / (cid + ".json"), {
                 "container_id": cid, "project": project, "service": service, "user": info["Config"]["User"],
-                "image_id": info["Image"], "image": build, "compose_files": compose_files, "mounts": info["Mounts"], "host": {
+                "image_id": info["Image"], "image": build, "compose_files": compose_files, "mounts": info["Mounts"],
+                "compose_inspect": {"command": info["Config"]["Cmd"] or [], "entrypoint": info["Config"]["Entrypoint"] or [],
+                    "user": info["Config"]["User"], "environment": dict(x.split("=",1) for x in info["Config"]["Env"] or []),
+                    "cap_drop": host["CapDrop"] or [], "security_opt": host["SecurityOpt"] or [], "dns": host["Dns"] or [],
+                    "read_only": host["ReadonlyRootfs"], "init": bool(host["Init"])}, "host": {
                     "ram_limit_bytes": host["Memory"], "memory_plus_swap_limit_bytes": host["MemorySwap"],
                     "cpu_nanos": host["NanoCpus"], "network_mode": host["NetworkMode"],
                     "privileged": host["Privileged"], "devices": host["Devices"],
@@ -627,12 +631,43 @@ def observe(job, root, env, *, subject, task):
         if conn:
             conn.close()
         residual = {}
-        for cid in inspections:
-            try:
-                residual[cid] = cid in docker("ps", "-aq", "--no-trunc", "--filter", f"id={cid}").split()
-            except (Invalid, OSError, subprocess.SubprocessError) as error:
-                residual[cid] = None
-                failures.append("cleanup probe: " + str(error))
+        cleanup = {"confirmed":False,"projects":[],"removed":[],"left":[],"errors":[]}
+        from .stage_ledger import clock
+        cleanup["started"]=clock()
+        try:
+            if docker("info","--format","{{.ID}}").strip()!=engine or not stream_open:
+                raise Invalid("Native cleanup cannot verify the originating Engine")
+            candidates=set(project for _,project in inspections.values())
+            if job.is_dir():
+                for trial_root in job.iterdir():
+                    if trial_root.is_dir() and not trial_root.is_symlink():
+                        candidates.update(projects(trial_root.name))
+            cleanup["projects"]=sorted(candidates)
+            for project in sorted(candidates):
+                exact="label="+PROJECT_KEY+"="+project
+                for kind,listing in (("container",("ps","-aq","--no-trunc")),("network",("network","ls","-q","--no-trunc")),("volume",("volume","ls","-q"))):
+                    for obj in docker(*listing,"--filter",exact).split():
+                        valid=re.fullmatch(r"[a-f0-9]{64}",obj) if kind!="volume" else re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}",obj)
+                        if not valid:
+                            raise Invalid("Unexpected native cleanup object identity")
+                        details=parse(docker(kind,"inspect","--format","{{json .}}",obj))
+                        labels=details["Config"]["Labels"] if kind=="container" else details["Labels"]
+                        if labels.get(PROJECT_KEY)!=project:
+                            raise Invalid("Native cleanup object changed owner")
+                        docker(kind,"rm",*(["-f"] if kind=="container" else []),obj)
+                        cleanup["removed"].append({"kind":kind,"id":obj,"project":project})
+                    for obj in docker(*listing,"--filter",exact).split():
+                        cleanup["left"].append({"kind":kind,"id":obj,"project":project})
+            for cid in inspections:
+                residual[cid]=cid in docker("ps","-aq","--no-trunc","--filter",f"id={cid}").split()
+            cleanup["confirmed"]=not cleanup["left"] and not any(residual.values()) and not any(
+                thread and thread.is_alive() for thread in (reader,timer,*workers))
+        except (OSError,KeyError,TypeError,ValueError,subprocess.SubprocessError) as error:
+            cleanup["errors"].append(type(error).__name__+": "+str(error)[:180])
+            failures.append("cleanup probe: "+str(error)[:180])
+        finally:
+            cleanup["ended"]=clock()
+            write(root/"native-cleanup.json",cleanup)
         artifacts = {p.relative_to(root).as_posix(): sha(p) for p in [stream, *sorted(captured.glob("*.json")),
                      *(p for p in sorted((root / "compose-capture").rglob("*")) if p.is_file())]}
         write(root / "observer.json", {"producer": "docker_engine_live_observer_v2", "subject": subject,

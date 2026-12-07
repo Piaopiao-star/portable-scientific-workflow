@@ -152,6 +152,7 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
         "profile": profile.receipt(), "source": args.build.get("source"),
         "trajectory_format": "codex-app-server-jsonrpc-jsonl",
         "task_identity": args.build["task_identity"],
+        "run_id":getattr(args,"run_id",None),
         "image_id": args.build["image_id"],
         "run_kind": "no_model_engineering_fixture" if fixture else "judge", "run_status": "failed",
         "requested_model": MODEL, "requested_reasoning_effort": args.effort, "model": None,
@@ -176,6 +177,7 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
         "submission_limit_bytes": submission_limit,
     }
     shell = None
+    attempt=None
     try:
         with tempfile.TemporaryDirectory(dir=destination, prefix="trusted-") as tmp:
             stage = Path(tmp)
@@ -197,9 +199,11 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
                         receipt["public_preflight_fixture_sha256"] = authorization.digest
                 receipt["boundary_evidence_sha256"] = write_json(receipt_dir / "boundary.json", boundary)
                 with (receipt_dir / "trajectory.jsonl").open("x", encoding="utf-8") as journal:
+                    from portable.stage_ledger import clock
                     attempt = AttemptDeadline(seconds)
                     timing = receipt["attempt_deadline"]
-                    timing["started_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                    timing.update(started_utc=dt.datetime.now(dt.timezone.utc).isoformat(),started_clock=clock(),
+                                  absolute_started_monotonic=attempt.started,absolute_deadline_monotonic=attempt.end)
                     with MacAppServer(codex, stage, journal, shell, receipt, fixture_url=fixture_url,
                                       auth=auth) as server:
                         final_text = server.start(instruction, attempt=attempt, fixture=fixture, effort=args.effort)
@@ -215,6 +219,11 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
             if final_text is not None:
                 (receipt_dir / "final-message.txt").write_text(final_text + "\n")
             attempt.remaining("artifact_receipt_written")
+            from portable.stage_ledger import clock, elapsed
+            timing["execution_end_clock"]=clock()
+            elapsed(timing["started_clock"],timing["execution_end_clock"])
+            if timing["execution_end_clock"]["monotonic"]>=attempt.end:
+                attempt.remaining("artifact_receipt_written")
             receipt["run_status"] = "completed"
     except LearnerLimitExceeded as error:
         receipt["run_status"] = "learner_resource_limit"
@@ -231,6 +240,7 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
         if receipt["attempt_deadline"]["started_utc"]:
             timing["elapsed_seconds"] = time.monotonic() - attempt.started
             timing["ended_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            timing["supervisor_end_clock"]=clock()
         if shell is not None:
             if "boundary_evidence_sha256" not in receipt:
                 write_json(receipt_dir / "boundary-incomplete.json", shell.boundary)

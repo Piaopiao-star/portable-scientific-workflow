@@ -67,9 +67,8 @@ def request_context(root, task, state, seal, build):
             or proof["score"]["receipt.json"]["sha256"] != sha(score_path)
             or proof["judge_receipt"]["receipt.json"]["sha256"] != sha(judge_path)):
         raise Invalid("Scientific calibration does not point to this task's actual completed model and scorer")
-    controls = root / "roles" / f"{state['revision']}-Builder" / "scientific-controls.json"
-    if read(controls).get("status") != "passed" or identity(inventory(controls.parent)) != state["role_import_sha256"][controls.parent.name]:
-        raise Invalid("Missing frozen Builder scientific controls")
+    from .role_controls import require_scientific_controls
+    controls = require_scientific_controls(root,state,seal)
     return {"phase": PHASE, "role": "Reviewer", "revision": state["revision"], "subject": subject(seal, state["id"]),
             "config_sha256": state["config_sha256"], "plan_sha256": identity(plan), "sources_sha256": sha(root / "plan/sources.json"),
             "data": data_binding(seal), "control_packet": frozen_controls(task, seal), "builder_controls_sha256": sha(controls), "judge_receipt_sha256": sha(judge_path),
@@ -114,7 +113,7 @@ def export_review(run, state):
     shutil.copytree(task, destination / "task")
     shutil.copytree(run / "plan", destination / "plan")
     for source, name in ((run / "frozen/seal.json", "seal.json"), (run / "judge/receipt/receipt.json", "judge.json"),
-                         (run / "roles" / f"{state['revision']}-Builder" / "scientific-controls.json", "controls.json")):
+                         (run / "role-controls/artifacts/controls.json", "controls.json")):
         shutil.copyfile(source, destination / name)
     from .workflow import score_directory
 

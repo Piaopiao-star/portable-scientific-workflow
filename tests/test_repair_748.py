@@ -127,7 +127,7 @@ class TrustAndLifecycleTests(unittest.TestCase):
 
 
 def job_config():
-    env_nil = ("override_cpus", "override_memory_mb", "override_gpus", "override_tpu", "override_storage_mb", "mounts")
+    env_nil = ("import_path","override_cpus", "override_memory_mb", "override_gpus", "override_tpu", "override_storage_mb", "mounts")
     agent_nil = ("import_path", "override_timeout_sec", "override_setup_timeout_sec", "max_timeout_sec",
                  "n_concurrent", "load_trajectory")
     time_nil = ("agent_timeout_multiplier", "verifier_timeout_multiplier", "agent_setup_timeout_multiplier",
@@ -152,6 +152,7 @@ class HarborContractTests(unittest.TestCase):
         for key, value in (("schema_version", 999), ("n_samples", True), ("n_concurrent_trials", 2),
                            ("retry", {"max_retries": 3}), ("verifier", {"disable": True}),
                            ("environment", {**good["environment"], "override_gpus": 2}),
+                           ("environment", {**good["environment"], "import_path":"anonymous.unloaded:Environment"}),
                            ("agent_timeout_multiplier", 0.5), ("tasks", [{"path": "/other"}])):
             with self.subTest(key=key), self.assertRaises(Invalid):
                 acceptance.native_job_config({**good, key: value}, **params)
@@ -161,7 +162,8 @@ class HarborContractTests(unittest.TestCase):
             acceptance.native_job_config(missing, **params)
 
     def test_missing_observer_preserves_harbor_reward_with_engineering_failure(self):
-        with tempfile.TemporaryDirectory() as stage:
+        from portable.evidence_origin import offline_io
+        with offline_io(), tempfile.TemporaryDirectory() as stage:
             root = Path(stage).resolve()
             run, seal = fixture_run(root)
             destination = root / "baseline"
@@ -170,11 +172,16 @@ class HarborContractTests(unittest.TestCase):
             def fake_trial(*args, **kwargs):
                 return {"trial": "oracle-fixture", "reward": 1, "reward_valid": True, "exception_info": None}
 
+            def fake_launch(*args,**kwargs):
+                receipt=destination/"oracle-command-result.json"
+                write(receipt,{"exit":0})
+                return {"observer_sha256":None,"command_result_sha256":sha(receipt)}
+
             with (patch.object(acceptance, "require_engine"), patch.object(acceptance, "harbor_cli", return_value=Path("/fixture/harbor")),
                   patch.object(acceptance, "task_receipt", return_value={"checksum": "b"*64, "name": "fixture"}),
                   patch.object(acceptance, "verifier_serial", return_value=nullcontext()),
                   patch.object(acceptance, "command", side_effect=fake_command),
-                  patch.object(acceptance, "run_trial", return_value={"observer_sha256": None}) as launch,
+                  patch.object(acceptance, "run_trial", side_effect=fake_launch) as launch,
                   patch.object(acceptance, "trial_result", side_effect=fake_trial)):
                 with self.assertRaisesRegex(Invalid, "engineering evidence_incomplete"):
                     acceptance.baselines(run, root, destination, engine_id="engine")

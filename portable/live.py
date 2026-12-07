@@ -96,6 +96,13 @@ def build_accept_export(run, state, command, runtime):
     if from_seal(seal).name == OFFICIAL:
         require_origin(current(), state)
     if command == "build":
+        from .evidence_origin import CONTROLLER
+        if from_seal(seal).name==OFFICIAL and current()==CONTROLLER:
+            from .preflight import bootstrap_reference
+            source=state.get("bootstrap_preflight")
+            if not source:
+                raise Blocked("Prepare helper with an independent bootstrap preflight anchor first")
+            bootstrap_reference(run,Path(source["root"]),source["sha256"],runtime,from_seal(seal))
         if from_seal(seal).name == OFFICIAL:
             from .judge.public_boundary import verify_helper
 
@@ -164,6 +171,9 @@ def judge(run, state, runtime, auth_file):
     require(state, "public_exported")
     task, seal, proof = frozen(run, state)
     official = from_seal(seal).name == OFFICIAL
+    if official and state.get("public_boundary_fixture"):
+        from .risk_review import require_admission
+        require_admission(run,state,seal)
     gate = state.get("public_boundary_fixture")
     if official and "execution_origin" in state:
         require_live(evidence_origin(state))
@@ -188,6 +198,10 @@ def judge(run, state, runtime, auth_file):
                                            gate["sha256"], build, helper_image=helper["image"]["id"])
     if official:
         require_live(authorized.origin)
+        from .preflight import require_target
+        from .role_controls import require_scientific_controls
+        require_target(run,runtime,task,seal,state["id"])
+        require_scientific_controls(run,state,seal)
     args = SimpleNamespace(public_dir=run / "public/input-tree", instruction=run / "public/instruction.md",
                            destination=run / "judge", codex_bin=component_codex(runtime),
                            auth_file=auth_file, build=build, seal=seal, effort="high", public_authorization=authorized,
@@ -201,6 +215,12 @@ def judge(run, state, runtime, auth_file):
     move(run, state, "judge_running")
     try:
         result = controller_run(args)
+        observed=read(run/"judge/receipt/receipt.json")
+        require_completed_judge(result)
+        if (observed!=result or observed.get("task_identity")!=seal["task_identity"]
+                or observed.get("image_id")!=build["image_id"] or from_seal(observed)!=from_seal(seal)
+                or observed.get("source")!=seal["source"] or observed.get("run_id")!=state["id"]):
+            raise Invalid("Judge controller return disagrees with the same-run stored attempt")
         proof["judge_output"] = inventory(run / "judge/submission/output", cap=OUTPUT_CAP)
         proof["judge_receipt"] = inventory(run / "judge/receipt")
         check_judge_output(run, result, proof["judge_output"])
@@ -214,6 +234,14 @@ def judge(run, state, runtime, auth_file):
 
 
 def check_judge_output(run, judge_receipt, entries):
+    if from_seal(judge_receipt).name==OFFICIAL:
+        from .stage_ledger import elapsed
+        clock=judge_receipt["attempt_deadline"]
+        start,end=clock["absolute_started_monotonic"],clock["absolute_deadline_monotonic"]
+        profile=from_seal(judge_receipt)
+        if (end-start!=profile.seconds or elapsed(clock["started_clock"],clock["execution_end_clock"])>=profile.seconds
+                or not start<=clock["started_clock"]["monotonic"]<=clock["execution_end_clock"]["monotonic"]<end):
+            raise Invalid("Judge output was not accepted inside the single formal attempt")
     manifest = run / "judge/receipt/output-manifest.json"
     if judge_receipt.get("output_manifest_sha256") != sha(manifest):
         raise Invalid("Judge output receipt changed")

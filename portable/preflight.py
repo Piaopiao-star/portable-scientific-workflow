@@ -1,0 +1,385 @@
+"""Shared real no-model bootstrap and per-target execution gates."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+import shutil
+from uuid import uuid4
+
+from .evidence_origin import CONTROLLER, current, require_origin
+from .integrity import HASH, Blocked, Invalid, identity, inventory, read, real_directory, sha, verify, write
+from .profiles import OFFICIAL, PROFILES, backend_contract, from_seal, time_suffix
+from .stage_ledger import clock, elapsed, phase, require_clean
+
+BOOTSTRAP_AGE = 32400
+TARGET_AGE = 32400
+BOOTSTRAP_RUN_LIMIT=3600
+TARGET_RUN_LIMIT=900
+_CANARY = ContextVar("controller_owned_preflight_canary", default=None)
+_CANARY_MARKER = "portable-engineering-canary-v1"
+STAGING_PHRASE = b"portable preflight marker\n"
+
+
+@contextmanager
+def _canary_capability(run, seal):
+    token = _CANARY.set((run, seal["task_identity"]))
+    try:
+        yield
+    finally:
+        _CANARY.reset(token)
+
+
+def canary_allowed(run, seal):
+    return _CANARY.get() == (run.resolve(), seal["task_identity"])
+
+
+def canary_task(root, profile):
+    from .images import ROOT
+    from .task_modes import task_modes
+    from .workflow import seal_task
+
+    source = ROOT / "tasks/life-sciences/biology/spatial-domain"
+    base = read(ROOT/"locks/upstream.json")["base_image"]
+    dockerfile = f"FROM {base['repository']}:{base['tag']}@{base['index_digest']}\n"
+    contents = {
+        "environment/Dockerfile": dockerfile + ("RUN useradd -m -s /bin/bash solver && install -d -o solver -g solver /submission /submission/output\n"
+                                  "COPY public/ /task/\nWORKDIR /submission\n"),
+        "environment/requirements.txt": "# No additional packages in the portable public marker image.\n",
+        "tests/Dockerfile": dockerfile + "RUN mkdir -p /logs/verifier /submission/output /tests\nWORKDIR /submission\n",
+        "tests/test.sh": '#!/bin/sh\nset -eu\nmkdir -p /logs/verifier\nprintf "0\\n" >/logs/verifier/reward.txt\n'
+                         'if test -r /submission/output/probe && grep -Fxq "portable preflight marker" /submission/output/probe; then '
+                         'printf "1\\n" >/logs/verifier/reward.txt; fi\n',
+        "solution/solve.sh": '#!/bin/sh\nset -eu\ncd /submission\ncp /solution/run.py run.py\npython3 -I run.py\n',
+        "solution/run.py": 'from pathlib import Path\nPath("output").mkdir(exist_ok=True)\n'
+                           'Path("output/probe").write_bytes(Path("/task/probe").read_bytes())\n',
+        "instruction.md": "Copy the public engineering marker to /submission/output/probe.\n\n" + time_suffix(profile) + "\n",
+        "environment/public/probe": STAGING_PHRASE.decode(),
+        "README.md": "## Overview\n\nEngineering-only fixed canary.\n",
+        "authoring/README.md": "This marker task checks only the workflow infrastructure.\n",
+    }
+    import re
+
+    template=(source/"task.toml").read_text().replace("terminal-bench-science/spatial-domain","terminal-bench-science/portable-preflight")
+    template=re.sub(r'^description = .*$', 'description = "Probe preflight artifact transfer and cleanup."',template,flags=re.M)
+    template=template.replace("timeout_sec = 28800.0",f"timeout_sec = {float(profile.seconds)}",1)
+    template=template.replace('network_mode = "public"',f'network_mode = "{profile.harbor_network}"',1)
+    contents["task.toml"]=template
+    if profile.name==OFFICIAL:
+        from .official import HEAD_END
+        contents["README.md"]=f"# Portable engineering canary\n{HEAD_END}\n"+contents["README.md"]
+    (root/"private").mkdir(mode=0o700,parents=True)
+    task=root/"draft/task"
+    for name, data in contents.items():
+        path=task/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(data)
+    task_modes(task,prepare=True)
+    seal=seal_task(root,example={"kind":_CANARY_MARKER},profile_name=profile.name)
+    return root/"frozen/task", seal
+
+
+def closure(runtime, engine):
+    from .runtime_binding import current_binding
+
+    return current_binding(runtime,engine)
+
+
+def dependency_record(root,runtime,engine):
+    result=closure(runtime,engine)
+    write(root/"runtime-closure.json",result)
+    return result
+
+
+def route_identity(profile):
+    if profile.name!=OFFICIAL:
+        return None
+    from .judge.public_boundary import route_snapshot
+
+    snapshot=route_snapshot()
+    return identity({"protected":sorted(str(row) for row in snapshot.protected),"default":snapshot.default,
+                     "interfaces":snapshot.interfaces,"decisions":snapshot.decisions})
+
+
+def _time_valid(start,end,max_age):
+    now=clock()
+    if elapsed(start,end)>=max_age or elapsed(end,now)>=max_age:
+        raise Blocked("Execution preflight expired")
+    return now
+
+
+def _fixed_record(root, path, expected):
+    if root is None:
+        raise Blocked("Missing independently anchored bootstrap preflight path")
+    root=real_directory(root)
+    if not isinstance(expected,str) or not HASH.fullmatch(expected) or sha(root/path)!=expected:
+        raise Blocked("Missing independent preflight trust anchor")
+    return read(root/path)
+
+
+def verify_bootstrap(root,expected,runtime,profile,*,engine=None):
+    from .acceptance import verify_baselines_receipt
+    from .images import docker_ready,verified_build
+    from .judge.public_boundary import verify_helper
+    from .workflow import check_seal
+
+    row=_fixed_record(root,"bootstrap-preflight.json",expected)
+    require_origin(CONTROLLER,row)
+    if row["kind"]!="real_no_science_bootstrap_v1" or row["profile"]!=profile.receipt() or row["backend"]!=backend_contract(profile):
+        raise Blocked("Bootstrap preflight used another production scope")
+    _time_valid(row["started"],row["ended"],BOOTSTRAP_AGE)
+    verify(root/"evidence",row["artifacts"])
+    task,seal=check_seal(root/"evidence/canary")
+    facts=row["runtime"]
+    engine=engine or docker_ready()
+    if (seal.get("example")!={"kind":_CANARY_MARKER} or row["task_identity"]!=seal["task_identity"]
+            or facts["project_source"]!=seal["source"] or facts!=closure(runtime,engine)
+            or row["routes"]!=route_identity(profile)):
+        raise Blocked("Bootstrap inputs, runtime, Engine or supported routing changed")
+    ev=root/"evidence"
+    build=verified_build(task,seal,ev/"build")
+    if profile.name==OFFICIAL:
+        verify_helper(ev/"canary/public-helper.json",seal,row["run_id"],engine,live=True)
+    verify_baselines_receipt(ev/"native",seal,row["run_id"],row["baseline_sha256"],engine_id=engine,task=task)
+    verify_loaded_materials(ev/"native")
+    verify_target_probes(ev/"boundary",ev/"modes",seal,build,row["run_id"],row["helper_image"])
+    require_clean((ev,runtime/"cleanup-index"))
+    return row
+
+
+def verify_target_probes(network,modes,seal,build,run_id,helper):
+    from .judge.public_fixture import verify_public_fixture
+    from .judge.mode_fixture import verify_modes
+
+    profile=from_seal(seal)
+    verify_modes(modes,seal,build)
+    if profile.name==OFFICIAL:
+        value=verify_public_fixture(network,seal,run_id,sha(network/"RESULT.json"),build,helper_image=helper)
+        require_origin(CONTROLLER,{"execution_origin":value.origin})
+    else:
+        check=read(network/"RESULT.json")
+        require_origin(CONTROLLER,check)
+        if check["cleanup"].get("residual_ids")!=[]:
+            raise Invalid("Legacy target preflight cleanup was not confirmed")
+        if check["task_identity"]!=seal["task_identity"] or check["image_id"]!=build["image_id"]:
+            raise Invalid("Legacy network probe used a different frozen image")
+
+
+def probe_views(root,task,seal,build,run_id,helper):
+    from .judge.mode_fixture import root_stage
+    from .judge.public_fixture import exercise
+
+    root_stage(task,root/"modes",build)
+    if from_seal(seal).name==OFFICIAL:
+        exercise(task/"environment/public",seal,build,run_id,root/"boundary")
+    else:
+        from tempfile import TemporaryDirectory
+        from .judge.local_judge import DockerShell
+        with TemporaryDirectory(dir=root) as tmp:
+            stage=Path(tmp); public=shutil.copytree(task/"environment/public",stage/"public")
+            for p in (public,*public.rglob("*")):
+                p.chmod(0o755 if p.is_dir() else 0o644)
+            shell=DockerShell(stage,stage/"submission",public,fixture=True,build=build)
+            with shell:
+                shell.audit()
+        write(root/"boundary/RESULT.json",{"execution_origin":current(),"task_identity":seal["task_identity"],
+              "image_id":build["image_id"],"cleanup":shell.cleanup})
+    verify_target_probes(root/"boundary",root/"modes",seal,build,run_id,helper)
+
+
+def bootstrap(root,runtime,profile):
+    from .images import docker_ready,fresh_build
+    from .judge.public_boundary import prepare_helper
+    from .acceptance import baselines
+
+    if current()!=CONTROLLER:
+        raise Blocked("Only the real controller can produce infrastructure preflight")
+    root.parent.mkdir(parents=True,exist_ok=True)
+    root=real_directory(root.parent)/root.name
+    root.mkdir(mode=0o700)
+    started=clock()
+    run_id=uuid4().hex
+    with phase(root/"phase-ledger","bootstrap-preflight",binding={"run_id":run_id,"profile":profile.receipt()}):
+        engine=docker_ready()
+        require_clean((runtime/"cleanup-index",))
+        runtime_facts=closure(runtime,engine)
+        routes=route_identity(profile)
+        ev=root/"evidence"
+        canary=(ev/"canary").resolve()
+        task,seal=canary_task(canary,profile)
+        helper=None
+        if profile.name==OFFICIAL:
+            helper=prepare_helper(canary,seal,run_id,engine)["image"]["id"]
+        with _canary_capability(canary,seal):
+            build=fresh_build(task,seal,ev/"build")
+            probe_views(ev,task,seal,build,run_id,helper)
+            from .judge.fixture import full_attempt
+            from .runtime import component_codex
+            from .profiles import LEGACY
+
+            fixture_input=ev/"stub-input"
+            (fixture_input/"public").mkdir(parents=True)
+            (fixture_input/"public/probe").write_bytes(STAGING_PHRASE)
+            (fixture_input/"instruction").write_text("Read the marker using the supplied engineering shell.")
+            full_attempt(ev/"stub", fixture_input, ["test -r /task/probe; printf marker >output/probe"],
+                         build={**build,"profile":PROFILES[LEGACY].receipt()},codex=component_codex(runtime))
+            baselines(canary,runtime,ev/"native",engine_id=engine,run_id=run_id)
+        require_clean((ev,runtime/"cleanup-index"))
+        if routes!=route_identity(profile) or runtime_facts!=closure(runtime,engine):
+            raise Blocked("Bootstrap dependencies changed during the canary")
+        record={"kind":"real_no_science_bootstrap_v1","execution_origin":current(),"run_id":run_id,
+                "started":started,"ended":clock(),"profile":profile.receipt(),"backend":backend_contract(profile),
+                "runtime":runtime_facts,"routes":routes,"task_identity":seal["task_identity"],"helper_image":helper,
+                "baseline_sha256":sha(ev/"native/receipt.json"),"artifacts":inventory(ev)}
+        _time_valid(record["started"],record["ended"],BOOTSTRAP_RUN_LIMIT)
+        write(root/"bootstrap-preflight.json",record)
+    return {"status":"passed","scope":"technical_canary_only","manifest_sha256":sha(root/"bootstrap-preflight.json"),
+            "run_id":run_id}
+
+
+def bootstrap_reference(run,root,expected,runtime,profile):
+    record=verify_bootstrap(root,expected,runtime,profile)
+    return {"root":str(real_directory(root)),"sha256":expected,"run_id":record["run_id"]}
+
+
+def target(run,runtime,task,seal,run_id,root,expected):
+    from .images import docker_ready, verified_build
+    from .judge.public_boundary import verify_helper
+
+    start=clock()
+    profile=from_seal(seal)
+    reference=bootstrap_reference(run,root,expected,runtime,profile)
+    build=verified_build(task,seal,run/"build")
+    engine=docker_ready()
+    if engine!=build["docker_engine_id"]:
+        raise Blocked("Target preflight requires the same audited Engine")
+    facts=closure(runtime,engine)
+    helper=verify_helper(run/"public-helper.json",seal,run_id,engine,live=True)["image"]["id"] if profile.name==OFFICIAL else None
+    folder=run/"target-preflight"
+    folder.mkdir(mode=0o700)
+    with phase(folder/"phase-ledger","target-preflight",binding={"run_id":run_id,"task_identity":seal["task_identity"]}):
+        basis=folder/"bootstrap-basis"
+        basis.mkdir(mode=0o700)
+        shutil.copy2(root/"bootstrap-preflight.json",basis/"bootstrap-preflight.json")
+        shutil.copytree(root/"evidence",basis/"evidence")
+        original=read(basis/"bootstrap-preflight.json")
+        if sha(basis/"bootstrap-preflight.json")!=expected:
+            raise Invalid("Bootstrap manifest changed during archive binding")
+        verify(basis/"evidence",original["artifacts"])
+        probes=folder/"probes"
+        probes.mkdir(mode=0o700)
+        probe_views(probes,task,seal,build,run_id,helper)
+        if facts!=closure(runtime,engine):
+            raise Blocked("Target runtime changed during no-model preflight")
+        result={"kind":"real_target_admission_v1","execution_origin":current(),"run_id":run_id,
+                "bootstrap":reference,"started":start,"ended":clock(),"runtime":facts,"helper_image":helper,
+                "task_identity":seal["task_identity"],"build_sha256":sha(run/"build/receipt.json"),
+                "image_id":build["image_id"],"artifacts":inventory(probes)}
+        _time_valid(result["started"],result["ended"],TARGET_RUN_LIMIT)
+        write(folder/"RESULT.json",result)
+        write(folder/"frozen-receipt.json",{"execution_origin":current(),"run_id":run_id,
+              "task_identity":seal["task_identity"],"result_sha256":sha(folder/"RESULT.json")})
+    return {**result,"status":"passed","receipt_sha256":sha(folder/"RESULT.json")}
+
+
+def require_target(run,runtime,task,seal,run_id):
+    if canary_allowed(run,seal):
+        return
+    from .images import docker_ready, verified_build
+    from .judge.public_boundary import verify_helper
+
+    folder=run/"target-preflight"
+    if not (folder/"RESULT.json").is_file():
+        raise Blocked("This frozen task needs its own target-preflight")
+    row=read(folder/"RESULT.json")
+    archive_row=verify_archived_target(run,task,seal,run_id)
+    if archive_row!=row:
+        raise Invalid("Actual target preflight differs from independently packaged evidence")
+    require_origin(CONTROLLER,row)
+    require_clean((run,runtime/"cleanup-index"))
+    _time_valid(row["started"],row["ended"],TARGET_AGE)
+    engine=docker_ready()
+    if (row["kind"]!="real_target_admission_v1" or row["run_id"]!=run_id
+            or row["task_identity"]!=seal["task_identity"] or row["runtime"]!=closure(runtime,engine)
+            or row["build_sha256"]!=sha(run/"build/receipt.json")):
+        raise Blocked("Target preflight is not valid for this run and audited runtime")
+    bootstrap_ref=row["bootstrap"]
+    if verify_bootstrap(Path(bootstrap_ref["root"]),bootstrap_ref["sha256"],runtime,from_seal(seal),
+                        engine=engine)["run_id"]!=bootstrap_ref["run_id"]:
+        raise Invalid("Bootstrap preflight owner identity changed")
+    build=verified_build(task,seal,run/"build")
+    if row["image_id"]!=build["image_id"]:
+        raise Invalid("Target preflight image changed")
+    if from_seal(seal).name==OFFICIAL and verify_helper(run/"public-helper.json",seal,run_id,engine,live=True)["image"]["id"]!=row["helper_image"]:
+        raise Invalid("Target preflight helper changed")
+    verify(folder/"probes",row["artifacts"])
+    verify_target_probes(folder/"probes/boundary",folder/"probes/modes",seal,build,run_id,row["helper_image"])
+    return row
+
+
+def verify_archived_target(run,task,seal,run_id):
+    from .acceptance import verify_baselines_receipt
+    from .images import verified_build
+    from .judge.public_boundary import verify_helper
+    from .workflow import check_seal
+
+    folder=run/"target-preflight"
+    path=folder/"RESULT.json"
+    row=read(path)
+    anchor=read(folder/"frozen-receipt.json")
+    require_origin(CONTROLLER,row,anchor)
+    if (anchor!={"execution_origin":CONTROLLER,"run_id":run_id,"task_identity":seal["task_identity"],
+                "result_sha256":sha(path)} or row["kind"]!="real_target_admission_v1"
+            or elapsed(row["started"],row["ended"])>=TARGET_RUN_LIMIT or row["run_id"]!=run_id
+            or row["task_identity"]!=seal["task_identity"] or row["build_sha256"]!=sha(run/"build/receipt.json")):
+        raise Invalid("Archived target preflight differs from the controller freeze")
+    verify(folder/"probes",row["artifacts"])
+    profile=from_seal(seal)
+    original=folder/"bootstrap-basis"
+    basis=row["bootstrap"]
+    bootstrap_row=_fixed_record(original,"bootstrap-preflight.json",basis["sha256"])
+    require_origin(CONTROLLER,bootstrap_row)
+    if (bootstrap_row["run_id"]!=basis["run_id"] or bootstrap_row["runtime"]!=row["runtime"]
+            or bootstrap_row["profile"]!=profile.receipt() or bootstrap_row["backend"]!=backend_contract(profile)
+            or bootstrap_row["kind"]!="real_no_science_bootstrap_v1"
+            or elapsed(bootstrap_row["ended"],row["started"])>=BOOTSTRAP_AGE):
+        raise Invalid("Target used an expired or mismatched independently fixed bootstrap")
+    base=original/"evidence"
+    verify(base,bootstrap_row["artifacts"])
+    legacy_task,canary=check_seal(base/"canary")
+    if (canary["task_identity"]!=bootstrap_row["task_identity"] or canary.get("example")!={"kind":_CANARY_MARKER}
+            or canary["source"]!=seal["source"] or row["runtime"]["project_source"]!=seal["source"]):
+        raise Invalid("Bootstrap proof is not the fixed canary from this source")
+    engine=row["runtime"]["engine"]
+    canary_build=verified_build(legacy_task,canary,base/"build")
+    build=verified_build(task,seal,run/"build")
+    if build["docker_engine_id"]!=engine or canary_build["docker_engine_id"]!=engine or build["image_id"]!=row["image_id"]:
+        raise Invalid("Bootstrap and target used different Engines or image identity")
+    if profile.name==OFFICIAL:
+        helper=verify_helper(run/"public-helper.json",seal,run_id,engine)["image"]["id"]
+        canary_helper=verify_helper(base/"canary/public-helper.json",canary,basis["run_id"],engine)["image"]["id"]
+        if helper!=row["helper_image"] or canary_helper!=bootstrap_row["helper_image"]:
+            raise Invalid("Archived preflight helper changed")
+    verify_baselines_receipt(base/"native",canary,basis["run_id"],bootstrap_row["baseline_sha256"],
+                             engine_id=engine,task=legacy_task)
+    verify_target_probes(base/"boundary",base/"modes",canary,canary_build,basis["run_id"],bootstrap_row["helper_image"])
+    verify_target_probes(folder/"probes/boundary",folder/"probes/modes",seal,build,run_id,row["helper_image"])
+    require_clean((run,))
+    return row
+
+
+def verify_loaded_materials(native):
+    from .native_loader import DarwinImages
+    cache=DarwinImages().cache
+    for agent in ("oracle","nop"):
+        raw=native/(agent+"-runtime")
+        trace=read(raw/"native-loader.json")
+        python=read(raw/"runtime-loaded.json")
+        if trace["cache_uuid"]!=cache or python["native_cache_uuid"]!=cache:
+            raise Blocked("Darwin shared-cache identity changed since bootstrap")
+        rows=[*python["native_images"],*(item for process in trace["pid_images"].values() for item in process.values())]
+        for row in rows:
+            if row["kind"]=="file":
+                path=Path(row["path"]).resolve(strict=True)
+                if str(path)!=row["resolved"] or sha(path)!=row["sha256"]:
+                    raise Blocked("A previously used native loader dependency changed")
+            elif row["kind"]!="darwin_shared_cache" or row["cache_uuid"]!=cache:
+                raise Invalid("Unknown native library provenance")

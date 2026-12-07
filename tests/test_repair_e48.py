@@ -305,7 +305,14 @@ def synthetic_compose(stage, project, role, attempt, *, sidecar=False):
     definition = attempt["native_contract"]["definitions"][role]
     ref = "hb__" + definition["environment_id"]
     sandbox = attempt["native_contract"]["task_path"] + "/" + definition["directory"]
-    dynamic = '{"services":{"main":{"cpus":2}}}\n'
+    cpu=2 if role=="verifier" else 4
+    network=("service:"+SIDECAR if sidecar else "none") if role=="verifier" else None
+    definition_fields={"image":ref,"cpus":cpu,"mem_limit":("2048m" if role=="verifier" else "8192m")}
+    if network:
+        definition_fields["network_mode"]=network
+    if sidecar:
+        definition_fields["depends_on"]={SIDECAR:{"condition":"service_healthy"}}
+    dynamic=json.dumps({"services":{"main":definition_fields}})
     base_yaml = ('services:\n  main:\n    build:\n      context: ${CONTEXT_DIR}\n'
                  '    pull_policy: build\n    command: [ "sh", "-c", "sleep infinity" ]\n')
     sidecar_yaml = ('services:\n  harbor-docker-egress-control-sidecar:\n    image: ${EGRESS_CONTROL_SIDECAR_IMAGE_NAME}\n'
@@ -338,17 +345,18 @@ def synthetic_compose(stage, project, role, attempt, *, sidecar=False):
             archived = f"input-{i:02d}." + ("json" if kind=="generated" else "yaml")
             (root/archived).write_text(text)
             files.append({"file":path,"kind":kind,"artifact":archived,"sha256":sha(root/archived)})
-        services = {"main":{"image":ref,"pull_policy":"build","build":{"context":sandbox}}}
+        env={"CONTEXT_DIR":sandbox}
         if sidecar:
-            services[SIDECAR] = {"image":sidecar_ref}
-        write(root/"resolved.json",{"name":project,"services":services})
+            env["EGRESS_CONTROL_SIDECAR_IMAGE_NAME"]=sidecar_ref
+        from portable.compose_contract import effective
+        write(root/"resolved.json",effective(root,files,env,project,sandbox))
         argv = ["compose","--project-name",project,"--project-directory",sandbox]
         for path in filenames:
             argv.extend(["-f",path])
         argv.extend([op] if op=="build" else ["up","--detach","--wait"])
         write(root/"before.json",{"argv":argv,"cwd":sandbox,"files":files,"resolved_sha256":sha(root/"resolved.json"),
                                  "engine":attempt["docker_engine_id"],"context":definition["entries"],
-                                 "operation":op,"execution_origin":OFFLINE})
+                                 "operation":op,"execution_origin":OFFLINE,"interpolation":env,"renderer":{"kind":"offline_compose_standin"}})
         (root/"image-config.json").write_bytes(raw)
         holder = None
         if sidecar:
@@ -634,6 +642,7 @@ class IndependentReviewerTests(unittest.TestCase):
             (run/"plan").mkdir()
             (run/"plan"/"frozen.md").write_text("Only a synthetic role protocol test.")
             citations=["controls.json","plan/frozen.md"]
+            write(run/"role-controls/artifacts/controls.json",{"status":"passed","scope":"offline reviewer fixture"})
             context={"role":"Reviewer","phase":"scientific-admission","revision":1,
                      "subject":readiness.subject(seal,state["id"]),"judge_receipt_sha256":"a"*64,"score_receipt_sha256":"b"*64,
                      "control_packet":{key:{"receipt":citations[0],"attachments":citations[1:]}

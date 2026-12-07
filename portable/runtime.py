@@ -132,10 +132,17 @@ def bootstrap(profile, root):
     if profile == "macos-arm64":
         requirements.append(ROOT / "locks/harbor-macos-arm64.txt")
     interpreter = component_python(root)
-    subprocess.run([str(interpreter), "-m", "pip", "--isolated", "install", "--index-url",
-                    "https://pypi.org/simple/", "--cache-dir", str(root / "pip-cache"), "--require-hashes",
-                    "--only-binary=:all:", *[arg for lock in requirements for arg in ("-r", str(lock))]], check=True)
-    subprocess.run([str(interpreter), "-m", "pip", "--isolated", "check"], check=True)
+    lock_args=[arg for lock in requirements for arg in ("-r",str(lock))]
+    wheelhouse=root/"wheels"
+    if wheelhouse.exists():
+        shutil.rmtree(wheelhouse)
+    wheelhouse.mkdir()
+    subprocess.run([str(interpreter),"-B","-m","pip","--isolated","download","--index-url",
+                    "https://pypi.org/simple/","--dest",str(wheelhouse),"--require-hashes","--only-binary=:all:",
+                    *lock_args],check=True)
+    subprocess.run([str(interpreter),"-B","-m","pip","--isolated","install","--no-index","--find-links",
+                    str(wheelhouse),"--require-hashes","--only-binary=:all:",*lock_args],check=True)
+    subprocess.run([str(interpreter),"-B","-m","pip","--isolated","check"],check=True)
     result = {"status": "passed", "profile": profile, "python": observed,
               "lock_sha256": {p.name: sha(p) for p in requirements},
               "upstream_sha256": sha(ROOT / "locks/upstream.json")}
@@ -144,6 +151,8 @@ def bootstrap(profile, root):
         if "0.28.0" not in harbor:
             raise Invalid("installed Harbor is not the locked release")
         result.update(codex=version, harbor=harbor, codex_sha256=sha(binary))
+    from .runtime_binding import freeze
+    result["installed_files_sha256"]=freeze(root,requirements)
     write(root / "bootstrap.json", result)
     return result
 

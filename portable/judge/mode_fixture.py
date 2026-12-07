@@ -152,8 +152,42 @@ def root_stage(task, destination, build):
                 view = root / (view_name + "-" + role)
                 manifest = make_view(source, view, role)
                 inspect_view(view, destination / view.name, build, manifest)
+        from portable.evidence_origin import current
         result = {"status": "passed", "task_identity": seal["task_identity"], "source": seal["source"],
+                  "image_id":build["image_id"], "execution_origin":current(),
                   "export_manifest_sha256": exported["manifest_sha256"], "archive_manifest_sha256": digest,
                   "actual_science_entry_execution": "separate native Harbor Oracle/verifier observations required"}
         write(destination / "RESULT.json", result)
         return result
+
+
+def verify_modes(root,seal,build):
+    from portable.evidence_origin import require_origin
+
+    report=read(root/"RESULT.json")
+    require_origin(build["execution_origin"],report)
+    if (report["status"]!="passed" or report["task_identity"]!=seal["task_identity"]
+            or report["source"]!=seal["source"] or report["image_id"]!=build["image_id"]):
+        raise Invalid("Nonroot mode preflight used a different frozen target or image")
+    for source in ("frozen","export","archive"):
+        for role in ("learner","reference","verifier"):
+            view=root/f"{source}-{role}"
+            receipt=read(view/"RESULT.json")
+            cleanup=read(view/"cleanup.json")
+            if (receipt["image_id"]!=build["image_id"] or cleanup["residual_ids"]!=[]
+                    or {row["umask"] for row in receipt["results"]}!={"0o22","0o27","0o77"}
+                    or len(receipt["results"])!=3):
+                raise Invalid("Missing actual three-umask result or precise cleanup")
+            paths={"learner":"environment/public","reference":"solution","verifier":"tests"}
+            from portable.integrity import subtree
+            count=len(subtree(seal["task"],paths[role]))+1
+            if role=="reference":
+                count+=len(subtree(seal["task"],"environment/public"))+2
+            else:
+                count+=1  # Intermediate directory.
+            if any((row["stage_uid"],row["reader_uid"],row["reader_gid"],row["files_checked"])!=(0,1000,1000,count)
+                    or sorted(x["mode"] for x in row["negative_controls"])!=
+                        (["0o640","0o750"] if role=="learner" else ["0o640","0o750","0o750"])
+                    or any(type(x["exit"])!=int or x["exit"]==0 for x in row["negative_controls"])
+                    for row in receipt["results"]):
+                raise Invalid("Mode result did not exercise the declared nonroot reads, traversal and entrypoints")

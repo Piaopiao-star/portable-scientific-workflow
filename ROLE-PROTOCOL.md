@@ -28,3 +28,9 @@ Lead、Builder、Reviewer 与 run 控制器共享可信交接边界。Reviewer �
 Reviewer 输出 `review.md` 和 `analysis.json`。后者绑定候选输入的 `context_sha256`、`outcome=approve|reject|rework`、实际 `calibration.judge` 与 `calibration.score` 摘要，以及三类 `controls` 的 `method`、相对输入 `evidence` 和 `conclusion=supported|failed|inconclusive`。批准若遗漏原始附件或有失败/未定控制，生产消费者拒绝。工作流核对独立 turn、输出、原件和技术证据后，才能分别确认科学有效性和已观察校准。已知 HumanPilot 风险在审读之前阻断。
 
 `engineering-import-prepared` 是复现工程验收的来源种类。该命令以受信外部双摘要复核第二次 prepare，保留封存任务身份但新建工程 UUID。导入不产生角色记录、Judge 权限、科学评分或准入决议。工程轨迹的 `role_backed=false` 与动态证据来源 `live_controller` / `offline_synthetic` 是独立字段，实际无模型容器探针和离线 I/O 替身可得的技术结论不同。
+
+## 冻结前公开风险与 Builder 阶段
+
+Lead 可从 `examples/public-risk.template.json` 开始，填写目标类型、计分对象、`sources.json` 实际 SHA256、原站可见字段、公开答案恢复方法和绑定证据。盲预测、公开可复核重分析、其他明确目标、未定目标分别处理。没有可确定的实例摘要时保留空值与 pending。无预审证据的 `freeze-plan` 只产生 `plan_technical_draft`。前置 `workflow risk-review-export/import --scope plan` 使用全新独立 Reviewer 上下文，校实际来源、计划和网络 profile。如果 seed/public/scorer 实例到输入冻结时才确定，走 `--scope target` 重审该实例。旧 offline 决策不得沿用到新 public run。
+
+官方 Builder 初次交接的 `scientific-controls.json` 写 `status=pending`，用于可信输入/实现交接。冻结、实际 build 和目标 preflight 完成后，用 `workflow controls-export` 取得同实例控制请求。在合适的独立 Builder turn 各执行一次错误与合法等价对照，写 `controls.json` 和原始附件，并执行 `workflow role-attest`。按真实 `controls-import --artifacts … --rollout … --turn-id …` 导入。正式 Judge 需要独立 risk 准入和同实例有效控制证据，不先要求 Judge 自己的校准成绩。

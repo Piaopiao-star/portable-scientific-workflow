@@ -13,7 +13,8 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-from .evidence_origin import evidence_origin, require_origin
+from .compose_contract import INTERPOLATION, compare_container, compare_rendered, effective
+from .evidence_origin import CONTROLLER, evidence_origin, require_origin
 from .integrity import Invalid, identity, inventory, parse, read, real_directory, regular, sha, subtree, verify, write
 
 STATIC = {
@@ -214,11 +215,16 @@ def shim():
         archived = root / name
         archived.write_bytes(data)
         observed.append({"file": filename, "artifact": name, "kind": kind, "sha256": sha(archived)})
+    from .runtime_binding import compose_identity
+
+    environment = {key: os.environ[key] for key in INTERPOLATION if key in os.environ}
+    renderer = compose_identity(docker, os.environ)
     raw = subprocess.check_output([docker, *prefix, "config", "--format", "json"], timeout=30)
     if len(raw) > ENTRY_CAP:
         raise Invalid("Native Compose rendering exceeds observation limit")
     document = parse(raw)
     safe_environment(document)
+    compare_rendered(document, effective(root, observed, environment, project, directory), project)
     (root / "resolved.json").write_bytes(raw)
     build = document["services"]["main"]["build"]
     # This is the actual subprocess argument and actual interpolation; approval is rechecked independently.
@@ -228,7 +234,10 @@ def shim():
     write(root / "before.json", {"argv": argv, "cwd": str(Path.cwd()), "engine": subprocess.check_output(
         [docker, "info", "--format", "{{.ID}}"], text=True, timeout=15).strip(), "files": observed,
         "resolved_sha256": sha(root / "resolved.json"), "context": inventory(actual_context),
+        "interpolation": environment, "renderer": renderer,
         "execution_origin": origin, "operation": operation})
+    if any(sha(Path(row["file"])) != row["sha256"] for row in observed) or compose_identity(docker, os.environ) != renderer:
+        raise Invalid("Native Compose source or renderer changed after capture")
     status = subprocess.run([docker, *argv], check=False).returncode
     image = sidecar = None
     if status == 0:
@@ -298,6 +307,12 @@ def verify_native_build(root, row, attempt, role, *, original_tmp):
         if (not generated or "docker-compose-build.yaml" not in recognized
                 or (SIDECAR in rendered["services"]) != ("docker-compose-egress-control.yaml" in recognized)):
             raise Invalid("Missing generated Compose overlays or locked base")
+        model = effective(work, sources, original.get("interpolation", {}), project, directory)
+        compare_rendered(rendered, model, project)
+        renderer = original.get("renderer")
+        if not isinstance(renderer, dict) or not renderer or (
+                attempt["execution_origin"] == CONTROLLER and renderer != attempt.get("runtime_closure", {}).get("compose")):
+            raise Invalid("Native Compose renderer is not bound to the execution runtime")
         content = completed["image"]
         image_file = work / "image-config.json"
         if sha(image_file) != content["config_sha256"] or content["ref"] != tag:
@@ -311,6 +326,8 @@ def verify_native_build(root, row, attempt, role, *, original_tmp):
             or container["id"] != running["id"] or container["lookup_id"] != running["id"]
             or container["layers"] != running["diff_ids"] or row["compose_files"] != filenames):
         raise Invalid("Observed container does not use the actual native Compose image and definition")
+    compare_container(row, compare_rendered(rendered, model, project)["services"]["main"],
+                      read(captures / "up/image-config.json"), require_full=attempt["execution_origin"] == CONTROLLER)
     return rendered
 
 
@@ -330,3 +347,6 @@ def verify_sidecar_image(root, row, attempt):
             or sidecar["diff_ids"] != image["layers"] or sidecar["config_sha256"] != sha(config)):
         raise Invalid("Native sidecar did not use the captured derived image and fixed base identity")
     checked_blob(config.read_bytes(), sidecar["id"], sidecar["diff_ids"], base["layers"])
+    before = read(path / "before.json")
+    services = effective(path, before["files"], before["interpolation"], row["project"], before["cwd"])["services"]
+    compare_container(row, services[SIDECAR], read(config), require_full=attempt["execution_origin"] == CONTROLLER)

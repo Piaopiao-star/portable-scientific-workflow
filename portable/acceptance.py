@@ -17,8 +17,9 @@ from .readiness import VerifiedEvidence, subject
 from .profiles import from_seal
 from .native_build import install_shim, role_contracts
 from .images import ROOT, docker_ready, local_docker_env
-from .integrity import HASH, OUTPUT_CAP, Invalid, identity, inventory, read, real_directory, sha, subtree, verify, write
+from .integrity import HASH, OUTPUT_CAP, Blocked, Invalid, identity, inventory, read, real_directory, sha, subtree, verify, write
 from .workflow import check_seal
+from .stage_ledger import clock, elapsed, phase as ledger_phase, require_clean, run_owned
 
 INGEST_SELECTOR = "portable.harbor_ingest:SubmissionIngest"
 TRIAL_AGENTS = {"oracle": "oracle", "nop": "nop", INGEST_SELECTOR: "submission-ingest"}
@@ -190,7 +191,7 @@ def native_job_config(config, *, job_name, agent, task_path, kwargs):
     env, verifier = config.get("environment"), config.get("verifier")
     required_agent = ("import_path", "override_timeout_sec", "override_setup_timeout_sec",
                       "max_timeout_sec", "n_concurrent", "load_trajectory")
-    required_env = ("override_cpus", "override_memory_mb", "override_gpus", "override_tpu",
+    required_env = ("import_path", "override_cpus", "override_memory_mb", "override_gpus", "override_tpu",
                     "override_storage_mb", "mounts")
     time_overrides = ("agent_timeout_multiplier", "verifier_timeout_multiplier",
                       "agent_setup_timeout_multiplier", "environment_build_timeout_multiplier")
@@ -255,6 +256,8 @@ def trial_result(job, expected=None, *, agent, task, task_source, submission=Non
     environment = official_object(config.get("environment"), "environment config")
     task_id = official_object(trial.get("task_id"), "task ID")
     task_path = str(task.resolve())
+    if trial["config"]["environment"].get("import_path") is not None:
+        raise Invalid("Harbor trial must select the locked native Docker environment")
     native_local_task(task_config, task_path)
     checksum = task_source["checksum"]
     kwargs = {} if submission is None else {"submission_dir": str(submission)}
@@ -279,12 +282,14 @@ def trial_command(task, jobs, agent, name, extra=()):
             "--jobs-dir", str(jobs), "--job-name", name, "--max-retries", "0", "--force-build"]
 
 
-def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_subject):
+def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_subject, runtime=None):
     args = trial_command(task, destination / "jobs", agent, name, extra)
     observation = destination / (name + "-runtime")
     tmp = observation / "tmp"
     tmp.mkdir(mode=0o700, parents=True)
     env = install_shim(observation, harbor_env(tmp), attempt_subject)
+    if attempt_subject["execution_origin"]!="offline_synthetic":
+        env.update(DYLD_PRINT_LIBRARIES="1",DYLD_PRINT_TO_FILE=str(observation/"native-loader.log"))
     resolved = subprocess.check_output([sys.executable, "-I", "-c",
                                        "import tempfile; print(tempfile.gettempdir())"],
                                       text=True, env=env).strip()
@@ -297,25 +302,62 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
 
     started = datetime.now(timezone.utc).isoformat()
     failure, exit_code = None, None
+    owned = observation / (name + "-owned.json")
+    started_clock = clock()
+    registry=None
+    if runtime is not None:
+        from uuid import uuid4
+        registry=runtime/"cleanup-index"/f"{uuid4().hex}.json"
+        write(registry,{"confirmed":False,"owner":attempt_subject["run_id"],"stage":name,"started":started_clock})
     try:
         with observe(destination / "jobs" / name, observation, env, subject=attempt_subject, task=task):
-            command(executable, args, destination / (name + ".log"), env=env,
-                    timeout=attempt_subject["profile"]["definition"]["seconds"] + 3600)
+            profile_seconds = attempt_subject["profile"]["definition"]["seconds"]
+            bound=240 if attempt_subject.get("technical_canary") else profile_seconds+3600
+            from .runtime_binding import harbor_launch
+            run_owned(harbor_launch(executable,args,observation/"runtime-loaded.json"),
+                      cwd=ROOT, env=env, timeout=bound,
+                      output=destination / (name + ".log"), receipt=owned)
             exit_code = 0
-    except (Invalid, OSError, subprocess.SubprocessError) as error:
+    except (Invalid, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         failure = str(error)
         if isinstance(error, subprocess.CalledProcessError):
             exit_code = error.returncode
+    native_receipt=observation/"native-loader.json"
+    if attempt_subject["execution_origin"]!="offline_synthetic" and (observation/"runtime-loaded.json").is_file():
+        try:
+            from .native_loader import DarwinImages,trace_receipt
+            from .runtime_binding import executable
+            recorded=attempt_subject["runtime_closure"]
+            paths=[Path(recorded["compose"][key]["path"]) for key in ("docker","plugin")]
+            directories=tuple({path.parent for path in paths}|{Path(recorded["runtime_root"])})
+            trace=observation/"native-loader.log"
+            data=trace_receipt(trace.read_text(),directories,DarwinImages(),expected_programs=[
+                *paths,Path(recorded["python"]["path"])])
+            write(native_receipt,{**data,"trace_sha256":sha(trace)})
+        except (OSError,ValueError,AttributeError) as error:
+            failure=f"{type(error).__name__}: {error}"
     write(command_result, {"subject": attempt_subject, "exit": exit_code, "error": failure,
                            "started_utc": started, "finished_utc": datetime.now(timezone.utc).isoformat(),
+                           "started_clock":started_clock,"finished_clock":clock(),
+                           "owned_sha256":sha(owned) if owned.is_file() else None,
+                           "native_cleanup_sha256":sha(observation/"native-cleanup.json") if (observation/"native-cleanup.json").is_file() else None,
+                           "native_loader_sha256":sha(native_receipt) if native_receipt.is_file() else None,
+                           "runtime_loaded_sha256":sha(observation/"runtime-loaded.json") if (observation/"runtime-loaded.json").is_file() else None,
+                           "supervisor":{"setup_and_cleanup_allowance":3600,"learner_extension_seconds":0},
                            "harbor_runtime_files": HARBOR_RUNTIME_FILES, "command_sha256": sha(destination / (name + "-command.json")),
                            "execution_origin": attempt_subject["execution_origin"]})
     report = observation / "observer.json"
+    if registry is not None:
+        native=observation/"native-cleanup.json"
+        confirmed=(owned.is_file() and read(owned)["cleanup"]["confirmed"] and native.is_file()
+                   and read(native)["confirmed"])
+        write(registry,{"confirmed":confirmed,"owner":attempt_subject["run_id"],"stage":name,
+                        "started":started_clock,"ended":clock(),"native_sha256":sha(native) if native.is_file() else None})
     return {"observer_sha256": sha(report) if report.is_file() else None,
             "command_result_sha256": sha(command_result)}
 
 
-def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id, origin=None, task=None, original_task=None):
+def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id, origin=None, task=None, original_task=None, runtime_closure=None):
     native = None
     if task is not None and {"environment", "environment/Dockerfile"} <= seal["task"].keys():
         def file_map(root, destination):
@@ -339,7 +381,9 @@ def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=Non
             native["output_content"] = {f"/submission/output/{item['path']}": item["sha256"] for item in bytes_only(output_files)}
     return {**subject(seal, run_id), "agent_selector": agent, "phase": phase,
             "output_identity": output, "docker_engine_id": engine_id, "native_contract": native,
-            "execution_origin": current() if origin is None else origin}
+            "execution_origin": current() if origin is None else origin,
+            **({"technical_canary":True} if (seal.get("example") or {}).get("kind")=="portable-engineering-canary-v1" else {}),
+            **({"runtime_closure":runtime_closure} if runtime_closure else {})}
 
 
 def check_trial_engineering(destination, name, observed, attempt, trial, profile):
@@ -353,6 +397,36 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
                 or command_result["command_sha256"] != sha(destination / (name + "-command.json"))
                 or not observed["observer_sha256"]):
             raise Invalid("missing successful same-attempt Harbor command or observer")
+        if attempt["execution_origin"] != "offline_synthetic":
+            owned = destination / (name + "-runtime") / (name + "-owned.json")
+            receipt = read(owned)
+            cleanup = read(owned.parent / "native-cleanup.json")
+            if (sha(owned) != command_result["owned_sha256"] or receipt["exit"] != 0 or receipt["error_type"]
+                    or receipt["pid"] != receipt["pgid"] or not receipt["cleanup"]["confirmed"]
+                    or receipt["cleanup"]["initial_members"] or not cleanup["confirmed"]
+                    or sha(owned.parent/"native-cleanup.json")!=command_result["native_cleanup_sha256"]):
+                raise Invalid("Unconfirmed native launcher lifecycle or exact Engine cleanup")
+            elapsed(command_result["started_clock"],command_result["finished_clock"])
+            elapsed(receipt["started"],receipt["ended"])
+            loaded_path=owned.parent/"runtime-loaded.json"
+            if sha(loaded_path)!=command_result["runtime_loaded_sha256"]:
+                raise Invalid("Actual Harbor module and subprocess record changed")
+            loaded=read(loaded_path)
+            native_path=owned.parent/"native-loader.json"
+            if sha(native_path)!=command_result["native_loader_sha256"]:
+                raise Invalid("Actual Darwin native loader proof changed")
+            native=read(native_path)
+            if (native["trace_sha256"]!=sha(owned.parent/"native-loader.log")
+                    or native["cache_uuid"]!=loaded["native_cache_uuid"] or not loaded["native_images"]):
+                raise Invalid("Python and child native loader observations disagree")
+            expected=attempt["runtime_closure"]
+            if (loaded["python"]!=expected["python"] or loaded["harbor"]!=expected["harbor"] or
+                    not {"harbor","harbor.trial.trial"} <= loaded["modules"].keys() or not loaded["children"]):
+                raise Invalid("Missing actual installed Harbor execution closure")
+            agent=attempt["agent_selector"]
+            module={"oracle":"harbor.agents.oracle","nop":"harbor.agents.nop",INGEST_SELECTOR:"portable.harbor_ingest"}[agent]
+            if loaded["modules"].get(module,{}).get("sha256")!=expected["modules"][module]["sha256"]:
+                raise Invalid("Actual dynamically loaded Harbor agent is not the approved module")
         command_info = read(destination / (name + "-command.json"))
         config = read(destination / "jobs" / name / "config.json")
         jobs, task_path = config["jobs_dir"], config["tasks"][0]["path"]
@@ -406,11 +480,17 @@ def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=N
                           task_path=raw["task_id"]["path"], kwargs={})
         native_job_result(read(job / "result.json"), raw)
         summary = native_summary(raw, agent)
+        if raw["config"]["environment"].get("import_path") is not None:
+            raise Invalid("Archived native result specified an unapproved Environment selector")
         if (raw.get("trial_name") != row["trial"] or raw.get("id") != row["trial_id"]
                 or raw.get("task_checksum") != row["task_checksum"] or raw.get("task_name") != row["task_name"]
                 or summary["reward"] != reward or any(row[key] != value for key, value in summary.items())):
             raise Invalid("Harbor acceptance summary does not agree with its raw trial")
-        attempt = attempt_subject(seal, run_id, agent, "baselines/" + agent, engine_id=result["docker_engine_id"], origin=scope, task=task, original_task=raw["task_id"]["path"])
+        dependency=destination/"runtime-closure.json"
+        if scope!="offline_synthetic" and (not dependency.is_file() or sha(dependency)!=result.get("runtime_closure_sha256")):
+            raise Invalid("Missing native runtime actual dependency binding")
+        attempt = attempt_subject(seal, run_id, agent, "baselines/" + agent, engine_id=result["docker_engine_id"], origin=scope, task=task,
+                                  original_task=raw["task_id"]["path"],runtime_closure=read(dependency) if dependency.is_file() else None)
         engineering = check_trial_engineering(destination, agent, row["engine_observation"], attempt,
                                               row["trial"], from_seal(seal))
         if engineering["status"] != "passed" or engineering != row["engineering"]:
@@ -428,14 +508,37 @@ def require_engine(expected):
 
 
 def baselines(run, runtime, destination, *, engine_id, run_id=None):
+    destination.mkdir(mode=0o700)
+    report = {"producer":"harbor_engineering_acceptance_v2","status":"failed","trials":{},
+              "execution_origin":current(),"remaining_phases":{"oracle":"not_run","nop":"not_run","frozen_output_ingest":"not_run"}}
+    try:
+        with ledger_phase(destination / "phase-ledger", "baselines", binding={"run_id":run_id or run.name,"engine":engine_id},
+                          remaining=("oracle","nop","frozen_output_ingest")) as ledger:
+            result = baseline_trials(run, runtime, destination, engine_id=engine_id, run_id=run_id, progress=report)
+            ledger.update(evidence="complete",cleanup="confirmed",reward=1,reward_valid=True)
+            return result
+    except BaseException as error:
+        target = destination / "receipt.json"
+        if not target.exists():
+            write(target, {**report,"error_type":type(error).__name__,"reason":str(error)[:500]})
+        raise
+
+
+def baseline_trials(run, runtime, destination, *, engine_id, run_id, progress):
     task, seal = check_seal(run)
     require_engine(engine_id)
     executable = harbor_cli(runtime)
     task_source = task_receipt(executable, task)
     profile = from_seal(seal)
     run_id = run_id or run.name
-    destination.mkdir(mode=0o700)
+    from .preflight import dependency_record, require_target
+    runtime_facts = None
+    if current()!="offline_synthetic":
+        require_target(run,runtime,task,seal,run_id)
+        runtime_facts=dependency_record(destination,runtime,engine_id)
+    progress.update(subject=subject(seal, run_id),task_identity=seal["task_identity"])
     with verifier_serial(runtime):
+        require_clean((run, runtime / "cleanup-index"))
         tmp = destination / "lint-tmp"
         tmp.mkdir(mode=0o700)
         command(executable, ["lint", "--extend-select", "ALL", "--json", str(task)], destination / "lint.json",
@@ -444,27 +547,36 @@ def baselines(run, runtime, destination, *, engine_id, run_id=None):
             raise Invalid("Harbor ALL lint reported findings")
         results = {}
         for name, expected in (("oracle", 1), ("nop", 0)):
-            attempt = attempt_subject(seal, run_id, name, "baselines/" + name, engine_id=engine_id, task=task)
-            observations = run_trial(executable, task, destination, name, name, attempt_subject=attempt)
-            results[name] = trial_result(destination / "jobs" / name, expected, agent=name,
-                                         task=task, task_source=task_source)
-            results[name]["engine_observation"] = observations
-            gate = check_trial_engineering(destination, name, observations, attempt, results[name]["trial"], profile)
-            results[name]["engineering"] = gate
-            if gate["status"] != "passed":
-                write(destination / "receipt.json", {"status": gate["status"], "trials": results,
-                      "remaining_phases": {"nop": "not_run", "frozen_output_ingest": "not_run"} if name == "oracle"
-                      else {"frozen_output_ingest": "not_run"},
-                      "producer": "harbor_engineering_acceptance_v2", "subject": subject(seal, run_id),
-                      "execution_origin": current()})
-                raise Invalid(f"Harbor {name} engineering {gate['status']}: {gate['reason']}")
+            attempt = attempt_subject(seal, run_id, name, "baselines/" + name, engine_id=engine_id, task=task, runtime_closure=runtime_facts)
+            progress["remaining_phases"][name] = "started"
+            if runtime_facts and dependency_record(destination,runtime,engine_id)!=runtime_facts:
+                raise Blocked("Same-runtime Harbor dependency changed between Oracle and Nop")
+            with ledger_phase(destination / "phase-ledger", name, binding=attempt,
+                              remaining=tuple(k for k,v in progress["remaining_phases"].items() if v=="not_run")) as ledger:
+                observations = run_trial(executable, task, destination, name, name, attempt_subject=attempt, runtime=runtime)
+                outcome = read(destination / (name + "-command-result.json"))
+                ledger.update(child_exit=outcome["exit"], command_result_sha256=observations["command_result_sha256"])
+                results[name] = trial_result(destination / "jobs" / name, expected, agent=name,
+                                             task=task, task_source=task_source)
+                progress["trials"] = results
+                ledger.update(reward=results[name]["reward"],reward_valid=results[name]["reward_valid"])
+                results[name]["engine_observation"] = observations
+                gate = check_trial_engineering(destination, name, observations, attempt, results[name]["trial"], profile)
+                results[name]["engineering"] = gate
+                ledger.update(evidence=gate["status"])
+                if gate["status"] != "passed":
+                    progress["status"]=gate["status"]
+                    raise Invalid(f"Harbor {name} engineering {gate['status']}: {gate['reason']}")
+                ledger.update(cleanup="confirmed")
+                progress["remaining_phases"][name] = "completed"
     check_seal(run)
     oracle = destination / "jobs/oracle" / results["oracle"]["trial"] / "artifacts/output"
     result = {"status": "passed", "execution_origin": current(), "producer": "harbor_engineering_acceptance_v2",
               "subject": subject(seal, run_id), "task_identity": seal["task_identity"], "harbor": "0.28.0",
               "profile": from_seal(seal).receipt(), "source": seal.get("source"),
               "docker_engine_id": engine_id, "lint_sha256": sha(destination / "lint.json"), "trials": results,
-              "oracle_output": inventory(oracle, cap=OUTPUT_CAP)}
+              "oracle_output": inventory(oracle, cap=OUTPUT_CAP),
+              **({"runtime_closure_sha256":sha(destination/"runtime-closure.json")} if runtime_facts else {})}
     write(destination / "receipt.json", result)
     return result
 
@@ -479,18 +591,23 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     require_engine(engine_id)
     executable = harbor_cli(runtime)
     task_source = task_receipt(executable, task)
+    from .preflight import dependency_record, require_target
+    if current()!="offline_synthetic":
+        require_target(run,runtime,task,seal,run_id or run.name)
     entries = inventory(output, cap=OUTPUT_CAP)
     destination.mkdir(mode=0o700)
     stage = destination / "frozen-output"
     shutil.copytree(output, stage)
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
-    attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind,
+    runtime_facts=dependency_record(destination,runtime,engine_id) if current()!="offline_synthetic" else None
+    attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind, runtime_closure=runtime_facts,
                               output=identity(entries), output_files=entries, engine_id=engine_id, task=task)
     with verifier_serial(runtime):
+        require_clean((run,runtime/"cleanup-index"))
         observation = run_trial(executable, task, destination, INGEST_SELECTOR, "submission",
                                 ("--ak", f"submission_dir={stage}"),
-                                attempt_subject=attempt)
+                                attempt_subject=attempt,runtime=runtime)
     result = trial_result(destination / "jobs/submission", expected, agent=INGEST_SELECTOR,
                           task=task, task_source=task_source, submission=stage)
     observed = destination / "jobs/submission" / result["trial"]
