@@ -11,6 +11,11 @@ PROBE = r"""
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
+def learner_identity():
+    os.setgroups([1000])
+    os.setgid(1000)
+    os.setuid(1000)
+
 def enforce(path):
     code = ("from pathlib import Path; import os,sys; root=Path(sys.argv[1]); "
             "assert os.getuid()==os.getgid()==1000; "
@@ -19,8 +24,10 @@ def enforce(path):
             "assert os.access(root/'test.sh',os.R_OK|os.X_OK); "
             "assert all(os.access(p,os.R_OK|os.X_OK if p.is_dir() else os.R_OK) for p in (root/'data').rglob('*')); "
             "assert (root/'data/input/manifest.json').open('rb').read(1); "
+            "from subprocess import run; "
+            "assert all(run([str(root/name)],check=False).returncode==0 for name in ('solve.sh','test.sh')); "
             "print(os.getuid(),os.getgid())")
-    return subprocess.run(["runuser", "-u", "solver", "--", sys.executable, "-I", "-c", code, str(path)],
+    return subprocess.run([sys.executable, "-I", "-c", code, str(path)], preexec_fn=learner_identity,
                           capture_output=True, text=True)
 
 results = []

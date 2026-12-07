@@ -148,7 +148,7 @@ def trial_result(job, expected=None, *, agent, task, task_source, submission=Non
             "trial": result.parent.name, "agent_selector": agent}
 
 
-def run_trial(executable, task, destination, agent, name, extra=()):
+def run_trial(executable, task, destination, agent, name, extra=(), *, public=False):
     args = ["run", "-p", str(task), "-e", "docker", "-a", agent, *extra, "-n", "1", "-k", "1",
             "--jobs-dir", str(destination / "jobs"), "--job-name", name, "--force-build"]
     observation = destination / (name + "-runtime")
@@ -162,7 +162,7 @@ def run_trial(executable, task, destination, agent, name, extra=()):
         raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")
     write(destination / (name + "-command.json"),
           {"argv": [str(executable), *args], "tempfile_gettempdir": resolved})
-    with observe(destination / "jobs" / name, observation, env):
+    with observe(destination / "jobs" / name, observation, env, public=public):
         command(executable, args, destination / (name + ".log"), env=env)
     return {"observer_sha256": sha(observation / "observer.json")}
 
@@ -179,14 +179,19 @@ def baselines(run, runtime, destination, *, engine_id):
     require_engine(engine_id)
     executable = harbor_cli(runtime)
     task_source = task_receipt(executable, task)
+    profile = from_seal(seal)
     destination.mkdir(mode=0o700)
     with verifier_serial(runtime):
-        command(executable, ["lint", "--extend-select", "ALL", "--json", str(task)], destination / "lint.json")
+        tmp = destination / "lint-tmp"
+        tmp.mkdir(mode=0o700)
+        command(executable, ["lint", "--extend-select", "ALL", "--json", str(task)], destination / "lint.json",
+                env=harbor_env(tmp))
         if json.loads((destination / "lint.json").read_text()) != []:
             raise Invalid("Harbor ALL lint reported findings")
         results = {}
         for name, expected in (("oracle", 1), ("nop", 0)):
-            observations = run_trial(executable, task, destination, name, name)
+            observations = run_trial(executable, task, destination, name, name,
+                                     public=profile.harbor_network == "public")
             results[name] = trial_result(destination / "jobs" / name, expected, agent=name,
                                          task=task, task_source=task_source)
             results[name]["engine_observation"] = observations
@@ -218,7 +223,8 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     write(destination / "output-manifest.json", entries)
     with verifier_serial(runtime):
         observation = run_trial(executable, task, destination, INGEST_SELECTOR, "submission",
-                                ("--ak", f"submission_dir={stage}"))
+                                ("--ak", f"submission_dir={stage}"),
+                                public=from_seal(seal).harbor_network == "public")
     result = trial_result(destination / "jobs/submission", expected, agent=INGEST_SELECTOR,
                           task=task, task_source=task_source, submission=stage)
     observed = destination / "jobs/submission" / result["trial"]

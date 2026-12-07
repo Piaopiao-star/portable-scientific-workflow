@@ -12,6 +12,28 @@ from .integrity import sha, write
 PROJECT_KEY = "com.docker.compose.project"
 SERVICE_KEY = "com.docker.compose.service"
 
+KERNEL_PROBE = """
+import json, os
+from pathlib import Path
+import urllib.request
+cg = Path("/sys/fs/cgroup")
+limits = {key: (cg/key).read_text().strip() for key in (
+    "memory.max", "memory.swap.max", "cpu.max", "memory.swap.current") if (cg/key).is_file()}
+public = "not_probed"
+if os.environ.get("PORTABLE_PUBLIC_PROBE") in {"expected_public", "expected_blocked"}:
+    try:
+        url = "https://example.com/"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=2) as reply:
+            public = {"status": reply.status, "url": reply.url}
+            reply.read(1)
+    except OSError as error:
+        public = {"error_type": type(error).__name__}
+print(json.dumps({"uid": os.getuid(), "gid": os.getgid(), "limits": limits,
+                  "kernel_membership": Path("/proc/self/cgroup").read_text().strip(),
+                  "probe_expectation": os.environ.get("PORTABLE_PUBLIC_PROBE"), "public_https": public}))
+"""
+
 
 def project_role(project, trial):
     if not trial.is_dir() or trial.is_symlink():
@@ -23,7 +45,10 @@ def project_role(project, trial):
     if len(verifier) > 63:
         suffix = "__" + hashlib.sha1(verifier.encode()).hexdigest()[:8]
         verifier = verifier[:63 - len(suffix)].rstrip("-._") + suffix
-    names = {base + "__env": "learner", verifier.lower().replace(".", "-"): "verifier"}
+    verifier_project = verifier.lower().replace(".", "-")
+    if not verifier_project[0].isalnum():
+        verifier_project = "0" + verifier_project
+    names = {base + "__env": "learner", verifier_project: "verifier"}
     return names.get(project)
 
 
@@ -51,15 +76,19 @@ def verifier_exec(events):
 
 
 def observations_complete(host_configs):
-    return {row["role"] for row in host_configs.values() if row["service"] == "main"} == {"learner", "verifier"}
+    return {item["role"] for item in host_configs.values()
+            if item["service"] == "main" and item.get("kernel_probe", {}).get("status") == "observed"} == {
+                "learner", "verifier"
+            }
 
 
 @contextmanager
-def observe(job, root, env):
+def observe(job, root, env, *, public):
     argv = ["docker", "events", "--filter", "type=container", "--filter", f"label={PROJECT_KEY}",
             "--since", datetime.now(timezone.utc).isoformat(), "--format", "{{json .}}"]
     stream = root / "docker-events.jsonl"
     inspections = {}
+    probes = []
     observed_tmp = set()
     failure = []
     done = threading.Event()
@@ -76,6 +105,21 @@ def observe(job, root, env):
                 except OSError:
                     pass
                 done.wait(0.05)
+
+        def observe_kernel(container_id, view):
+            is_learner = view["role"] == "learner"
+            selectors = ["--user", "solver"] if is_learner else []
+            network = ("expected_public" if public and is_learner else "expected_blocked"
+                       if not is_learner else "not_probed")
+            command = ["docker", "exec", *selectors, "--env", f"PORTABLE_PUBLIC_PROBE={network}",
+                       container_id, "/usr/local/bin/python3", "-I", "-c", KERNEL_PROBE]
+            try:
+                result = subprocess.run(command, capture_output=True, timeout=6, **args)
+                data = json.loads(result.stdout) if result.returncode == 0 else {}
+                view["kernel_probe"] = {"status": "observed" if data else "unknown",
+                                        "exit": result.returncode, "data": data}
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                view["kernel_probe"] = {"status": "unknown", "reason": type(error).__name__}
 
         def read_events():
             try:
@@ -108,6 +152,11 @@ def observe(job, root, env):
                                 "actual_swap_usage_bytes": "unknown", "swap_zero_verified": host["Memory"] > 0
                                 and host["Memory"] == host["MemorySwap"],
                             }
+                            if service == "main":
+                                poller = threading.Thread(target=observe_kernel,
+                                                          args=(actor["ID"], inspections[actor["ID"]]))
+                                probes.append(poller)
+                                poller.start()
                         break
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 failure.append(type(error).__name__)
@@ -127,16 +176,25 @@ def observe(job, root, env):
                 failure.append(f"docker events exited early ({proc.returncode})")
             proc.wait(timeout=10)
             events.join()
+            for poller in probes:
+                poller.join()
             log.flush()
             with stream.open() as captured:
                 verifier_events = [event for event in map(json.loads, captured)
                                    if "__verifier__" in event["Actor"]["Attributes"][PROJECT_KEY]]
             outcomes = verifier_exec(verifier_events)
+            # Observation is independent of Harbor's official result and never creates a reward.
+            residual = {}
+            for container in inspections:
+                query = subprocess.run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"id={container}"],
+                                       capture_output=True, timeout=8, **args)
+                residual[container] = ("unknown" if query.returncode else container in query.stdout.split())
             write(root / "observer.json", {
                 "argv": argv, "observer_errors": failure, "native_verifier_exec": outcomes,
                 "native_verifier_exit": "observed" if outcomes else "unknown",
                 "evidence_complete": bool(outcomes and observations_complete(inspections) and observed_tmp and not failure),
-                "host_configs": inspections, "events_sha256": sha(stream),
+                "host_configs": inspections, "residual_after_harbor_cleanup": residual,
+                "events_sha256": sha(stream),
                 "stderr_sha256": sha(root / "docker-events.stderr"),
                 "temporary_files_observed": sorted(observed_tmp), "tmpdir": str(harbor_tmp),
                 "tmp_live_observation": "observed" if observed_tmp else "unknown",
