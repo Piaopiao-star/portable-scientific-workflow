@@ -262,10 +262,10 @@ class DockerShell:
         local_canary = nullcontext(None)
         if self.public_boundary is not None:
             from .public_boundary import RESOLVER, host_canary
-            from portable.network_controls import issue_pin, pinned_tls
+            from portable.network_controls import host_pinned_tls, issue_pin
 
             pin = issue_pin()
-            host_positive = pinned_tls(pin)
+            host_positive = host_pinned_tls(pin)
             if not host_positive["connected"] or host_positive.get("status") != 200:
                 from portable.integrity import Blocked
 

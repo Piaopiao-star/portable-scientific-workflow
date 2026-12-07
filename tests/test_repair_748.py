@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -12,11 +13,11 @@ from uuid import uuid4
 
 from portable import acceptance, delivery, live, native_trajectory, official, readiness, workflow
 from portable.harbor_observer import (PROJECT_KEY, SERVICE_KEY, engineering_evidence,
-                                      paths_match, public_observation, verifier_exec)
+                                      observer_policy_digest, paths_match, public_observation, verifier_exec)
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.judge.mode_fixture import PROBE, make_view
 from portable.judge.public_boundary import host_routes, nft_policy, restricted_ranges
-from portable.network_controls import dns_selection, paired_tls, pinned_tls
+from portable.network_controls import METHOD, PROTOCOLS, TARGETS, dns_selection, host_request_batch, pinned_tls, validate_pair_set
 from portable.profiles import OFFICIAL, PROFILES
 from portable.reproduce import OFFICIAL_TASK
 from portable.scientific_policy import assessment
@@ -226,34 +227,74 @@ class NativeInputTests(unittest.TestCase):
                     invoke()
 
 
+def synthetic_pins():
+    choices = []
+    for host in TARGETS:
+        response = {"Status":0,"TC":False,"Question":[{"name":host+".","type":1}],
+                    "Answer":[{"name":host+".","type":5,"data":"example.net.","TTL":50},
+                              {"name":"example.net.","type":1,"data":"198.18.0.218","TTL":60},
+                              {"name":"example.net.","type":1,"data":"104.20.23.154","TTL":300}]}
+        raw = json.dumps(response)
+        choices.append({**dns_selection(response,host), "dns_host":"dns.google","dns_peer":"198.18.0.225",
+            "dns_tls_verified":True,"dns_response":response,"dns_response_raw":raw,
+            "dns_response_sha256":hashlib.sha256(raw.encode()).hexdigest(),"started":1,"received":2,"expires":51,
+            "started_monotonic":10,"received_monotonic":11,"expires_monotonic":60})
+    return choices
+
+
+def synthetic_pairs(context):
+    pins = synthetic_pins()
+    allow, verifier = [], []
+    for pin in pins:
+        for mode, port in PROTOCOLS:
+            common = {"host":pin["host"],"sni":pin["host"] if mode=="HTTPS" else None,
+                      "url":f"{mode.lower()}://{pin['host']}/","ip":pin["ip"],"port":port,"protocol":mode,
+                      "connected":True,"socket_connected":True,"started":3,"ended":4,
+                      "started_monotonic":100,"ended_monotonic":101}
+            allow.append({**common,"peer":pin["ip"],"peer_port":port,"tls_verified":True if mode=="HTTPS" else None,
+                          "status":200,"body_prefix_bytes":64,"body_sha256":"d"*64,
+                          "started_monotonic":13.25,"ended_monotonic":14.75})
+            verifier.append({**common,"socket_connected":False,"connected":False,"error_type":"TimeoutError"})
+    container = {"id":context["container_id"],"pid":43,"started_at":"2026-12-07T10:00:00Z","running":True}
+    return {"method":METHOD,"nonce":context.get("nonce"),"context":context,"pins":pins,"pins_sha256":identity(pins),
+            "container_before":container.copy(),"container_after":container.copy(),
+            "container_before_monotonic":12,"requests_start_monotonic":13,"requests_end_monotonic":15,
+            "container_after_monotonic":16,"container_before_utc":2.5,"container_after_utc":4.5,"allow":allow,"verifier":verifier}
+
+
 class NetworkAndModeTests(unittest.TestCase):
     def test_fixed_transport_pin_window_and_peer_class_are_independent(self):
-        body = {"Status":0,"Question":[{"name":"example.com.","type":1}],
-                "Answer":[{"name":"example.com.","type":5,"data":"example.net.","TTL":50},
-                          {"name":"example.net.","type":1,"data":"198.18.0.218","TTL":60},
-                          {"name":"example.net.","type":1,"data":"104.20.23.154","TTL":300}]}
-        raw = json.dumps(body)
-        pin = {**dns_selection(body), "dns_host":"dns.google","dns_peer":"198.18.0.225","dns_tls_verified":True,
-               "dns_response":body,"dns_response_raw":raw,"dns_response_sha256":hashlib.sha256(raw.encode()).hexdigest(),
-               "started":1,"received":2,"expires":51}
-        good = {"host":pin["host"],"sni":pin["host"],"ip":pin["ip"],"peer":pin["ip"],"port":443,
-                "protocol":"HTTPS","connected":True,"socket_connected":True,"tls_verified":True,"status":200,
-                "body_sha256":"a"*64,"started_monotonic":1,"ended_monotonic":2}
-        positive, after = {**good,"started":3,"ended":4}, {**good,"started":7,"ended":8}
-        blocked = {**good,"connected":False,"socket_connected":False,"started":5,"ended":6,"error_type":"TimeoutError"}
-        probe = {"pin":pin,"pin_sha256":identity(pin),"window_alive_before":True,"window_alive_after":True,
-                 "host_tls_attempts":[positive,after],"verifier_tls":blocked}
-        self.assertEqual(paired_tls(probe),"passed")
-        self.assertEqual(public_observation({"public_https":{**good,"peer":"198.18.0.218"}})["peer_class"],"non_global")
-        for override in ({"host_tls_attempts":[]},{"window_alive_after":False},
-                         {"host_tls_attempts":[{**positive,"connected":False},after]},
-                         {"verifier_tls":{**blocked,"ended":60}},{"verifier_tls":{**blocked,"ip":"8.8.8.8"}}):
-            self.assertEqual(paired_tls({**probe,**override}),"evidence_incomplete")
-        self.assertEqual(paired_tls({**probe,"verifier_tls":{**blocked,"socket_connected":True}}),"policy_failed")
+        context={"container_id":"a"*64}
+        proof = synthetic_pairs(context)
+        self.assertEqual(validate_pair_set(proof,expected_context=context,policy_active=True),"passed")
+        self.assertEqual(public_observation({"public_https":{**proof["allow"][0],"tls_verified":True,
+                                                               "peer":"198.18.0.218"}})["peer_class"],"non_global")
+        for change in ({"allow":[]},{"verifier":proof["verifier"][:3]}, {"verifier":[proof["verifier"][0]]*4},
+                       {"container_after":{**proof["container_after"],"pid":3}},
+                       {"allow":[{**proof["allow"][0],"connected":False},*proof["allow"][1:]]},
+                       {"verifier":[{**proof["verifier"][0],"ended":60},*proof["verifier"][1:]]},
+                       {"verifier":[{**proof["verifier"][0],"port":123},*proof["verifier"][1:]]},
+                       {"container_after_monotonic":60}, {"container_after_utc":60},
+                       {"allow":[{**proof["allow"][0],"started_monotonic":12},*proof["allow"][1:]]},
+                       {"verifier":[{**proof["verifier"][0],"error_type":"ValueError"},*proof["verifier"][1:]]}):
+            self.assertEqual(validate_pair_set({**proof,**change},expected_context=context,policy_active=True),"evidence_incomplete")
+        self.assertEqual(validate_pair_set(proof,expected_context=context,policy_active=False),"evidence_incomplete")
+        bad = {**proof,"verifier":[{**proof["verifier"][0],"socket_connected":True},*proof["verifier"][1:]]}
+        self.assertEqual(validate_pair_set(bad,expected_context=context,policy_active=True),"policy_failed")
+        with patch("portable.network_controls.subprocess.run", side_effect=subprocess.TimeoutExpired("control", 7)) as child:
+            with self.assertRaisesRegex(Invalid, "bounded host matrix control failed"):
+                host_request_batch(proof["pins"])
+            self.assertEqual(child.call_args.kwargs["timeout"], 7)
+            self.assertEqual(set(child.call_args.kwargs["env"]), {"PATH", "LC_ALL"})
+        pin = proof["pins"][0]
         with patch("socket.create_connection",side_effect=AssertionError("expired control can't dial")):
             self.assertFalse(pinned_tls({**pin,"expires":1})["connected"])
-        with self.assertRaises(Invalid):
-            dns_selection({**body, "Question":[{"name":"other.example.","type":1}]})
+        answer = pin["dns_response"]
+        for change in ({"Question":[{"name":"other.example.","type":1}]},{"TC":True},{"Status":False},
+                       {"Answer":[{"name":"wrong.example.","type":1,"TTL":25,"data":"104.20.23.154"}]},
+                       {"Answer":[{"name":"example.com.","type":5,"TTL":25,"data":"example.com."}]}):
+            with self.assertRaises(Invalid):
+                dns_selection({**answer,**change})
 
     def test_policy_default_denies_private_and_mode_views_are_actual(self):
         routes, _ = host_routes("Internet:\nDestination Gateway Flags Netif Expire\ndefault 192.168.1.1 UG en0\n198.18/15 link#1 U utun6\n192.168.1 link#2 U en0\n")
@@ -283,12 +324,7 @@ class ObserverChainTests(unittest.TestCase):
             key = {"agent_selector": "nop", "output_identity": "a" * 64}
             from portable.harbor_observer import SIDECAR, VERIFIER_COMMAND
             learner, verifier, sidecar = "a"*64, "b"*64, "c"*64
-            body = {"Status":0,"Question":[{"name":"example.com.","type":1}],
-                    "Answer":[{"name":"example.com.","type":1,"data":"104.20.23.154","TTL":60}]}
-            response = json.dumps(body)
-            pin = {**dns_selection(body), "dns_host":"dns.google","dns_peer":"198.18.0.225","dns_tls_verified":True,
-                   "dns_response":body,"dns_response_raw":response,"dns_response_sha256":hashlib.sha256(response.encode()).hexdigest(),
-                   "started":1,"received":2,"expires":61}
+            pin = synthetic_pins()[0]
             fixed = {"host":pin["host"], "sni":pin["host"], "ip":pin["ip"], "peer":pin["ip"], "port":443,
                      "protocol":"HTTPS","connected":True,"socket_connected":True,"tls_verified":True,"status":200,
                      "body_sha256":"a"*64,"started_monotonic":1,"ended_monotonic":2, "started":3,"ended":4}
@@ -314,18 +350,23 @@ class ObserverChainTests(unittest.TestCase):
                          "membership":"0::/","netns":"net:[18]","paths":paths,
                          "pin":pin,"pin_sha256":identity(pin),"public_https":{"connected":False}}
                 if cid == verifier:
-                    probe.update(window_alive_before=True, window_alive_after=True,
+                    nonce = "e" * 32
+                    context = {"subject_sha256":identity(key),"trial":trial,"container_id":verifier,"role":"verifier",
+                               "method":METHOD,"observer_policy_sha256":observer_policy_digest(),"nonce":nonce}
+                    probe.update(pair=synthetic_pairs(context),
                                  sidecar_policy={"container_id":sidecar,"show":"mode: controlled egress\n(empty: deny all controlled TCP egress)",
-                                                 "rules":"table inet gost_egress hook output redirect to"},
-                                 host_tls_attempts=[fixed,{**fixed,"started":7,"ended":8}],
-                                 verifier_tls={**fixed,"started":5,"ended":6,"connected":False,
-                                               "socket_connected":False,"error_type":"TimeoutError"})
+                                                 "rules":"table inet gost_egress hook output redirect to"})
                 if cid == learner:
                     probe["verifier_tls"] = fixed
                 if cid == sidecar:
                     probe.update(show="mode: controlled egress\n(empty: deny all controlled TCP egress)",
                                  rules="table inet gost_egress hook output redirect to")
                 write(root / "inspect" / (cid+".probe.json"), probe)
+            for i, action in enumerate(("exec_create: python verified eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                                        "exec_start: python verified eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","exec_die"),2):
+                events.append({"Action":action,"timeNano":int((3+i/10)*10**9),
+                     "Actor":{"ID":verifier,"Attributes":{PROJECT_KEY:"task__abc__verifier__trial",SERVICE_KEY:"main",
+                                                         "execID":"paired-id","exitCode":"0"}}})
             verified_command = "bash -c (/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1"
             for i, action in enumerate(("exec_create: "+verified_command,"exec_start: "+verified_command,"exec_die"),2):
                 events.append({"Action":action,"timeNano":i,
@@ -363,7 +404,7 @@ class ObserverChainTests(unittest.TestCase):
             write(view,data)
             view = root / "inspect" / (verifier + ".probe.json")
             data = read(view)
-            data["verifier_tls"]["socket_connected"] = True
+            data["pair"]["verifier"][0]["socket_connected"] = True
             write(view,data)
             self.assertEqual(emit(events)["status"],"policy_failed")
 

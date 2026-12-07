@@ -13,9 +13,11 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 from .integrity import Invalid, identity, parse, read, sha, write
-from .network_controls import issue_pin, paired_tls, pinned_tls
+from .network_controls import METHOD, TARGETS, host_request_batch, issue_pin, pinned_request, pinned_tls, request_batch, validate_pair_set
 
 PROJECT_KEY = "com.docker.compose.project"
 SERVICE_KEY = "com.docker.compose.service"
@@ -44,14 +46,16 @@ try:
 except (OSError,http.client.HTTPException) as error:
     public["error_type"] = type(error).__name__
 public["ended"] = time.time()
-fixed = pinned_tls(json.loads(sys.argv[1])) if len(sys.argv)>1 else None
+plan = json.loads(sys.argv[1]) if len(sys.argv)>1 else None
+fixed = pinned_tls(plan) if isinstance(plan,dict) else None
+matrix = request_batch(plan) if isinstance(plan,list) else None
 paths = {}
 for name in ("/task", "/tests", "/tests/truth", "/tests/test.sh", "/submission/output",
              "/submission/run.py", "/solution", "/solution/solve.sh", "/data/private",
              "/run/docker.sock", "/var/run/docker.sock", "/state/auth.json", "/root/.codex", "/home/solver/.codex"):
     paths[name] = {"present":os.path.lexists(name),"readable":os.access(name,os.R_OK),
                    "executable":os.access(name,os.X_OK)}
-print(json.dumps({"uid":os.getuid(),"gid":os.getgid(),"limits":limits,"verifier_tls":fixed,
+print(json.dumps({"uid":os.getuid(),"gid":os.getgid(),"limits":limits,"verifier_tls":fixed,"verifier_requests":matrix,
                   "netns":os.readlink("/proc/self/ns/net"),"membership":Path("/proc/self/cgroup").read_text().strip(),
                   "public_https":public,"paths":paths}))
 """
@@ -147,7 +151,7 @@ def paths_match(paths, role, oracle):
         paths[path]["readable"] is True and paths[path]["executable"] is True for path in required)
 
 
-def probes_match(row, probe, role, *, public, sidecars, expected, user, oracle=False):
+def probes_match(row, probe, role, *, public, sidecars, expected, user, oracle=False, pair_ok=False):
     cpus, ram = expected
     host = row["host"]
     if (row["user"] not in user or host["privileged"] or host["devices"] or host["device_requests"]
@@ -172,8 +176,13 @@ def probes_match(row, probe, role, *, public, sidecars, expected, user, oracle=F
     https = probe["public_https"]
     if role == "learner" and public:
         return host["network_mode"] not in {"host", "none"} and pinned_public(probe)
-    if https["connected"] is not False or probe["verifier_tls"]["socket_connected"] is not False:
+    if https["connected"] is not False or not pair_ok:
         return False
+    return policy_for_probe(row, probe, sidecars)
+
+
+def policy_for_probe(row, probe, sidecars):
+    host = row["host"]
     if host["network_mode"] == "none":
         return True
     prefix, _, sidecar_id = host["network_mode"].partition(":")
@@ -241,20 +250,49 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
             return {"status": "evidence_incomplete", "reason": "unobserved native verifier exec"}
         if outcomes[0]["exit_code"] != 0:
             return {"status": "policy_failed", "reason": "native verifier exec was nonzero", "exec": outcomes[0]}
-        for role, (_, row, probe) in by_role.items():
+        for role, (container_id, row, probe) in by_role.items():
             learner = role == "learner"
             expected = (profile.cpus, profile.memory_bytes) if learner else (
                 profile.verifier_cpus, profile.verifier_memory_bytes)
             user = {"solver", "1000", "1000:1000"} if learner else {"", "root", "0", "0:0"}
+            pair_ok = False
             if not learner or profile.harbor_network != "public":
-                paired = paired_tls(probe)
-                if paired != "passed":
-                    return {"status": paired, "reason": role + " paired reachable TCP control",
+                paired = probe.get("pair") or {}
+                nonce = paired.get("nonce")
+                expected_context = {"subject_sha256": identity(subject), "trial": trial,
+                                    "container_id": container_id, "role": role, "method": METHOD,
+                                    "observer_policy_sha256": observer_policy_digest(), "nonce": nonce}
+                if not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce):
+                    return {"status": "evidence_incomplete", "reason": role + " has no unique observer nonce"}
+                commands = []
+                for event in events:
+                    actor = event["Actor"]
+                    attrs = actor["Attributes"]
+                    action = event["Action"]
+                    if (actor["ID"] == container_id and attrs.get(PROJECT_KEY) == row["project"]
+                            and attrs.get(SERVICE_KEY) == "main" and action.startswith("exec_create: ")
+                            and action.endswith(" " + nonce)):
+                        commands.append(action.removeprefix("exec_create: "))
+                if len(commands) != 1:
+                    return {"status": "evidence_incomplete", "reason": role + " control exec was not observed"}
+                control = verifier_exec(events, verifier_id=container_id, command=re.compile(re.escape(commands[0])))
+                if (not control or control[0]["exit_code"] != 0
+                        or not paired.get("container_before_utc", float("inf")) - 2
+                            <= control[0]["started_nanoseconds"] / 10**9
+                            <= control[0]["ended_nanoseconds"] / 10**9
+                            <= paired.get("container_after_utc", 0) + 2):
+                    return {"status": "evidence_incomplete", "reason": role + " control exec did not finish", "control": control}
+                result = validate_pair_set(paired, expected_context=expected_context,
+                                           policy_active=policy_for_probe(row, probe, sidecars))
+                if result != "passed":
+                    return {"status": result, "reason": role + " control pair set", "control": control,
                             "service_observation": public_observation(probe)}
+                pair_ok = True
             elif not pinned_public(probe):
                 return {"status": "evidence_incomplete", "reason": "named public TLS control could not be established"}
             if not probes_match(row, probe, role, public=profile.harbor_network == "public",
-                                sidecars=sidecars, expected=expected, user=user, oracle=subject["agent_selector"] == "oracle"):
+                                sidecars=sidecars, expected=expected, user=user,
+                                oracle=subject["agent_selector"] == "oracle", pair_ok=pair_ok):
                 return {"status": "policy_failed", "reason": role + " live resource/network/identity policy"}
         solution = None
         if subject["agent_selector"] == "oracle":
@@ -268,6 +306,11 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
                 "native_public_service": public_observation(by_role["learner"][2])}
     except (OSError, KeyError, TypeError, ValueError) as error:
         return {"status": "evidence_incomplete", "reason": str(error)}
+
+
+def observer_policy_digest():
+    current = Path(__file__)
+    return identity({"harbor_observer": sha(current), "network_controls": sha(current.with_name("network_controls.py"))})
 
 
 class DockerEventConnection(http.client.HTTPConnection):
@@ -327,18 +370,28 @@ def observe(job, root, env, *, subject):
             if service == "main":
                 selector = ["--user", "solver"] if role == "learner" else []
                 needs_pair = role == "verifier" or subject["profile"]["definition"]["harbor_network"] != "public"
-                extra = []
-                control = {}
-                pin = issue_pin()
-                control = {"pin": pin, "pin_sha256": identity(pin)}
-                extra = [json.dumps(pin)]
+                script = (python_inspect.getsource(pinned_tls) + "\n" + python_inspect.getsource(pinned_request)
+                          + "\n" + python_inspect.getsource(request_batch) + "\n" + KERNEL_PROBE)
                 if needs_pair:
-                    control.update({
-                               "window_alive_before": docker("inspect", "--format", "{{.State.Running}}", cid).strip() == "true"})
-                    first = pinned_tls(pin)
-                script = python_inspect.getsource(pinned_tls) + "\n" + KERNEL_PROBE
-                probe = parse(docker("exec", *selector, cid, "/usr/local/bin/python3", "-I", "-c", script, *extra))
-                if needs_pair:
+                    def process_identity():
+                        state = parse(docker("inspect", "--format", "{{json .State}}", cid))
+                        return {"id": cid, "pid": state["Pid"], "started_at": state["StartedAt"], "running": state["Running"]}
+
+                    pins = [issue_pin(name) for name in TARGETS]
+                    nonce = uuid4().hex
+                    # Evict immediately if the planned observation cannot fit its shortest live lease.
+                    if min(pin["expires_monotonic"] for pin in pins) - time.monotonic() < 10:
+                        raise Invalid("authenticated control leases cannot contain the bounded live observation")
+                    before = process_identity()
+                    before_mono, before_utc = time.monotonic(), time.time()
+                    request_start = time.monotonic()
+                    with ThreadPoolExecutor(max_workers=1) as allowed_side:
+                        allowed = allowed_side.submit(host_request_batch, pins)
+                        raw_probe = docker("exec", *selector, cid, "/usr/local/bin/python3", "-I", "-c",
+                                           script, json.dumps(pins, separators=(",", ":")), nonce)
+                        allowed_rows = allowed.result(timeout=8)
+                    request_end = time.monotonic()
+                    probe = parse(raw_probe)
                     sidecar_network = host["NetworkMode"].partition(":")
                     if sidecar_network[0] == "container" and CID.fullmatch(sidecar_network[2]):
                         linked = sidecar_network[2]
@@ -346,12 +399,24 @@ def observe(job, root, env, *, subject):
                         labels = linked_info["Config"]["Labels"]
                         if labels.get(PROJECT_KEY) != project or labels.get(SERVICE_KEY) != SIDECAR:
                             raise Invalid("verifier network references a foreign policy container")
-                        control["sidecar_policy"] = {"container_id": linked,
+                        probe["sidecar_policy"] = {"container_id": linked,
                             "show": docker("exec", linked, "network-policy", "show"),
                             "rules": docker("exec", linked, "network-policy", "rules")}
-                    control["host_tls_attempts"] = [first, pinned_tls(pin)]
-                    control["window_alive_after"] = docker("inspect", "--format", "{{.State.Running}}", cid).strip() == "true"
-                probe.update(control)
+                    after = process_identity()
+                    trial_name = next((item.name for item in job.iterdir() if project_role(project, item) == role), None)
+                    probe["pair"] = {"method": METHOD, "nonce": nonce, "pins": pins, "pins_sha256": identity(pins),
+                        "context": {"subject_sha256": identity(subject), "trial": trial_name, "container_id": cid,
+                                    "role": role, "method": METHOD, "observer_policy_sha256": observer_policy_digest(),
+                                    "nonce": nonce},
+                        "container_before": before, "container_after": after, "container_before_monotonic": before_mono,
+                        "requests_start_monotonic": request_start, "requests_end_monotonic": request_end,
+                        "container_after_monotonic": time.monotonic(), "container_before_utc": before_utc,
+                        "container_after_utc": time.time(), "allow": allowed_rows,
+                        "verifier": probe["verifier_requests"]}
+                else:
+                    pin = issue_pin()
+                    probe = parse(docker("exec", *selector, cid, "/usr/local/bin/python3", "-I", "-c", script, json.dumps(pin)))
+                    probe.update(pin=pin, pin_sha256=identity(pin))
             else:
                 probe = {"netns": docker("exec", cid, "readlink", "/proc/self/ns/net").strip()}
             write(captured / (cid + ".probe.json"), probe)
