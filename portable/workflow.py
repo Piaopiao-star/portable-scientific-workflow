@@ -13,6 +13,7 @@ from .integrity import (HASH, OUTPUT_CAP, PUBLIC_CAP, Blocked, Invalid, identity
                         path_key, private_fingerprints, read, real_directory, regular, sha,
                         subtree, validate, verify, write)
 
+from .evidence_origin import current
 from .profiles import LEGACY, OFFICIAL, PROFILES, backend_contract, from_seal
 
 ROLES = {"Lead": ("gpt-6-astra", "ultra"), "Builder": ("gpt-6.2-sol", "high"),
@@ -47,7 +48,105 @@ def init(run, config, profile_name=LEGACY):
     write(run / "config.json", record)
     write(run / "state.json", {"schema": 1, "state": "initialized", "revision": 1,
                               "config_sha256": sha(run / "config.json"), "history": [],
-                              "id": uuid4().hex, "profile": profile.receipt()})
+                              "id": uuid4().hex, "profile": profile.receipt(), "execution_origin": current()})
+
+
+def import_prepared_engineering(run, source, *, expected_receipt, expected_seal):
+    """Build a fresh engineering-only controller state from this source's prepared input."""
+    from .evidence_origin import evidence_origin, require_origin
+    from .official import source_identity
+    from .profiles import backend_contract
+    from .readiness import subject
+
+    from tempfile import TemporaryDirectory
+
+    source = real_directory(source)
+    run = real_directory(run.parent) / run.name
+    if run.exists() or run.is_symlink() or run.is_relative_to(source) or source.is_relative_to(run):
+        raise Invalid("Engineering import needs a new independent run root")
+    allowed = {"draft", "frozen", "private", "prepare.json", "prepare.log", "scientific-controls",
+               "scientific-controls.log", "scientific-equivalence", "phase-status"}
+    original = prepared_inventory(source, allowed)
+    task, seal = check_seal(source)
+    profile = from_seal(seal, OFFICIAL)
+    prepare, original_seal = source / "prepare.json", source / "frozen/seal.json"
+    if not HASH.fullmatch(expected_receipt) or not HASH.fullmatch(expected_seal) or (
+            sha(prepare) != expected_receipt or sha(original_seal) != expected_seal):
+        raise Invalid("The externally fixed preparation receipt or seal does not match")
+    built = read(prepare)
+    require_origin(current(), built)
+    controls = {"prepare.json": expected_receipt, "scientific-controls/metrics.json": built.get("science_controls_sha256"),
+                "scientific-equivalence/RESULT.json": built.get("scientific_equivalence_sha256"),
+                "prepare.log": built.get("prepare_log_sha256"), "scientific-controls.log": built.get("controls_log_sha256")}
+    if (seal["role_backed"] is not False or seal["source"] != source_identity() or seal.get("backend") != backend_contract(profile)
+            or (seal.get("example") or {}).get("name") != "spatial-domain"
+            or built.get("status") != "passed" or built.get("run_kind") != "example_preparation"
+            or built.get("source") != seal["source"] or built.get("profile") != seal["profile"]
+            or built.get("backend") != seal["backend"] or built.get("seal_file_sha256") != expected_seal
+            or built.get("data") != seal["data"] or built.get("task_identity") != seal["task_identity"]
+            or built.get("public_identity") != seal["hashes"]["public"] or built.get("original_sources") != 29
+            or built.get("private_manifest_sha256") != sha(source / "private/manifest.json")
+            or any(sha(source / name) != expected for name, expected in controls.items())):
+        raise Invalid("The input is not the current official standalone prepared instance")
+
+    run_id = uuid4().hex
+    binding = {"prepared_subject": subject(seal, source.name), "subject": subject(seal, run_id),
+               "prepared_receipt_sha256": expected_receipt, "seal_file_sha256": expected_seal,
+               "control_sha256": controls, "execution_origin": evidence_origin(built),
+               "role_backed": False, "scope": "engineering_prepared_import"}
+    config = {"scope": "engineering_only", "kind": "prepared_spatial_domain", "source": seal["source"]}
+    with TemporaryDirectory(dir=run.parent, prefix=".portable-prepared-") as scratch:
+        stage = Path(scratch)
+        (stage / "frozen").mkdir(mode=0o700)
+        shutil.copytree(task, stage / "frozen/task")
+        shutil.copytree(source / "private", stage / "private")
+        shutil.copy2(original_seal, stage / "frozen/seal.json")
+        for key in controls:
+            (stage / key).parent.mkdir(exist_ok=True)
+            shutil.copy2(source / key, stage / key)
+        check_seal(stage)
+        for name in ("frozen", "private"):
+            if prepared_inventory(stage / name) != prepared_inventory(source / name):
+                raise Invalid("Prepared engineering content or modes changed during transfer")
+        if (prepared_inventory(source, allowed) != original or sha(stage / "frozen/seal.json") != expected_seal
+                or any(sha(stage / name) != expected for name, expected in controls.items())):
+            raise Invalid("Prepared engineering source changed during staging")
+        write(stage / "config.json", config)
+        write(stage / "engineering-import.json", binding)
+        state = {"schema": 1, "state": "task_frozen", "revision": 1, "history": [], "id": run_id,
+                 "profile": seal["profile"], "execution_origin": current(), "engineering_only": True, "proof": {},
+                 "run_kind": "engineering_prepared_import",
+                 "task_identity": seal["task_identity"], "seal_sha256": expected_seal,
+                 "config_sha256": sha(stage / "config.json"), "engineering_import_sha256": sha(stage / "engineering-import.json")}
+        # mkdir reserves the previously nonexistent path. Publish authoritative state last.
+        run.mkdir(mode=0o700)
+        for item in stage.iterdir():
+            item.rename(run / item.name)
+        write(run / "state.json", state)
+    return {"status": "prepared_engineering_imported", **binding}
+
+
+def prepared_inventory(root, allowed=None):
+    import stat
+
+    entries = inventory(root, cap=24 * 1024**3)
+    names = {name.split("/", 1)[0] for name in entries}
+    if allowed is not None:
+        if names - allowed or not {"draft", "frozen", "private", "prepare.json", "scientific-controls",
+                                   "scientific-equivalence"} <= names:
+            raise Invalid("Unapproved material mixed into the standalone preparation")
+        if any(name not in {"phase-status", "phase-status/prepare.json"}
+               for name in entries if name.startswith("phase-status")):
+            raise Invalid("Prepared input contains a prior runtime stage")
+        if any(name != "frozen/seal.json" and name != "frozen/task" and not name.startswith("frozen/task/")
+               for name in entries if name.startswith("frozen/")):
+            raise Invalid("Unapproved material in the prepared frozen root")
+    return {name: {**row, "mode": stat.S_IMODE((root / name).lstat().st_mode)} for name,row in entries.items()}
+
+
+def require_role_backed(state):
+    if state.get("engineering_only") or state.get("run_kind") == "engineering_prepared_import" or "engineering_import_sha256" in state:
+        raise Blocked("Engineering-only imports cannot authorize model roles or scientific admission")
 
 
 @contextmanager
@@ -60,6 +159,14 @@ def locked(run):
         from_seal(state)
         if state["config_sha256"] != sha(run / "config.json"):
             raise Invalid("run config changed")
+        import_path = run / "engineering-import.json"
+        engineering = state.get("run_kind") == "engineering_prepared_import"
+        if (engineering or import_path.exists() or import_path.is_symlink()
+                or state.get("engineering_only") or "engineering_import_sha256" in state):
+            if (not engineering or state.get("engineering_only") is not True
+                    or read(run / "config.json").get("kind") != "prepared_spatial_domain"
+                    or state.get("engineering_import_sha256") != sha(import_path)):
+                raise Invalid("The imported engineering lineage changed")
         yield run, state
 
 
@@ -233,6 +340,7 @@ def verify_request(run, state, role, request):
 
 
 def export_role(run, state, role):
+    require_role_backed(state)
     allowed = {"Lead": "initialized", "Builder": "plan_frozen", "Reviewer": "hard_pending_review"}
     require(state, allowed[role])
     destination = run / "role-exports" / (role + "-" + uuid4().hex)
@@ -291,6 +399,7 @@ def role_claim(request, artifacts):
 
 
 def import_role(run, state, role, request, artifacts, rollout, turn_id, launch=None):
+    require_role_backed(state)
     requirements = {"Lead": "initialized", "Builder": "plan_frozen", "Reviewer": "hard_pending_review"}
     require(state, requirements[role])
     saved, header = verify_request(run, state, role, request)
@@ -390,6 +499,8 @@ def task_contract(task, profile=PROFILES[LEGACY], *, project_config=None):
 
 
 def seal_task(run, state=None, *, example=None, profile_name=None):
+    if state is not None:
+        require_role_backed(state)
     from .official import source_identity
 
     profile = from_seal(state) if state is not None else PROFILES[profile_name or LEGACY]
@@ -520,6 +631,7 @@ def classify(judge, scoring):
 
 
 def revise(run, state, reason):
+    require_role_backed(state)
     require(state, "review_rejected", "rework_required", "scientific_rejected", "scientific_rework_required", "task_frozen", "image_audited", "accepted", "public_exported",
             "judge_invalid", "score_invalid")
     if not reason.strip():
@@ -555,6 +667,7 @@ def scientific_example_excluded(task, seal, *, run=None, state=None):
 
 
 def archive(run, state):
+    require_role_backed(state)
     require(state, "easy", "hard_approved")
     task, seal, _ = frozen(run, state)
     if scientific_example_excluded(task, seal, run=run, state=state):

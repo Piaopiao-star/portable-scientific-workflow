@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from .evidence_origin import current, require_origin
 from .acceptance import baselines, ingest, trial_result, verify_baselines_receipt
 from .images import ROOT, docker_ready, fresh_build, verified_build
 from .integrity import Invalid, identity, inventory, read, real_directory, sha, verify, write
@@ -62,11 +63,16 @@ def prepare(run, runtime, seed_file=None, *, profile_name=OFFICIAL):
                         str(run / "frozen/task"), str(run / "scientific-equivalence")],
                        cwd=ROOT, env=env, check=True)
     result = {"status": "passed", "run_kind": "example_preparation", "task_identity": seal["task_identity"],
-              "not_historical_identity": True, "original_sources": 29, "profile": seal["profile"],
+              "not_historical_identity": True, "original_sources": 29, "execution_origin": current(), "profile": seal["profile"],
+              "backend": seal.get("backend"), "seal_file_sha256": sha(run / "frozen/seal.json"),
               "source": seal["source"], "data": seal["data"],
               "public_identity": seal["hashes"]["public"],
               "private_manifest_sha256": sha(private / "manifest.json"),
               "science_controls_sha256": sha(run / "scientific-controls/metrics.json")}
+    if profile_name == OFFICIAL:
+        result["scientific_equivalence_sha256"] = sha(run / "scientific-equivalence/RESULT.json")
+        result["prepare_log_sha256"] = sha(run / "prepare.log")
+        result["controls_log_sha256"] = sha(run / "scientific-controls.log")
     write(run / "prepare.json", result)
     return result
 
@@ -78,7 +84,10 @@ def register(run, seal, phase, relative):
     path = run / "reproduction.json"
     binding = subject(seal, run.name)
     record = read(path) if path.is_file() else {"schema": 1, "producer": "portable_reproduction_controller",
-                                               "subject": binding, "proofs": {}}
+                                               "subject": binding, "proofs": {}, "execution_origin": current()}
+    require_origin(current(), record)
+    if phase != "technical_structure":
+        require_origin(current(), read(run / relative))
     if (record["subject"] != binding or record["producer"] != "portable_reproduction_controller" or record["schema"] != 1
             or phase in record["proofs"] or not all(HASH.fullmatch(value) for value in record["proofs"].values())):
         raise Invalid("Reproduction record does not match this frozen run or already has that phase")
@@ -109,6 +118,7 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     task, seal = check_seal(run)
     profile = from_seal(seal, profile_name)
     preparation = read(run / "prepare.json")
+    require_origin(current(), preparation)
     if preparation["task_identity"] != seal["task_identity"] or (
             preparation.get("profile") != seal.get("profile")):
         raise Invalid("example preparation receipt differs from the task freeze")
@@ -174,7 +184,7 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
             verify_helper(run / "public-helper.json", seal, run.name, engine_id, live=True)
         result = baselines(run, runtime, run / "acceptance", engine_id=engine_id)
         if profile.name == OFFICIAL:
-            verify_baselines_receipt(run / "acceptance", seal, run.name, sha(run / "acceptance/receipt.json"))
+            verify_baselines_receipt(run / "acceptance", seal, run.name, sha(run / "acceptance/receipt.json"), task=task)
             register(run, seal, "runtime_reproduction", "acceptance/receipt.json")
         return result
     if phase == "comparator-ingest":
@@ -191,6 +201,11 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
                       kind="author_comparator_ingest", engine_id=engine_id,
                       origin={"comparator_result_sha256": sha(run / "comparator/RESULT.json"),
                               "selection_sha256": proof["selection_sha256"]})
+    return oracle_reingest(run, runtime, task, seal, engine_id, run.name)
+
+
+def oracle_reingest(run, runtime, task, seal, engine_id, run_id):
+    profile = from_seal(seal)
     baseline_receipt = run / "acceptance/receipt.json"
     proof = read(baseline_receipt)
     recorded = proof["trials"]["oracle"]
@@ -201,7 +216,7 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     job = run / "acceptance/jobs/oracle"
     oracle = trial_result(job, 1, agent="oracle", task=task,
                           task_source={"name": recorded["task_name"], "checksum": recorded["task_checksum"]})
-    verify_baselines_receipt(run / "acceptance", seal, run.name, sha(baseline_receipt))
+    verify_baselines_receipt(run / "acceptance", seal, run_id, sha(baseline_receipt), task=task)
     if oracle != {key: value for key, value in recorded.items() if key not in {"engine_observation", "engineering"}}:
         raise Invalid("Oracle official result changed before ingest")
     output = job / oracle["trial"] / "artifacts/output"
@@ -209,4 +224,4 @@ def reproduce(run, runtime, phase, seed_file, profile_name=OFFICIAL):
     origin = {"oracle_trial_id": oracle["trial_id"], "oracle_trial_result_sha256": oracle["trial_result_sha256"],
               "baseline_receipt_sha256": sha(baseline_receipt)}
     return ingest(run, runtime, run / "oracle-replay", output, expected=1,
-                  kind="oracle_output_reingest", engine_id=engine_id, origin=origin)
+                  kind="oracle_output_reingest", engine_id=engine_id, origin=origin, run_id=run_id)

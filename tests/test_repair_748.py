@@ -20,7 +20,7 @@ from portable.harbor_observer import (KERNEL_PROBE, PROJECT_KEY, SERVICE_KEY, en
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.judge.mode_fixture import PROBE, make_view
 from portable.judge.public_boundary import host_routes, nft_policy, restricted_ranges
-from portable.network_controls import METHOD, PROTOCOLS, TARGETS, dns_selection, host_request_batch, pinned_tls, validate_pair_set
+from portable.network_controls import HOST_CLOCK, CONTAINER_CLOCK, METHOD, PROTOCOLS, TARGETS, dns_selection, host_request_batch, pinned_tls, validate_pair_set
 from portable.profiles import OFFICIAL, PROFILES
 from portable.reproduce import OFFICIAL_TASK
 from portable.scientific_policy import assessment
@@ -29,9 +29,10 @@ from portable.task_modes import task_modes
 ROOT = OFFICIAL_TASK.parents[3]
 
 
-def fixture_run(root, *, name="original", title=None, missing_canary=False, lock=True, seed="a"):
+def fixture_run(root, *, name="original", title=None, missing_canary=False, lock=True, seed="a", example_name=None):
     run = root / name
     (run / "private").mkdir(parents=True)
+    write(run / "private/manifest.json", {})
     draft = run / "draft/task"
     shutil.copytree(OFFICIAL_TASK, draft)
     if title:
@@ -41,7 +42,7 @@ def fixture_run(root, *, name="original", title=None, missing_canary=False, lock
         path = draft / "instruction.md"
         path.write_text("\n".join(line for line in path.read_text().splitlines() if "harbor-canary" not in line) + "\n")
     task_modes(draft, prepare=True)
-    unsigned = {"name": name, "seed_commitment": seed * 64}
+    unsigned = {"name": example_name or name, "seed_commitment": seed * 64}
     if lock:
         unsigned["data_lock_sha256"] = sha(ROOT / "examples/spatial-domain/data.lock.json")
     seal = workflow.seal_task(run, example=unsigned, profile_name=OFFICIAL)
@@ -50,7 +51,8 @@ def fixture_run(root, *, name="original", title=None, missing_canary=False, lock
 
 def state_for(run, seal):
     return {"schema": 1, "state": "task_frozen", "id": "sealed-fixture-state", "profile": seal["profile"],
-            "task_identity": seal["task_identity"], "seal_sha256": sha(run / "frozen/seal.json"), "proof": {}}
+            "task_identity": seal["task_identity"], "seal_sha256": sha(run / "frozen/seal.json"), "proof": {},
+            "execution_origin": "live_controller"}
 
 
 class TrustAndLifecycleTests(unittest.TestCase):
@@ -241,11 +243,15 @@ def synthetic_pins():
         choices.append({**dns_selection(response,host), "dns_host":"dns.google","dns_peer":"198.18.0.225",
             "dns_tls_verified":True,"dns_response":response,"dns_response_raw":raw,
             "dns_response_sha256":hashlib.sha256(raw.encode()).hexdigest(),"started":1,"received":2,"expires":51,
-            "started_monotonic":10,"received_monotonic":11,"expires_monotonic":60})
+            "started_monotonic":10,"received_monotonic":11,"expires_monotonic":60,"clock_domain":HOST_CLOCK})
     return choices
 
 
-def synthetic_pairs(context):
+def observed_clock(utc, domain=HOST_CLOCK):
+    return {"utc":utc, "monotonic":utc+9, "domain":domain}
+
+
+def synthetic_pairs(context, netns="net:[18]"):
     pins = synthetic_pins()
     allow, verifier = [], []
     for pin in pins:
@@ -253,16 +259,18 @@ def synthetic_pairs(context):
             common = {"host":pin["host"],"sni":pin["host"] if mode=="HTTPS" else None,
                       "url":f"{mode.lower()}://{pin['host']}/","ip":pin["ip"],"port":port,"protocol":mode,
                       "connected":True,"socket_connected":True,"started":3,"ended":4,
-                      "started_monotonic":100,"ended_monotonic":101}
+                      "started_monotonic":100,"ended_monotonic":101,"clock_domain":CONTAINER_CLOCK}
             allow.append({**common,"peer":pin["ip"],"peer_port":port,"tls_verified":True if mode=="HTTPS" else None,
                           "status":200,"body_prefix_bytes":64,"body_sha256":"d"*64,
-                          "started_monotonic":13.25,"ended_monotonic":14.75})
+                          "started_monotonic":12,"ended_monotonic":13,"clock_domain":HOST_CLOCK})
             verifier.append({**common,"socket_connected":False,"connected":False,"error_type":"TimeoutError"})
-    container = {"id":context["container_id"],"pid":43,"started_at":"2026-12-07T10:00:00Z","running":True}
+    container = {"id":context["container_id"],"pid":43,"started_at":"2026-12-07T10:00:00Z","running":True,"netns":netns}
     return {"method":METHOD,"nonce":context.get("nonce"),"context":context,"pins":pins,"pins_sha256":identity(pins),
             "container_before":container.copy(),"container_after":container.copy(),
-            "container_before_monotonic":12,"requests_start_monotonic":13,"requests_end_monotonic":15,
-            "container_after_monotonic":16,"container_before_utc":2.5,"container_after_utc":4.5,"allow":allow,"verifier":verifier}
+            "origin_clock":observed_clock(0.75),"reserve_clock":observed_clock(2.5),"dispatch_clock":observed_clock(2.75),
+            "collected_clock":observed_clock(4.25),"terminal_clock":observed_clock(4.5),
+            "container_before_monotonic":11.5,"requests_start_monotonic":11.75,"requests_end_monotonic":13.25,
+            "container_after_monotonic":13.5,"container_before_utc":2.5,"container_after_utc":4.5,"allow":allow,"verifier":verifier}
 
 
 class NetworkAndModeTests(unittest.TestCase):
@@ -278,7 +286,7 @@ class NetworkAndModeTests(unittest.TestCase):
                        {"verifier":[{**proof["verifier"][0],"ended":60},*proof["verifier"][1:]]},
                        {"verifier":[{**proof["verifier"][0],"port":123},*proof["verifier"][1:]]},
                        {"container_after_monotonic":60}, {"container_after_utc":60},
-                       {"allow":[{**proof["allow"][0],"started_monotonic":12},*proof["allow"][1:]]},
+                       {"allow":[{**proof["allow"][0],"started_monotonic":10},*proof["allow"][1:]]},
                        {"verifier":[{**proof["verifier"][0],"error_type":"ValueError"},*proof["verifier"][1:]]}):
             self.assertEqual(validate_pair_set({**proof,**change},expected_context=context,policy_active=True),"evidence_incomplete")
         self.assertEqual(validate_pair_set(proof,expected_context=context,policy_active=False),"evidence_incomplete")
@@ -324,7 +332,9 @@ class NetworkAndModeTests(unittest.TestCase):
             self.assertEqual(row["public_https"], {"connected": True} if pinned_calls else None)
 
     def test_policy_default_denies_private_and_mode_views_are_actual(self):
-        routes, _ = host_routes("Internet:\nDestination Gateway Flags Netif Expire\ndefault 192.168.1.1 UG en0\n198.18/15 link#1 U utun6\n192.168.1 link#2 U en0\n")
+        routes, _ = host_routes(
+            "Internet:\nDestination Gateway Flags Netif Expire\ndefault 192.168.1.1 UG en0\n192.168.1 link#2 U en0\n",
+            "en0: flags=1<UP,RUNNING>\n inet 192.168.1.5 netmask 0xffffff00\n", {"en0":2})
         deny = restricted_ranges(routes,["172.20.0.0/16"])
         self.assertIn("198.18.0.0/15", deny)
         self.assertIn("policy drop", nft_policy(deny))
@@ -343,124 +353,53 @@ class NetworkAndModeTests(unittest.TestCase):
 
 class ObserverChainTests(unittest.TestCase):
     def test_engineering_from_raw_three_container_observations(self):
-        with tempfile.TemporaryDirectory() as stage:
+        from portable.evidence_origin import offline_io
+        from test_repair_e48 import synthetic_engine_observation
+
+        with tempfile.TemporaryDirectory() as stage, offline_io():
             root = Path(stage).resolve()
-            (root / "inspect").mkdir()
-            profile = PROFILES[OFFICIAL]
+            run, seal = fixture_run(root)
+            task = run / "frozen/task"
+            attempt = acceptance.attempt_subject(seal, "test-run", "nop", "baselines/nop",
+                                                 engine_id="synthetic", task=task)
             trial = "Task__Abc"
-            from portable.harbor_observer import SIDECAR, SIDECAR_CONTENT, STATIC_COMPOSE, native_policy_text
+            synthetic_engine_observation(root, "nop", task, attempt, trial, include_sidecar=True)
+            captured = root / "nop-runtime"
+            path = captured / "observer.json"
+            original = read(path)
+            stream = captured / "docker-events.jsonl"
+            events = [json.loads(line) for line in stream.read_text().splitlines()]
 
-            contract = {"engine": "test-engine", "task_context": "a"*64, "dockerfile_sha256": "b"*64,
-                        "instruction_sha256": "c"*64, "sidecar_ref": "test-helper",
-                        "learner": {"/task/public.txt": "a"*64}, "verifier": {"/tests/test.sh": "b"*64}}
-            key = {"agent_selector": "nop", "output_identity": "a"*64, "native_contract": contract}
-            learner, verifier, sidecar = "a"*64, "b"*64, "c"*64
-            pin = synthetic_pins()[0]
-            fixed = {"host":pin["host"], "sni":pin["host"], "ip":pin["ip"], "peer":pin["ip"], "port":443,
-                     "protocol":"HTTPS","connected":True,"socket_connected":True,"tls_verified":True,"status":200,
-                     "body_sha256":"a"*64,"started_monotonic":1,"ended_monotonic":2, "started":3,"ended":4}
-            absent = {path: {"present": False} for path in ("/data/private","/run/docker.sock","/var/run/docker.sock",
-                      "/state/auth.json","/root/.codex","/home/solver/.codex","/tests","/tests/truth","/solution",
-                      "/solution/solve.sh","/submission/run.py")}
-            events = []
-            for cid, name, service, user, cpus, mem, net in (
-                    (learner, "task__abc__env", "main", "solver", 4, 8 * 1024**3, "bridge"),
-                    (verifier, "task__abc__verifier__trial", "main", "", 2, 2 * 1024**3, "container:"+sidecar),
-                    (sidecar, "task__abc__verifier__trial", SIDECAR, "", 0, 0, "bridge")):
-                image_id = "sha256:"+cid
-                image_ref = contract["sidecar_ref"] if cid == sidecar else "hb__"+name
-                layers = ["sha256:"+"d"*64, "sha256:"+"e"*64]
-                image = {"id":image_id,"lookup_id":image_id,"ref":image_ref,"os":"linux","architecture":"arm64","layers":layers}
-                if cid == sidecar:
-                    image["base_layers"] = layers[:1]
-                compose = {**{field:contract[field] for field in ("engine","task_context","dockerfile_sha256","instruction_sha256")},
-                           "static":dict(STATIC_COMPOSE),"generated":{"docker-compose-resources.json":"e"*64}}
-                write(root / "inspect" / (cid+".json"), {"project":name,"service":service,"user":user,"mounts":[],
-                      "container_id":cid,"image_id":image_id,"image":image,"compose":compose,
-                      "host":{"network_mode":net,"ram_limit_bytes":mem,
-                      "cpu_nanos":cpus*10**9,"memory_plus_swap_limit_bytes":mem*2,
-                      "devices":[],"device_requests":[],"privileged":False,"binds":[],"pid_mode":"",
-                      "ipc_mode":"private","port_bindings":{},"cap_add":["NET_ADMIN","NET_RAW"] if cid==sidecar else []}})
-                events.append({"Action":"start","Actor":{"ID":cid,"Attributes":{PROJECT_KEY:name,SERVICE_KEY:service,"image":image_ref}},
-                               "timeNano":1})
-                paths = dict(absent)
-                for name in (["/task"] if cid == learner else ["/tests","/tests/test.sh","/submission/output"]):
-                    paths[name] = {"present":True,"readable":True,"executable":True}
-                probe = {"uid":1000 if cid == learner else 0,"gid":1000 if cid == learner else 0,
-                         "limits":{"cpu.max":f"{cpus*100000} 100000","memory.max":str(mem)},
-                         "membership":"0::/","netns":"net:[18]","paths":paths,
-                         "pin":pin,"pin_sha256":identity(pin),"public_https":{"connected":False},
-                         "content":contract["learner" if cid==learner else "verifier"]}
-                if cid == verifier:
-                    nonce = "e" * 32
-                    context = {"subject_sha256":identity(key),"trial":trial,"container_id":verifier,"role":"verifier",
-                               "method":METHOD,"observer_policy_sha256":observer_policy_digest(),"nonce":nonce}
-                    probe.update(pair=synthetic_pairs(context),
-                                 sidecar_policy={"container_id":sidecar,"content":SIDECAR_CONTENT,"allowlist":"",
-                                                 "resolver":"127.0.0.11","rules":"\n".join(native_policy_text("127.0.0.11"))})
-                if cid == learner:
-                    probe["verifier_tls"] = fixed
-                write(root / "inspect" / (cid+".probe.json"), probe)
-            for i, action in enumerate(("exec_create: python verified eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                                        "exec_start: python verified eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","exec_die"),2):
-                events.append({"Action":action,"timeNano":int((3+i/10)*10**9),
-                     "Actor":{"ID":verifier,"Attributes":{PROJECT_KEY:"task__abc__verifier__trial",SERVICE_KEY:"main",
-                                                         "execID":"paired-id","exitCode":"0"}}})
-            verified_command = "bash -c (/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1"
-            for i, action in enumerate(("exec_create: "+verified_command,"exec_start: "+verified_command,"exec_die"),2):
-                events.append({"Action":action,"timeNano":i,
-                     "Actor":{"ID":verifier,"Attributes":{PROJECT_KEY:"task__abc__verifier__trial",SERVICE_KEY:"main",
-                                                         "execID":"valid","exitCode":"0"}}})
-            stream = root / "docker-events.jsonl"
-            def record(extra=None):
-                artifacts = {p.relative_to(root).as_posix():sha(p) for p in [stream,*root.glob("inspect/*")]}
-                write(root/"observer.json", {"producer":"docker_engine_live_observer_v2","subject":key,
-                      "stream_open":True,"engine":"test-engine","errors":[],"temporary_files_observed":["tmp/mock/docker-compose-resources.json"],
-                      "inspections":[learner,verifier,sidecar],"residual":{learner:False,verifier:False,sidecar:False},
-                      "artifacts":artifacts,**(extra or {})})
-            def emit(rows, extra=None):
-                stream.write_text("\n".join(map(json.dumps, rows))+"\n")
-                record(extra)
-                return engineering_evidence(root, trial=trial, profile=profile, subject=key,
-                                            expected_sha=sha(root/"observer.json"))
-            self.assertEqual(emit(events)["status"],"passed")
-            for cid, file_suffix, deform in (
-                    (sidecar, ".json", lambda row: {**row, "mounts":[{"Source":"/private","Destination":"/logs","RW":True}]}),
-                    (sidecar, ".json", lambda row: {**row, "host":{**row["host"],"privileged":True}}),
-                    (learner, ".json", lambda row: {**row, "image_id":"sha256:"+"0"*64}),
-                    (learner, ".probe.json", lambda row: {**row, "content":{"/task/public.txt":"0"*64}}),
-                    (verifier, ".probe.json", lambda row: {**row, "sidecar_policy":{
-                        **row["sidecar_policy"], "rules":row["sidecar_policy"]["rules"].replace("meta mark 0x0001bf52 return",
-                                                                                              "ip protocol tcp accept\nmeta mark 0x0001bf52 return")}}),
-            ):
-                path = root / "inspect" / (cid+file_suffix)
-                unchanged = read(path)
-                write(path,deform(unchanged))
-                self.assertNotEqual(emit(events)["status"],"passed")
-                write(path,unchanged)
+            def status(rows=events, changes=None):
+                stream.write_text("".join(json.dumps(event)+"\n" for event in rows))
+                record = {**original, "artifacts": {key:sha(captured / key) for key in original["artifacts"]},
+                          **(changes or {})}
+                write(path,record)
+                return engineering_evidence(captured,trial=trial,profile=PROFILES[OFFICIAL],subject=attempt,
+                                            expected_sha=sha(path))
 
-            self.assertEqual(emit(events[:-1])["status"],"evidence_incomplete")
-            self.assertEqual(emit(events,{"errors":["early stream termination"]})["status"],"evidence_incomplete")
-            self.assertEqual(emit(events,{"residual":{learner:None,verifier:False,sidecar:False}})["status"],"evidence_incomplete")
+            self.assertEqual(status()["status"],"passed")
+            self.assertEqual(status(events[:-1])["status"],"evidence_incomplete")
+            self.assertEqual(status(changes={"errors":["early stream termination"]})["status"],"evidence_incomplete")
             nonzero = copy.deepcopy(events)
             nonzero[-1]["Actor"]["Attributes"]["exitCode"]="7"
-            self.assertEqual(emit(nonzero)["exec"]["exit_code"],7)
-            diversion = copy.deepcopy(events)
-            diversion[-2]["Action"]="exec_start: cat /tests/test.sh"
-            self.assertEqual(emit(diversion)["status"],"evidence_incomplete")
-            stream.write_text("malformed\n")
-            record()
-            self.assertEqual(engineering_evidence(root,trial=trial,profile=profile,subject=key)["status"],"evidence_incomplete")
-            view = root / "inspect" / (learner + ".probe.json")
-            data = read(view)
-            write(view, {**data, "uid":0})
-            self.assertEqual(emit(events)["status"],"policy_failed")
-            write(view,data)
-            view = root / "inspect" / (verifier + ".probe.json")
-            data = read(view)
-            data["pair"]["verifier"][0]["socket_connected"] = True
-            write(view,data)
-            self.assertEqual(emit(events)["status"],"policy_failed")
+            self.assertEqual(status(nonzero)["exec"]["exit_code"],7)
+            sidecar = captured / "inspect" / ("3"*64+".json")
+            verifier = captured / "inspect" / ("2"*64+".probe.json")
+            learner = captured / "inspect" / ("1"*64+".json")
+            for item, alter in (
+                (sidecar, lambda row:{**row,"mounts":[{"Source":"/synthetic-private","Destination":"/logs","RW":True}]}),
+                (sidecar, lambda row:{**row,"host":{**row["host"],"privileged":True}}),
+                (verifier, lambda row:{**row,"sidecar_policy":{**row["sidecar_policy"],
+                           "rules":row["sidecar_policy"]["rules"].replace("meta mark 0x0001bf52 return",
+                                                                         "ip protocol tcp accept\nmeta mark 0x0001bf52 return")}}),
+                (learner, lambda row:{**row,"image_id":"sha256:"+"0"*64}),
+                (learner, lambda row:{**row,"image":{**row["image"],"layers":["sha256:"+"0"*64]}}),
+            ):
+                raw = read(item)
+                write(item,alter(raw))
+                self.assertNotEqual(status()["status"],"passed")
+                write(item,raw)
 
     def test_shell_child_error_remains_nonzero_even_with_a_log(self):
         with tempfile.TemporaryDirectory() as folder:

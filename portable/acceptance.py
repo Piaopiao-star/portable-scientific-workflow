@@ -11,9 +11,11 @@ import subprocess
 import sys
 from uuid import UUID
 
+from .evidence_origin import current, evidence_origin, operational_status, require_origin
 from .harbor_observer import HARBOR_DOCKER, SIDECAR_ASSETS, STATIC_COMPOSE, engineering_evidence, observe
 from .readiness import VerifiedEvidence, subject
 from .profiles import from_seal
+from .native_build import install_shim, role_contracts
 from .images import ROOT, docker_ready, local_docker_env
 from .integrity import HASH, OUTPUT_CAP, Invalid, identity, inventory, read, real_directory, sha, subtree, verify, write
 from .workflow import check_seal
@@ -24,6 +26,10 @@ TRIAL_AGENTS = {"oracle": "oracle", "nop": "nop", INGEST_SELECTOR: "submission-i
 
 NATIVE_SIDECAR_REF = "harbor-prebuilt:harbor-docker-egress-control-sidecar--1486b700c7214c87"
 HARBOR_RUNTIME_FILES = {
+    "environments/definition.py": "6bb4a9bb5747fd3c8dcc92dfa57f4637749fef1dbf3adf932e7400dbe6b0e3ff",
+    "models/task/verifier_mode.py": "9117b1ad53a7091d7c327361db50c57bdf062d602134f11d2747967728a48ad2",
+    "trial/trial.py": "ae1ad82f754f4659f7b9734daf98580133639ed0ea3588af5958da5e577ebf86",
+    HARBOR_DOCKER + "runtime.py": "4d483a7c3659a01a354269ae0055d11204e1bf91818bc35ec8e456de1a8a446c",
     "models/trial/config.py": "ef17f1ac8fa23c76e4a8e6e68dc1ed5424223e4db3de91a9091ebf3c1e9ebffe",
     HARBOR_DOCKER + "docker.py": "d71471e481c37c41031058b7e106b933d37b663e48399f8cd6a29bd86f148652",
     HARBOR_DOCKER + SIDECAR_ASSETS + "Dockerfile": "a2385dd6b3eee6e04c49b467df84ed2a273fd402a9cdd404a64fb535e9b26ff7",
@@ -278,7 +284,7 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
     observation = destination / (name + "-runtime")
     tmp = observation / "tmp"
     tmp.mkdir(mode=0o700, parents=True)
-    env = harbor_env(tmp)
+    env = install_shim(observation, harbor_env(tmp), attempt_subject)
     resolved = subprocess.check_output([sys.executable, "-I", "-c",
                                        "import tempfile; print(tempfile.gettempdir())"],
                                       text=True, env=env).strip()
@@ -302,15 +308,16 @@ def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_s
             exit_code = error.returncode
     write(command_result, {"subject": attempt_subject, "exit": exit_code, "error": failure,
                            "started_utc": started, "finished_utc": datetime.now(timezone.utc).isoformat(),
-                           "harbor_runtime_files": HARBOR_RUNTIME_FILES, "command_sha256": sha(destination / (name + "-command.json"))})
+                           "harbor_runtime_files": HARBOR_RUNTIME_FILES, "command_sha256": sha(destination / (name + "-command.json")),
+                           "execution_origin": attempt_subject["execution_origin"]})
     report = observation / "observer.json"
     return {"observer_sha256": sha(report) if report.is_file() else None,
             "command_result_sha256": sha(command_result)}
 
 
-def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id):
+def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id, origin=None, task=None, original_task=None):
     native = None
-    if {"environment", "environment/Dockerfile"} <= seal["task"].keys():
+    if task is not None and {"environment", "environment/Dockerfile"} <= seal["task"].keys():
         def file_map(root, destination):
             return {f"{destination}/{name}": row["sha256"] for name, row in subtree(seal["task"], root).items()
                     if row["type"] == "file"}
@@ -318,14 +325,21 @@ def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=Non
         learner = file_map("environment/public", "/task")
         if agent == "oracle":
             learner.update(file_map("solution", "/solution"))
+        verifier = file_map("tests", "/tests")
+        if "tests/Dockerfile" in seal["task"]:
+            for build_only in ("/tests/Dockerfile", "/tests/requirements.txt", "/tests/.dockerignore"):
+                verifier.pop(build_only, None)
         native = {"engine": engine_id, "task_context": identity(subtree(seal["task"], "environment")),
                   "dockerfile_sha256": seal["task"]["environment/Dockerfile"]["sha256"],
                   "instruction_sha256": seal["hashes"]["instruction"], "sidecar_ref": NATIVE_SIDECAR_REF,
-                  "learner": learner, "verifier": file_map("tests", "/tests")}
+                  "learner": learner, "verifier": verifier,
+                  "task_path": str(original_task or task), "definitions": role_contracts(task, seal["task"]),
+                  "base_diff_ids": read(ROOT / "locks/base-rootfs.json")["diff_ids"]}
         if output_files is not None:
             native["output_content"] = {f"/submission/output/{item['path']}": item["sha256"] for item in bytes_only(output_files)}
     return {**subject(seal, run_id), "agent_selector": agent, "phase": phase,
-            "output_identity": output, "docker_engine_id": engine_id, "native_contract": native}
+            "output_identity": output, "docker_engine_id": engine_id, "native_contract": native,
+            "execution_origin": current() if origin is None else origin}
 
 
 def check_trial_engineering(destination, name, observed, attempt, trial, profile):
@@ -334,6 +348,7 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
         if sha(report) != observed["command_result_sha256"]:
             raise Invalid("Harbor command outcome digest changed")
         command_result = read(report)
+        require_origin(attempt["execution_origin"], command_result)
         if (command_result["subject"] != attempt or command_result["exit"] != 0 or command_result["error"]
                 or command_result["command_sha256"] != sha(destination / (name + "-command.json"))
                 or not observed["observer_sha256"]):
@@ -363,10 +378,11 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
         return {"status": "evidence_incomplete", "reason": str(error)}
 
 
-def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=None):
+def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=None, task=None):
     if sha(destination / "receipt.json") != expected:
         raise Invalid("Harbor acceptance differs from the trusted receipt")
     result = read(destination / "receipt.json")
+    scope = evidence_origin(result)
     binding = subject(seal, run_id)
     if (result.get("producer") != "harbor_engineering_acceptance_v2" or result.get("subject") != binding
             or (engine_id is not None and result.get("docker_engine_id") != engine_id)
@@ -394,14 +410,14 @@ def verify_baselines_receipt(destination, seal, run_id, expected, *, engine_id=N
                 or raw.get("task_checksum") != row["task_checksum"] or raw.get("task_name") != row["task_name"]
                 or summary["reward"] != reward or any(row[key] != value for key, value in summary.items())):
             raise Invalid("Harbor acceptance summary does not agree with its raw trial")
-        attempt = attempt_subject(seal, run_id, agent, "baselines/" + agent, engine_id=result["docker_engine_id"])
+        attempt = attempt_subject(seal, run_id, agent, "baselines/" + agent, engine_id=result["docker_engine_id"], origin=scope, task=task, original_task=raw["task_id"]["path"])
         engineering = check_trial_engineering(destination, agent, row["engine_observation"], attempt,
                                               row["trial"], from_seal(seal))
         if engineering["status"] != "passed" or engineering != row["engineering"]:
             raise Invalid("Harbor acceptance did not pass independent engineering policy")
     oracle = destination / "jobs/oracle" / result["trials"]["oracle"]["trial"] / "artifacts/output"
     verify(oracle, result["oracle_output"], cap=OUTPUT_CAP)
-    return VerifiedEvidence("runtime_reproduction", "passed", expected, binding)
+    return VerifiedEvidence("runtime_reproduction", operational_status(scope), expected, binding, scope)
 
 
 def require_engine(expected):
@@ -428,7 +444,7 @@ def baselines(run, runtime, destination, *, engine_id, run_id=None):
             raise Invalid("Harbor ALL lint reported findings")
         results = {}
         for name, expected in (("oracle", 1), ("nop", 0)):
-            attempt = attempt_subject(seal, run_id, name, "baselines/" + name, engine_id=engine_id)
+            attempt = attempt_subject(seal, run_id, name, "baselines/" + name, engine_id=engine_id, task=task)
             observations = run_trial(executable, task, destination, name, name, attempt_subject=attempt)
             results[name] = trial_result(destination / "jobs" / name, expected, agent=name,
                                          task=task, task_source=task_source)
@@ -439,11 +455,12 @@ def baselines(run, runtime, destination, *, engine_id, run_id=None):
                 write(destination / "receipt.json", {"status": gate["status"], "trials": results,
                       "remaining_phases": {"nop": "not_run", "frozen_output_ingest": "not_run"} if name == "oracle"
                       else {"frozen_output_ingest": "not_run"},
-                      "producer": "harbor_engineering_acceptance_v2", "subject": subject(seal, run_id)})
+                      "producer": "harbor_engineering_acceptance_v2", "subject": subject(seal, run_id),
+                      "execution_origin": current()})
                 raise Invalid(f"Harbor {name} engineering {gate['status']}: {gate['reason']}")
     check_seal(run)
     oracle = destination / "jobs/oracle" / results["oracle"]["trial"] / "artifacts/output"
-    result = {"status": "passed", "producer": "harbor_engineering_acceptance_v2",
+    result = {"status": "passed", "execution_origin": current(), "producer": "harbor_engineering_acceptance_v2",
               "subject": subject(seal, run_id), "task_identity": seal["task_identity"], "harbor": "0.28.0",
               "profile": from_seal(seal).receipt(), "source": seal.get("source"),
               "docker_engine_id": engine_id, "lint_sha256": sha(destination / "lint.json"), "trials": results,
@@ -469,7 +486,7 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     verify(stage, entries, cap=OUTPUT_CAP)
     write(destination / "output-manifest.json", entries)
     attempt = attempt_subject(seal, run_id or run.name, INGEST_SELECTOR, kind,
-                              output=identity(entries), output_files=entries, engine_id=engine_id)
+                              output=identity(entries), output_files=entries, engine_id=engine_id, task=task)
     with verifier_serial(runtime):
         observation = run_trial(executable, task, destination, INGEST_SELECTOR, "submission",
                                 ("--ak", f"submission_dir={stage}"),
@@ -489,7 +506,8 @@ def ingest(run, runtime, destination, output, expected=None, *, kind, engine_id,
     if origin is not None:
         result["origin"] = origin
     gate = check_trial_engineering(destination, "submission", observation, attempt, result["trial"], from_seal(seal))
-    result.update(status=gate["status"], engineering=gate, subject=attempt, producer="harbor_output_ingest_v2")
+    result.update(status=gate["status"], engineering=gate, subject=attempt, producer="harbor_output_ingest_v2",
+                  execution_origin=current())
     write(destination / "receipt.json", result)
     if gate["status"] != "passed":
         raise Invalid(f"Harbor ingest engineering {gate['status']}: {gate['reason']}")

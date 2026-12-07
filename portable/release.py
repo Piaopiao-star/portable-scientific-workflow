@@ -42,6 +42,28 @@ MAC_VALIDATION = [
     *[["cmp", "dist/candidate-mac-first/" + name, "dist/candidate-mac-second/" + name]
       for name in ("portable-scientific-workflow-v0.2.0.tar.gz", "CANDIDATE.json", "SHA256SUMS")],
 ]
+MAC_ENGINEERING_RUN = "runs/engineering-B"
+MAC_ENGINEERING_ARCHIVE = "runs/engineering-B-delivery"
+MAC_ENGINEERING_WORKFLOW = ["./scripts/workflow"]
+MAC_ENGINEERING_VALIDATION = [
+    [*MAC_ENGINEERING_WORKFLOW, "engineering-import-prepared", "--run", MAC_ENGINEERING_RUN,
+     "--prepared-run", "runs/repro-second-prepare", "--prepare-receipt-sha256", "<B_PREPARE_SHA256>",
+     "--prepared-seal-sha256", "<B_SEAL_SHA256>", *MAC_RUNTIME],
+    *[[*MAC_ENGINEERING_WORKFLOW, phase, "--run", MAC_ENGINEERING_RUN, *MAC_RUNTIME]
+      for phase in ("validate-official", "prepare-helper", "build", "accept", "public-export",
+                    "fixture-public", "oracle-output-ingest")],
+    [*MAC_ENGINEERING_WORKFLOW, "archive", "--run", MAC_ENGINEERING_RUN,
+     "--delivery-root", MAC_ENGINEERING_ARCHIVE, *MAC_RUNTIME],
+    [*MAC_ENGINEERING_WORKFLOW, "verify-archive", "--archive-root", MAC_ENGINEERING_ARCHIVE,
+     "--expected-manifest-sha256", "<B_ARCHIVE_SHA256>", *MAC_RUNTIME],
+    *[["./scripts/package-release", "--version", "v0.2.0", "--output", output, "--repro-run-root",
+       MAC_ENGINEERING_RUN, "--evidence-root", "evidence-local", "--official-receipt-sha256",
+       "<B_OFFICIAL_RECEIPT_SHA256>", "--delivery-archive-root", MAC_ENGINEERING_ARCHIVE,
+       "--delivery-manifest-sha256", "<B_ARCHIVE_SHA256>", *MAC_RUNTIME]
+      for output in ("dist/candidate-workflow-first", "dist/candidate-workflow-second")],
+    *[["cmp", "dist/candidate-workflow-first/" + name, "dist/candidate-workflow-second/" + name]
+      for name in ("portable-scientific-workflow-v0.2.0.tar.gz", "CANDIDATE.json", "SHA256SUMS")],
+]
 FORBIDDEN = re.compile(rb"/(?:Users/[^/\s]+|home/luchengxuan|private/tmp/pp-mac-)|orca_session_id:[0-9a-f]{8}-|"
                        rb"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{40,}\.")
 
@@ -287,9 +309,11 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
                 if known and (known.digest != digest or known.status != row["status"]):
                     raise Invalid("candidate and archive proofs for one axis disagree")
                 if not known:
-                    evidence.append(VerifiedEvidence(axis, row["status"], digest, archived["subject"]))
+                    evidence.append(VerifiedEvidence(axis, row["status"], digest, archived["subject"],
+                                                     archived["execution_origin"] if axis in {"runtime_reproduction", "network_isolation"}
+                                                     else "controller_static"))
         checks["archive"] = {"status": "passed", "receipt_sha256": delivery_manifest_sha256,
-                             "outcome": archived["outcome"]}
+                             "outcome": archived["outcome"], "execution_origin": archived["execution_origin"]}
     if seal is not None:
         risk = assessment(seal)
         checks["public_risk"] = {"status": risk["reason"], "evidence_sha256": risk["evidence"]}
@@ -306,6 +330,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
               "official_ci_compatibility": "not_run", "upstream_ci_resolution": "docker_unpinned",
               "tested_harbor_versions": [],
               "mac_validation_argv": MAC_VALIDATION,
+              "mac_engineering_validation_argv": MAC_ENGINEERING_VALIDATION,
               "mac_validation_inputs": {
                   "LOCAL_SEED_FILE": "new private 32-lowercase-hex seed reused for the second prepare; compare task inventories/hashes/data before building",
                   "OFFICIAL_RECEIPT_SHA256": "reproduce official's stdout official_receipt_sha256; exact author draft exits 1",

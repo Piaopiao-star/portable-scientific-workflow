@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from portable import acceptance, cli, delivery, readiness
+from portable.evidence_origin import OFFLINE, current, offline_io
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.judge import public_boundary as boundary
 from portable.judge.local_judge import DockerShell, public_manifest
@@ -17,7 +19,7 @@ from portable.judge.public_fixture import verify_public_fixture
 from portable.profiles import OFFICIAL, PROFILES
 from portable.scientific_policy import prevents_admission
 from portable.scientific_review import claim
-from test_repair_748 import ROOT, fixture_run, job_config, synthetic_pins, synthetic_pairs
+from test_repair_748 import ROOT, fixture_run, job_config, observed_clock, synthetic_pins, synthetic_pairs
 
 
 def live_evidence(cid):
@@ -38,11 +40,14 @@ def live_evidence(cid):
     return window, probe, endpoint
 
 
-def fixture_nft_rows():
+def fixture_nft_rows(ranges=("192.168.0.0/16",)):
+    import ipaddress
+
+    ranges = [ipaddress.IPv4Network(net) for net in ranges]
     family, table = {"family":"inet"}, {"family":"inet","table":boundary.TABLE}
     rows = [{"table":{**family,"name":boundary.TABLE}},
             {"set":{**table,"name":"blocked_ipv4","type":"ipv4_addr","flags":["interval"],
-                    "elem":[{"prefix":{"addr":"192.168.0.0","len":16}}]}},
+                    "elem":[{"prefix":{"addr":str(net.network_address),"len":net.prefixlen}} for net in ranges]}},
             {"counter":{**table,"name":"blocked_addresses"}}]
     for chain, rules in boundary.expected_rules().items():
         rows.append({"chain":{**table,"name":chain,"hook":chain,"prio":-310 if chain=="output" else 0,
@@ -52,30 +57,53 @@ def fixture_nft_rows():
     return rows
 
 
+def route_fixture():
+    raw = "en0: flags=1<UP,RUNNING>\n inet 192.168.1.10 netmask 0xffffff00\n inet 104.18.10.20 netmask 0xffffffff\n"
+    routes = "Internet:\nDestination Gateway Flags Netif Expire\ndefault 192.168.1.1 UG en0\n192.168.1 link#4 U en0\n"
+    def samples(stamp):
+        return [{"start":observed_clock(stamp+i*.1),"end":observed_clock(stamp+i*.1+.05),
+                 "schema":boundary.ROUTE_SCHEMA, "ifconfig":raw,"ifindices":{"en0":4},"netstat":routes} for i in range(2)]
+    return samples(.25), samples(4.5)
+
+
+
 def fixture_result(seal, run, build, *, helper="sha256:"+"e"*64):
     cid, holder, network = "a"*64, "b"*64, "c"*64
     window, probe, endpoint = live_evidence(cid)
-    rules = fixture_nft_rows()
+    initial, final = route_fixture()
+    expected = boundary.restricted_ranges(boundary.parse_route_samples(initial).protected, ["172.19.0.0/16"])
+    rules = fixture_nft_rows(expected)
+    token = "f"*32
+    bridge = {"Id":network,"Name":"portable-egress-"+token,"Labels":{boundary.EGRESS_LABEL:token},
+              "Driver":"bridge","Scope":"local","EnableIPv6":False,"Internal":False,
+              "Options":{"com.docker.network.bridge.enable_icc":"false"},
+              "IPAM":{"Config":[{"Subnet":"172.19.0.0/16","Gateway":"172.19.0.1"}]},
+              "Containers":{holder:{"IPv4Address":"172.19.0.2/16"}}}
     proof = {"kernel_rules":rules,"kernel_rules_sha256":identity(rules),
-             "policy_sha256":identity(boundary.nft_policy(["192.168.0.0/16"])),
+             "policy_sha256":identity(boundary.nft_policy(expected)),
+             "execution_origin":OFFLINE,"attempt_token":token,"engine_id":build["docker_engine_id"],
+             "namespace_before":"net:[42]","namespace_after":"net:[42]","route_initial":initial,"route_final":final,
+             "bridge_initial":bridge,"bridge_final":bridge,
              "producer": "live_docker_namespace_public_egress_v1", "helper_image": helper, "netns": "net:[42]",
-             "excluded_routes": ["192.168.0.0/16"], "excluded_routes_sha256": identity(["192.168.0.0/16"]),
+             "excluded_routes": expected, "excluded_routes_sha256": identity(expected),
              "probe": probe["public_egress"], "host_canary": {"endpoint": endpoint, "host_positive": True, "learner_denied": True},
              "deny_counter_increased": True, "namespace_owner_id": holder, "network_id": network}
     cleanup = {"matched_ids": [cid], "residual_ids": [], "public_boundary": {
         "containers": {"selected": [holder], "remaining":[]}, "networks": {"selected": [network], "remaining":[]}}}
-    return {"public_live_window": window, "container": {"image":build["image_id"], "id":cid, "user":"1000:1000"},
+    return {"public_live_window": window, "container": {"image":build["image_id"], "id":cid, "user":"1000:1000", "attempt_token":token,
+                                                   "host_config":{"NetworkMode":"container:"+holder}},
             "probe": probe, "public_transport": proof}, cleanup
 
 
 class PublicEntryTests(unittest.TestCase):
     def test_standalone_entry_exercises_stage_success_failures_and_cleanup(self):
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
             root = Path(scratch).resolve()
             for outcome in ("constructor", "audit", "cleanup", "passed"):
                 run, seal = fixture_run(root, name=outcome)
-                write(run / "prepare.json", {"task_identity": seal["task_identity"], "profile":seal["profile"]})
-                build = {"task_identity": seal["task_identity"], "image_id":"sha256:"+"d"*64, "docker_engine_id":"fixture-engine"}
+                write(run / "prepare.json", {"task_identity": seal["task_identity"], "profile":seal["profile"], "execution_origin":OFFLINE})
+                build = {"task_identity": seal["task_identity"], "image_id":"sha256:"+"d"*64, "docker_engine_id":"fixture-engine",
+                         "execution_origin":OFFLINE}
                 proof, cleanup = fixture_result(seal, run, build)
                 visited = []
                 class Adapter:
@@ -116,7 +144,7 @@ class PublicEntryTests(unittest.TestCase):
                                                          "--phase", "public-boundary-fixture"])
                         self.assertEqual(result["status"], "passed")
                         self.assertEqual(read(run/"reproduction.json")["proofs"]["network_isolation"], sha(result_path))
-                        self.assertEqual(verify_public_fixture(result_path.parent, seal, run.name, sha(result_path), build).status, "passed")
+                        self.assertEqual(verify_public_fixture(result_path.parent, seal, run.name, sha(result_path), build).status, "fixture_only")
                     else:
                         with self.assertRaises(Blocked):
                             cli.run_cli("reproduce", ["--example", "spatial-domain", "--run-root", str(run),
@@ -127,7 +155,7 @@ class PublicEntryTests(unittest.TestCase):
                 self.assertEqual(visited[1:], [] if outcome == "constructor" else ["cleanup"])
 
     def test_fresh_formal_audit_consumes_original_dns_and_terminal_clocks(self):
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
             public = Path(scratch)
             cid = "a"*64
             window, sample, endpoint = live_evidence(cid)
@@ -169,7 +197,10 @@ class PublicEntryTests(unittest.TestCase):
                 holder.netns, holder.denied, holder.gateway = "net:[42]", ["192.168.0.0/16"], "172.19.0.1"
                 holder.network, holder.owner, holder.image_id = "c"*64, "b"*64, "sha256:"+"d"*64
                 holder.rules, holder.ruleset = "synthetic", []
-                holder.routes = boundary.RouteSnapshot(frozenset(), ("192.168.0.1","en0"), (), ())
+                holder.routes = holder.last_routes = boundary.RouteSnapshot(frozenset(), ("192.168.0.1","en0"), (), ())
+                holder.token, holder.engine_id, holder.last_namespace = "f"*32, "fixture-engine", "net:[42]"
+                holder.initial_bridge = holder.last_bridge = {}
+                holder.execution_origin = OFFLINE
                 shell.public_boundary = holder
                 with (patch.object(holder, "check_live"), patch.object(holder, "counter", side_effect=[0, 1]),
                       patch.object(shell, "main_identity", side_effect=[window["before"], terminal]),
@@ -204,8 +235,9 @@ class ScopeAndProtocolTests(unittest.TestCase):
 
     def test_route_protects_concrete_addresses_beneath_proven_tun_transit(self):
         routes = ("Internet:\nDestination Gateway Flags Netif Expire\n"
-                  "default 192.168.1.1 UG en0\n64/2 link#9 U utun6\n0/1 link#9 U utun6\n"
-                  "104.18.1.12 192.168.1.2 UGHS en0\n104.18.2.20 link#9 UHI utun6\n"
+                  "default 192.168.1.1 UG en0\n0/2 link#9 U utun6\n64/2 link#9 U utun6\n"
+                  "128/2 link#9 U utun6\n192/2 link#9 U utun6\n"
+                  "104.18.1.12 192.168.1.1 UGHS en0\n"
                   "192.168.1 link#4 U en0\n198.18/15 link#9 U utun6\n")
         interfaces = ("en0: flags=1<UP,RUNNING>\n inet 192.168.1.5 netmask 0xffffff00\n"
                       " inet 104.18.10.20 netmask 0xffffffff\n"
@@ -217,16 +249,18 @@ class ScopeAndProtocolTests(unittest.TestCase):
         import ipaddress
         def denied_ip(address):
             return any(ipaddress.IPv4Address(address) in ipaddress.IPv4Network(net) for net in denied)
-        for address in ("192.168.1.2","172.20.0.4","198.18.0.2","104.18.10.20","104.18.1.12","104.18.2.20","169.254.169.254"):
+        for address in ("192.168.1.2","172.20.0.4","198.18.0.2","104.18.10.20","169.254.169.254"):
             self.assertTrue(denied_ip(address), address)
-        self.assertFalse(denied_ip("104.20.23.154"))
-        self.assertFalse(denied_ip("1.1.1.1"))
+        for address in ("104.18.1.12","104.20.23.154","1.1.1.1"):
+            self.assertFalse(denied_ip(address), address)
+        for bad in (routes.replace(" U utun6"," Z utun6",1), routes+"default 192.168.1.2 UG en0\n",
+                    routes.replace("64/2 link#9 U utun6","65/2 link#9 U utun6"),
+                    routes.replace("64/2 link#9 U utun6","64/2 link#9 UScg utun6"),
+                    routes+"104.18.2.20 link#9 UHI utun6\n", routes.replace("128/2 link#9 U utun6\n","")):
+            with self.assertRaises(Blocked):
+                boundary.host_routes(bad, interfaces, names)
         with self.assertRaises(Blocked):
-            boundary.host_routes(routes.replace(" U utun6"," Z utun6",1), interfaces, names)
-        with self.assertRaises(Blocked):
-            boundary.host_routes(routes+"default 192.168.1.2 UG en0\n", interfaces, names)
-        protected_wrong, _ = boundary.host_routes(routes, interfaces, {**names,"utun6":8})
-        self.assertIn(ipaddress.IPv4Network("64.0.0.0/2"),protected_wrong)
+            boundary.host_routes(routes, interfaces, {**names,"utun6":8})
 
     def test_nft_initial_semantics_require_dns_then_general_ipv4_transport(self):
         table = {"family":"inet","table":boundary.TABLE}
@@ -264,9 +298,75 @@ class ScopeAndProtocolTests(unittest.TestCase):
                 claim(packet,artifacts)
 
 
-def synthetic_engine_observation(root, name, task, attempt, trial):
+def synthetic_compose(stage, project, role, attempt, *, sidecar=False):
+    from portable.harbor_observer import SIDECAR
+    from portable.judge.public_boundary import NFT_IMAGE
+
+    definition = attempt["native_contract"]["definitions"][role]
+    ref = "hb__" + definition["environment_id"]
+    sandbox = attempt["native_contract"]["task_path"] + "/" + definition["directory"]
+    dynamic = '{"services":{"main":{"cpus":2}}}\n'
+    base_yaml = ('services:\n  main:\n    build:\n      context: ${CONTEXT_DIR}\n'
+                 '    pull_policy: build\n    command: [ "sh", "-c", "sleep infinity" ]\n')
+    sidecar_yaml = ('services:\n  harbor-docker-egress-control-sidecar:\n    image: ${EGRESS_CONTROL_SIDECAR_IMAGE_NAME}\n'
+        '    entrypoint: ["/opt/egress-sidecar/entrypoint.sh"]\n    init: true\n    environment:\n'
+        '      EGRESS_CONTROL_INITIAL_NETWORK_MODE: ${EGRESS_CONTROL_INITIAL_NETWORK_MODE:-public}\n'
+        '      EGRESS_CONTROL_INITIAL_ALLOWED_HOSTS: ${EGRESS_CONTROL_INITIAL_ALLOWED_HOSTS:-}\n'
+        '    cap_add:\n      - NET_ADMIN\n      - NET_RAW\n    healthcheck:\n'
+        '      test: ["CMD", "test", "-f", "/tmp/harbor-docker-egress-control-sidecar.ready"]\n'
+        '      interval: 1s\n      timeout: 5s\n      retries: 30\n')
+
+    def config(layer_ids):
+        body = json.dumps({"os":"linux","architecture":"arm64","rootfs":{"type":"layers","diff_ids":layer_ids}}).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        return {"id":"sha256:"+digest,"diff_ids":layer_ids,"config_sha256":digest}, body
+
+    image, raw = config([*attempt["native_contract"]["base_diff_ids"],"sha256:"+"d"*64])
+    base = {"registry_ref":NFT_IMAGE,"id":"sha256:"+"8"*64,"platform":"linux/arm64","layers":["sha256:"+"9"*64]}
+    ancillary, ancillary_raw = config([*base["layers"],"sha256:"+"e"*64])
+    sidecar_ref = attempt["native_contract"]["sidecar_ref"]
+    sources = [("/locked/harbor/environments/docker/docker-compose-build.yaml","static",base_yaml)]
+    if sidecar:
+        sources.append(("/locked/harbor/environments/docker/docker-compose-egress-control.yaml","static",sidecar_yaml))
+    sources.append((str(stage/"tmp/mock"/(project+"-docker-compose-resources.json")),"generated",dynamic))
+    filenames = [name for name, _, _ in sources]
+    for op in ("build","up"):
+        root = stage / "compose-capture" / project / op
+        root.mkdir(parents=True)
+        files = []
+        for i, (path, kind, text) in enumerate(sources):
+            archived = f"input-{i:02d}." + ("json" if kind=="generated" else "yaml")
+            (root/archived).write_text(text)
+            files.append({"file":path,"kind":kind,"artifact":archived,"sha256":sha(root/archived)})
+        services = {"main":{"image":ref,"pull_policy":"build","build":{"context":sandbox}}}
+        if sidecar:
+            services[SIDECAR] = {"image":sidecar_ref}
+        write(root/"resolved.json",{"name":project,"services":services})
+        argv = ["compose","--project-name",project,"--project-directory",sandbox]
+        for path in filenames:
+            argv.extend(["-f",path])
+        argv.extend([op] if op=="build" else ["up","--detach","--wait"])
+        write(root/"before.json",{"argv":argv,"cwd":sandbox,"files":files,"resolved_sha256":sha(root/"resolved.json"),
+                                 "engine":attempt["docker_engine_id"],"context":definition["entries"],
+                                 "operation":op,"execution_origin":OFFLINE})
+        (root/"image-config.json").write_bytes(raw)
+        holder = None
+        if sidecar:
+            (root/"sidecar").mkdir()
+            (root/"sidecar/image-config.json").write_bytes(ancillary_raw)
+            holder={"base":base,"derived":{**ancillary,"ref":sidecar_ref}}
+        write(root/"completed.json",{"image":{**image,"ref":ref},"exit":0,"sidecar":holder,
+                                     "before_sha256":sha(root/"before.json"),"execution_origin":OFFLINE})
+    main = {"id":image["id"],"lookup_id":image["id"],"ref":ref,"os":"linux","architecture":"arm64","layers":image["diff_ids"]}
+    helper = {"id":ancillary["id"],"lookup_id":ancillary["id"],"ref":sidecar_ref,
+              "os":"linux","architecture":"arm64","layers":ancillary["diff_ids"],"base_layers":base["layers"]}
+    return main, helper, filenames
+
+
+
+def synthetic_engine_observation(root, name, task, attempt, trial, *, include_sidecar=False):
     """Produce the external Engine event stream and inspect stand-ins for one native trial."""
-    from portable.harbor_observer import METHOD, PROJECT_KEY, SERVICE_KEY, STATIC_COMPOSE, observer_policy_digest, projects
+    from portable.harbor_observer import METHOD, PROJECT_KEY, SERVICE_KEY, SIDECAR, SIDECAR_CONTENT, native_policy_text, observer_policy_digest, projects
 
     contract = attempt["native_contract"]
     stage = root / f"{name}-runtime"
@@ -274,20 +374,17 @@ def synthetic_engine_observation(root, name, task, attempt, trial):
     inspections = {}
     for index, (project, role) in enumerate(projects(trial).items(), 1):
         cid = str(index)*64
-        ref = "hb__"+project
-        image_id = "sha256:"+cid
         verifier = role == "verifier"
+        use_holder = verifier and include_sidecar
+        image, helper, filenames = synthetic_compose(stage,project,role,attempt,sidecar=use_holder)
+        ref = image["ref"]
         ram = (2 if verifier else 8)*1024**3
         cpus = 2 if verifier else 4
         row = {"project":project,"service":"main","container_id":cid,"user":"root" if verifier else "solver","mounts":[],
-               "image_id":image_id,"image":{"ref":ref,"id":image_id,"lookup_id":image_id,"os":"linux","architecture":"arm64",
-                                            "layers":["sha256:"+"d"*64]},
-               "compose":{**{key:contract[key] for key in ("engine","task_context","dockerfile_sha256","instruction_sha256")},
-                          "static":{"docker-compose-build.yaml":STATIC_COMPOSE["docker-compose-build.yaml"]},
-                          "generated":{"docker-compose-resources.json":"c"*64}},
-               "host":{"binds":[],"pid_mode":"","port_bindings":{},"cap_add":[],"privileged":False,"devices":[],
+               "image_id":image["id"],"image":image,"compose_files":filenames,
+               "host":{"binds":[],"pid_mode":"","ipc_mode":"private","port_bindings":{},"cap_add":[],"privileged":False,"devices":[],
                        "device_requests":[],"ram_limit_bytes":ram,"memory_plus_swap_limit_bytes":2*ram,"cpu_nanos":cpus*10**9,
-                       "network_mode":"none" if verifier else "bridge"}}
+                       "network_mode":"container:"+"3"*64 if use_holder else "none" if verifier else "bridge"}}
         write(stage/"inspect"/f"{cid}.json",row)
         attributes = {PROJECT_KEY:project,SERVICE_KEY:"main","image":ref}
         rows.append({"Action":"start","Actor":{"ID":cid,"Attributes":attributes},"timeNano":1})
@@ -310,12 +407,29 @@ def synthetic_engine_observation(root, name, task, attempt, trial):
             nonce = "e"*32
             context = {"subject_sha256":identity(attempt),"trial":trial,"container_id":cid,"role":role,"method":METHOD,
                        "observer_policy_sha256":observer_policy_digest(),"nonce":nonce}
-            probe["pair"] = synthetic_pairs(context)
+            probe["pair"] = synthetic_pairs(context, probe["netns"])
+            if use_holder:
+                holder_id = "3"*64
+                holder = {**row,"service":SIDECAR,"container_id":holder_id,"image":helper,"image_id":helper["id"],
+                          "host":{**row["host"],"cap_add":["NET_ADMIN","NET_RAW"],"network_mode":"bridge",
+                                  "ram_limit_bytes":0,"memory_plus_swap_limit_bytes":0,"cpu_nanos":0}}
+                write(stage/"inspect"/f"{holder_id}.json",holder)
+                write(stage/"inspect"/f"{holder_id}.probe.json",{"netns":probe["netns"]})
+                rows.append({"Action":"start","Actor":{"ID":holder_id,"Attributes":{**attributes,SERVICE_KEY:SIDECAR,
+                             "image":helper["ref"]}},"timeNano":1})
+                inspections[holder_id] = False
+                probe["sidecar_policy"] = {"container_id":holder_id,"content":SIDECAR_CONTENT,"allowlist":"",
+                                           "resolver":"127.0.0.11","rules":"\n".join(native_policy_text("127.0.0.11"))}
             exec_events("python observed "+nonce,"pair")
             exec_events("bash -c (/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1","verifier")
         else:
             probe["verifier_tls"] = {"host":pin["host"],"sni":pin["host"],"port":443,"peer":pin["ip"],"connected":True,
-                                     "tls_verified":True,"status":200,"started":3,"ended":4}
+                                     "tls_verified":True,"socket_connected":True,"status":200,"started":3,"ended":4,
+                                     "started_monotonic":100,"ended_monotonic":101,"clock_domain":"docker-linux-local-monotonic-v1"}
+            proc = {"id":cid,"pid":121,"netns":probe["netns"],"running":True,"started_at":"fixture"}
+            probe["learner_window"] = {"before":proc,"after":proc,"origin_clock":observed_clock(.5),
+                                       "reserve_clock":observed_clock(2.5),"dispatch_clock":observed_clock(2.75),
+                                       "collected_clock":observed_clock(4.25),"terminal_clock":observed_clock(4.5)}
             if name == "oracle":
                 exec_events("bash -c (/solution/solve.sh) > /logs/agent/oracle.txt 2>&1","oracle")
         write(stage/"inspect"/f"{cid}.probe.json",probe)
@@ -329,13 +443,13 @@ def synthetic_engine_observation(root, name, task, attempt, trial):
     write(receipt, {"argv":["/fixture/harbor", *acceptance.trial_command(task, job, name, name)],"tempfile_gettempdir":controlled_tmp})
     result = root/f"{name}-command-result.json"
     write(result, {"subject":attempt,"exit":0,"error":None,"command_sha256":sha(receipt),
-                   "harbor_runtime_files":acceptance.HARBOR_RUNTIME_FILES,
+                   "harbor_runtime_files":acceptance.HARBOR_RUNTIME_FILES,"execution_origin":OFFLINE,
                    "started_utc":"2026-12-07T00:00:00Z","finished_utc":"2026-12-07T00:02:00Z"})
     observer = stage/"observer.json"
     write(observer, {"producer":"docker_engine_live_observer_v2","subject":attempt,"engine":contract["engine"],"stream_open":True,
-                     "errors":[],"temporary_files_observed":["tmp/made-by-trial/docker-compose-resources.json"],
+                     "execution_origin":OFFLINE,"errors":[],"temporary_files_observed":["tmp/made-by-trial/docker-compose-resources.json"],
                      "inspections":list(inspections),"residual":inspections,"tempdir":controlled_tmp,
-                     "artifacts":{p.relative_to(stage).as_posix():sha(p) for p in (stream,*sorted((stage/"inspect").glob("*")))}})
+                     "artifacts":{p.relative_to(stage).as_posix():sha(p) for p in (stream,*sorted((stage/"inspect").glob("*")),*(p for p in (stage/"compose-capture").rglob("*") if p.is_file()))}})
     return {"observer_sha256":sha(observer),"command_result_sha256":sha(result)}
 
 
@@ -361,7 +475,7 @@ def synthetic_native_baselines(run, _runtime, destination, *, engine_id, run_id=
         write(job/"result.json", {"schema_version":1,"n_total_trials":1,"started_at":"2026-12-07T00:00:00",
              "finished_at":"2026-12-07T00:01:00","stats":{"n_completed_trials":1,"n_errored_trials":0,
              "n_cancelled_trials":0,"n_retries":0}})
-        frozen = acceptance.attempt_subject(seal,run_id,name,"baselines/"+name,engine_id=engine_id)
+        frozen = acceptance.attempt_subject(seal,run_id,name,"baselines/"+name,engine_id=engine_id,task=task)
         observations = synthetic_engine_observation(destination,name,task,frozen,trial)
         observed = acceptance.check_trial_engineering(destination,name,observations,frozen,trial,PROFILES[OFFICIAL])
         if observed["status"] != "passed":
@@ -371,7 +485,7 @@ def synthetic_native_baselines(run, _runtime, destination, *, engine_id, run_id=
 
     output = destination/"jobs/oracle/Frozen__ABC/artifacts/output"
     output.mkdir(parents=True)
-    result = {"producer":"harbor_engineering_acceptance_v2","status":"passed","subject":readiness.subject(seal,run_id),
+    result = {"producer":"harbor_engineering_acceptance_v2","status":"passed","subject":readiness.subject(seal,run_id),"execution_origin":OFFLINE,
               "docker_engine_id":engine_id,"lint_sha256":sha(destination/"lint.json"),"trials":trials,
               "oracle_output":inventory(output)}
     write(destination/"receipt.json",result)
@@ -384,29 +498,45 @@ class TechnicalClosureTests(unittest.TestCase):
         from portable.integrity import inventory
         from test_repair_748 import state_for
         runtime = ROOT/".runtime"
-        with tempfile.TemporaryDirectory() as scratch:
+        with tempfile.TemporaryDirectory() as scratch, offline_io():
             root = Path(scratch).resolve()
             for entry in ("reproduce","workflow"):
-                run,seal = fixture_run(root,name=entry)
+                prepared,seal = fixture_run(root,name=entry if entry=="reproduce" else "prepare-B", example_name="spatial-domain")
+                run = prepared if entry == "reproduce" else root/entry
+                write(prepared/"scientific-controls/metrics.json",{"fixture":"offline only"})
+                write(prepared/"scientific-equivalence/RESULT.json",{"fixture":"offline only"})
+                (prepared/"prepare.log").write_text("Offline construction.")
+                (prepared/"scientific-controls.log").write_text("Not scientific evidence.")
+                write(prepared/"prepare.json", {"task_identity":seal["task_identity"],"profile":seal["profile"],
+                      "backend":seal["backend"],"seal_file_sha256":sha(prepared/"frozen/seal.json"),
+                      "prepare_log_sha256":sha(prepared/"prepare.log"),"controls_log_sha256":sha(prepared/"scientific-controls.log"),
+                      "execution_origin":OFFLINE,"source":seal["source"],"data":seal["data"],"status":"passed",
+                      "run_kind":"example_preparation","original_sources":29,"public_identity":seal["hashes"]["public"],
+                      "private_manifest_sha256":sha(prepared/"private/manifest.json"),
+                      "science_controls_sha256":sha(prepared/"scientific-controls/metrics.json"),
+                      "scientific_equivalence_sha256":sha(prepared/"scientific-equivalence/RESULT.json")})
+                if entry == "workflow":
+                    argv=["engineering-import-prepared","--run",str(run),"--prepared-run",str(prepared),
+                          "--prepared-seal-sha256",sha(prepared/"frozen/seal.json"),
+                          "--prepare-receipt-sha256",sha(prepared/"prepare.json")]
+                    with self.assertRaises(Invalid):
+                        cli.run_cli("workflow", [*argv[:-1],"0"*64])
+                    result = cli.run_cli("workflow",argv)
+                    self.assertEqual(result["role_backed"],False)
+                    self.assertEqual(read(run/"state.json")["proof"],{})
+                    for command in ("score","scientific-review-export","revision"):
+                        extra = ["--reason","not allowed"] if command=="revision" else []
+                        with self.assertRaises(Blocked):
+                            cli.run_cli("workflow",[command,"--run",str(run),*extra])
                 task = run/"frozen/task"
                 build = {"task_identity":seal["task_identity"],"status":"passed","profile":seal["profile"],"source":seal["source"],
                          "image_id":"sha256:"+"d"*64,"docker_engine_id":"fixture-engine",
-                         "context_sha256":identity(inventory(task/"environment")),"dockerfile_sha256":sha(task/"environment/Dockerfile"),
+                         "execution_origin":OFFLINE,"context_sha256":identity(inventory(task/"environment")),"dockerfile_sha256":sha(task/"environment/Dockerfile"),
                          "base":read(ROOT/"locks/upstream.json")["base_image"],
                          "base_config_sha256":sha(ROOT/"locks/base-rootfs.json")}
                 common = ["--run-root",str(run),"--example","spatial-domain","--runtime-root",str(runtime)]
                 cli_run = ["--run",str(run),"--runtime-root",str(runtime)]
-                if entry == "workflow":
-                    write(run/"config.json", {"test":"only"})
-                    state=state_for(run,seal)
-                    state["config_sha256"]=sha(run/"config.json")
-                    state["revision"]=1
-                    state["history"]=[]
-                    write(run/"state.json", state)
-                    run_id = state["id"]
-                else:
-                    run_id = run.name
-                    write(run/"prepare.json", {"task_identity":seal["task_identity"],"profile":seal["profile"]})
+                run_id = read(run/"state.json")["id"] if entry == "workflow" else run.name
                 def build_external(_task,_seal,destination):
                     write(destination/"receipt.json",build)
                     write(destination/"cleanup.json",{"residual_ids":[]})
@@ -453,7 +583,14 @@ class TechnicalClosureTests(unittest.TestCase):
                 receipt=cli.run_cli("workflow",["archive",*cli_run,"--delivery-root",str(archive)])
                 digest=receipt["manifest_sha256"]
                 verified=cli.run_cli("workflow",["verify-archive","--archive-root",str(archive),"--expected-manifest-sha256",digest])
-                self.assertTrue(verified["readiness"]["technical_delivery_ready"], verified)
+                self.assertFalse(verified["readiness"]["technical_delivery_ready"], verified)
+                self.assertEqual(verified["execution_origin"],OFFLINE)
+                self.assertEqual(verified["readiness"]["axes"]["runtime_reproduction"]["status"],"fixture_only")
+                self.assertEqual(verified["readiness"]["axes"]["network_isolation"]["status"],"fixture_only")
+                normal = json.loads(subprocess.check_output([str(ROOT/"scripts/workflow"),"verify-archive","--archive-root",
+                                                            str(archive),"--expected-manifest-sha256",digest], cwd=ROOT))
+                self.assertFalse(normal["readiness"]["technical_delivery_ready"])
+                self.assertEqual(normal["execution_origin"],OFFLINE)
                 self.assertFalse(verified["readiness"]["submission_ready"])
                 self.assertFalse(verified["readiness"]["example_science_ready"])
                 self.assertEqual(verified["readiness"]["axes"]["scientific_validity"]["reason"],"blocked_public_label_recovery")
@@ -461,9 +598,9 @@ class TechnicalClosureTests(unittest.TestCase):
                     delivery.verify_archive(archive,"0"*64)
                 status=root/f"{entry}-candidate"
                 if os.environ.get("PORTABLE_E48_TEST_PACKAGE_OUTPUT") == "1":
-                    candidate=cli.run_cli("package-release",["--version","v0.2.0","--output",str(status),"--repro-run-root",str(run),
-                          "--delivery-archive-root",str(archive),"--delivery-manifest-sha256",digest])
-                    self.assertTrue(candidate["readiness"]["technical_delivery_ready"])
+                    candidate=json.loads(subprocess.check_output([str(ROOT/"scripts/package-release"),"--version","v0.2.0","--output",str(status),"--repro-run-root",str(run),
+                          "--delivery-archive-root",str(archive),"--delivery-manifest-sha256",digest],cwd=ROOT))
+                    self.assertFalse(candidate["readiness"]["technical_delivery_ready"])
                     self.assertFalse(candidate["readiness"]["submission_ready"])
                 raw=archive/"evidence"/run_id/"raw"
                 for changed in (raw/"public-helper.json",raw/"acceptance/jobs/nop/config.json"):

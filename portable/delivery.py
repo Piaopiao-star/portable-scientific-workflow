@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import stat
 
+from .evidence_origin import current, evidence_origin, require_origin
 from .integrity import HASH, Invalid, identity, inventory, path_key, read, real_directory, sha, validate, verify, write
 from .official import official_task
 from .profiles import OFFICIAL, from_seal
@@ -20,7 +21,7 @@ RAW_COMPONENTS = ("prepare.json", "prepare.log", "scientific-controls", "scienti
                   "scientific-equivalence", "comparator", "comparator-harbor", "build", "fixture", "fixture.json", "auth-fixture",
                   "acceptance", "oracle-replay", "public", "judge", "score", "score-attempts",
                   "roles", "plan", "phase-status", "state.json", "config.json", "archive.json",
-                  "revisions", "official-validation", "public-boundary-fixture", "public-helper.json", "reproduction.json", "scientific-review-request")
+                  "revisions", "official-validation", "public-boundary-fixture", "public-helper.json", "reproduction.json", "scientific-review-request", "engineering-import.json")
 
 
 def safe_target(output, run):
@@ -224,10 +225,11 @@ def deliver(run, state, output):
                          "origin": origin, "source_sha256": value.get("sha256") if origin else None,
                          "format": kind, "producer": producer, "native_or_derived": lineage,
                          "profile": profile.name, "task_identity": seal["task_identity"], "run_id": run_id}
+    origin = archive_origin(raw)
     readiness = archive_readiness(raw, destination / relative, seal, run_id)
     record = {"schema": 1, "kind": "complete_private_delivery", "run_id": run_id, "outcome": outcome,
               "task_path": relative.as_posix(), "seal_path": (raw / "seal.json").relative_to(destination).as_posix(),
-              "task_identity": seal["task_identity"], "profile": profile.receipt(), "members": members,
+              "task_identity": seal["task_identity"], "profile": profile.receipt(), "members": members, "execution_origin": origin,
               "source": seal.get("source"), "data": data_binding(seal), "readiness": readiness}
     write(destination / ARCHIVE, record)
     digest = sha(destination / ARCHIVE)
@@ -242,7 +244,7 @@ def verify_archive(root, expected):
         raise Invalid("archive manifest does not match external trusted digest")
     record = read(root / ARCHIVE)
     required = {"schema", "kind", "run_id", "outcome", "task_path", "seal_path", "task_identity",
-                "profile", "members", "source", "data", "readiness"}
+                "profile", "members", "source", "data", "readiness", "execution_origin"}
     if (not isinstance(record, dict) or set(record) != required or record["schema"] != 1
             or record["kind"] != "complete_private_delivery" or record["outcome"] not in
             {"easy", "bench_output", "invalid", "incomplete"}):
@@ -302,10 +304,25 @@ def verify_archive(root, expected):
         if scientific_example_excluded(task_path, seal, run=raw,
                                        state=read(raw / "state.json") if (raw / "state.json").is_file() else None):
             raise Invalid("scientific evidence cannot admit this accepted archive")
+    require_origin(archive_origin(raw), record)
     validate_readiness(record["readiness"], expected=archive_readiness(raw, task_path, seal, run_id))
     readiness = archive_readiness(raw, task_path, seal, run_id, verified_archive=expected)
     return {"status": "passed", "readiness": readiness, "manifest_sha256": expected, "task_identity": seal["task_identity"],
-            "outcome": record["outcome"], "members": len(members), "subject": subject(seal, run_id)}
+            "outcome": record["outcome"], "members": len(members), "subject": subject(seal, run_id),
+            "execution_origin": evidence_origin(record)}
+
+
+def archive_origin(raw):
+    for name in ("state.json", "reproduction.json"):
+        path = raw / name
+        if path.is_file():
+            record = read(path)
+            # Pre-provenance records are only accepted for static legacy states.
+            if "execution_origin" not in record and "profile" not in record and not record.get("proof"):
+                continue
+            return evidence_origin(record)
+    return current()
+
 
 
 def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
@@ -316,6 +333,7 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     from .judge.public_fixture import verify_public_fixture
 
     collected = []
+    scope = archive_origin(raw)
     binding = subject(seal, run_id)
     state_path, reproduction = raw / "state.json", raw / "reproduction.json"
     official = runtime = network = build_hash = state = None
@@ -325,6 +343,21 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
         state = read(state_path)
         if state.get("id") != run_id or state.get("task_identity") != seal["task_identity"]:
             raise Invalid("archived run state does not match the task")
+        origin_record = raw / "engineering-import.json"
+        if (state.get("engineering_only") or origin_record.exists() or origin_record.is_symlink()
+                or state.get("run_kind") == "engineering_prepared_import" or "engineering_import_sha256" in state):
+            if state.get("run_kind") != "engineering_prepared_import" or state.get("engineering_only") is not True:
+                raise Invalid("An engineering-only archive cannot be relabeled as role-backed")
+            if sha(origin_record) != state["engineering_import_sha256"]:
+                raise Invalid("The archived engineering import origin changed")
+            original = read(origin_record)
+            require_origin(scope, original)
+            if (original["scope"] != "engineering_prepared_import" or original["role_backed"] is not False
+                    or original["subject"] != binding or seal["role_backed"] is not False
+                    or original["prepared_receipt_sha256"] != sha(raw / "prepare.json")
+                    or original["seal_file_sha256"] != sha(raw / "seal.json")
+                    or any(sha(raw / path_key(name)) != expected for name, expected in original["control_sha256"].items())):
+                raise Invalid("The archived engineering lineage differs from its public controller import")
         recorded = state.get("official_validation")
         if recorded:
             official = (raw / "official-validation" / path_key(recorded["attempt"]) / "checks", recorded["sha256"])
@@ -338,7 +371,7 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
     elif reproduction.is_file():
         entry = read(reproduction)
         proofs = entry.get("proofs")
-        if (set(entry) != {"schema", "producer", "subject", "proofs"} or entry["schema"] != 1
+        if (set(entry) != {"schema", "producer", "subject", "proofs", "execution_origin"} or entry["schema"] != 1
                 or entry["producer"] != "portable_reproduction_controller" or entry["subject"] != binding
                 or not isinstance(proofs, dict) or set(proofs) - {"technical_structure", "runtime_reproduction", "network_isolation", "build"}
                 or not all(HASH.fullmatch(value) for value in proofs.values())):
@@ -357,12 +390,14 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
         if not build_hash or sha(raw / "build/receipt.json") != build_hash:
             raise Invalid("archived image receipt does not match the run proof")
         build = verified_build(task, seal, raw / "build")
+        require_origin(scope, build)
         engine = build["docker_engine_id"]
         helper = verify_helper(raw / "public-helper.json", seal, run_id, engine)
+        require_origin(scope, helper)
         if not official:
             raise Invalid("Runtime or network cannot precede this task's official checks")
         if runtime:
-            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id, runtime, engine_id=engine))
+            collected.append(verify_baselines_receipt(raw / "acceptance", seal, run_id, runtime, engine_id=engine, task=task))
         if network:
             location, checksum = network
             collected.append(verify_public_fixture(location, seal, run_id, checksum, build,
@@ -375,6 +410,8 @@ def archive_readiness(raw, task, seal, run_id, *, verified_archive=None):
             collected.append(VerifiedEvidence("scientific_validity", "passed" if reviewed["verdict"] == "approve" else "blocked",
                                               reviewed["proof_sha256"], binding))
             collected.append(VerifiedEvidence("scientific_calibration", "passed", reviewed["proof_sha256"], binding))
+    if any(row.origin != scope for row in collected if row.axis in {"runtime_reproduction", "network_isolation"}):
+        raise Invalid("Archived runtime proofs have mixed execution provenance")
     if verified_archive:
         collected.append(VerifiedEvidence("archive_integrity", "passed", verified_archive, binding))
     return operational_readiness(seal=seal, task=task, run_id=run_id, evidence=collected)

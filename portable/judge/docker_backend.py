@@ -169,6 +169,7 @@ class DockerShell:
             host = inspected["HostConfig"]
             self.boundary["container"] = {
                 "id": self.cid, "image": inspected["Image"], "user": inspected["Config"]["User"],
+                "attempt_token": self.token,
                 "host_config": host, "mounts": inspected["Mounts"], "network": inspected["NetworkSettings"],
             }
             if (inspected["Image"] != self.image_id or inspected["Config"]["User"] != "1000:1000"

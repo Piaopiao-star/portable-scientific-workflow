@@ -4,9 +4,10 @@
 
 ## 最短复现
 
-Mac arm64 需要 Git、shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码、官方静态检查及数据准备，依赖 Docker 的阶段在运行边界前返回 exit 3。
+Mac arm64 需要 Git、Bash 或兼容 shell、网络与运行在本机的 Docker Desktop（Linux arm64、cgroup v2、默认 seccomp、containerd image store）。Docker VM 应能容纳 8 GiB learner 加镜像构建和系统开销。Linux x86_64 使用 `linux-x86_64-source` 做源码、官方静态检查及数据准备，依赖 Docker 的阶段在运行边界前返回 exit 3。
 
 ```sh
+set -e
 ./scripts/bootstrap --profile macos-arm64 --runtime-root .runtime
 export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 ./scripts/check --suite source --evidence evidence-local/source
@@ -30,7 +31,8 @@ r --phase comparator
 r --phase comparator-ingest
 ./scripts/workflow archive --run runs/repro --delivery-root runs/repro-delivery > evidence-local/archive.stdout
 official_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/official.stdout)
-archive_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["manifest_sha256"])' < evidence-local/archive.stdout)
+: "${A_ARCHIVE_SHA256:?从独立交付记录取 A 的归档 manifest SHA256}"
+archive_sha=$A_ARCHIVE_SHA256
 ./scripts/workflow verify-archive --archive-root runs/repro-delivery --expected-manifest-sha256 "$archive_sha"
 ./scripts/check --suite release --evidence evidence-local/release
 for candidate in dist/candidate-first dist/candidate-second; do
@@ -48,6 +50,39 @@ done
 `helper` 校验固定 registry digest 的 Linux arm64 辅助镜像和本次 Docker engine。冷启动只拉取固定制品，已验证缓存透明记录。 `build` 从固定基础镜像和本次公开上下文重新构建，按本次镜像 ID 导出并审计各解码层和合并文件系统。可复用基础镜像缓存，每次重建候选的任务层。全新且经过审计的构建回执才允许后续阶段。 `fixture` 使用封闭网络与 loopback 的合成 Responses 测试真实 app-server 和容器边界。联网策略另由 `public-boundary-fixture` 测试，覆盖 API 停滞、两次工具调用共享截止时间、后代清理、聚合 OOM、输出超限、链接及认证协议。 `baselines` 依次运行 Harbor ALL lint、Oracle 和 Nop，核对 Harbor 0.28.0 实际 agent、任务 checksum、trial 目录、有效完成时间、`reward_valid=true`、trial/step 无异常，以及 Oracle=1、Nop=0。 `frozen-output-ingest` 另存本次 Oracle 的输出，以官方 Harbor trial 加项目适配器导入数据，核验导入前后字节和 reward=1。该路径不会执行模型或运行提交源码。
 
 源码包发布入口要求独立 Git checkout 且状态干净。下载源码 tar 后可运行其余复现命令，打包时使用对应 commit 的干净 Git 副本。版本候选、校验和和源码包写到 `--output`。修复候选使用独立输出目录，旧版本包保留原处。
+
+## 通用命令的工程验收入口
+
+A 的两次 prepare 使用同一新私有种子。独立验收者核对 29 项固定来源回执与制备控制、私有与公开清单、逐项路径/模式/字节，以及 source、profile 和实际 backend。验收者在两个运行根以外固定第二次 prepare 的 `prepare.json` 与 `frozen/seal.json` 摘要，分别作为 `B_PREPARE_SHA256` 和 `B_SEAL_SHA256` 交给控制器。每条链产出归档后，验收者通过独立交付记录固定归档命令返回的 manifest SHA256。验证时从该记录输入，归档内部内容不能作为期望摘要的来源。
+
+```sh
+set -e
+: "${B_PREPARE_SHA256:?需要独立固定的第二次 prepare 摘要}"
+: "${B_SEAL_SHA256:?需要独立固定的第二次 seal 摘要}"
+w() { phase=$1; shift; ./scripts/workflow "$phase" --run runs/engineering-B "$@"; }
+w engineering-import-prepared --prepared-run runs/repro-second-prepare --prepare-receipt-sha256 "$B_PREPARE_SHA256" --prepared-seal-sha256 "$B_SEAL_SHA256"
+b_official_exit=0
+w validate-official > evidence-local/engineering-B-official.stdout || b_official_exit=$?
+test "$b_official_exit" -eq 1 && .runtime/venv/bin/python -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="user_author_draft" and r["technical_structure"]=="passed_with_author_draft" and sum(c["exit"]==0 for c in r["raw_checks"])==24' < evidence-local/engineering-B-official.stdout || exit 1
+w prepare-helper
+w build
+w accept
+w public-export
+w fixture-public
+w oracle-output-ingest
+w archive --delivery-root runs/engineering-B-delivery > evidence-local/engineering-B-archive.stdout
+: "${B_ARCHIVE_SHA256:?从独立交付记录取 B 的归档 manifest SHA256}"
+./scripts/workflow verify-archive --archive-root runs/engineering-B-delivery --expected-manifest-sha256 "$B_ARCHIVE_SHA256"
+b_official_sha=$(.runtime/venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["official_receipt_sha256"])' < evidence-local/engineering-B-official.stdout)
+for candidate in dist/candidate-workflow-first dist/candidate-workflow-second; do
+  ./scripts/package-release --version v0.2.0 --output "$candidate" --evidence-root evidence-local --repro-run-root runs/engineering-B --official-receipt-sha256 "$b_official_sha" --delivery-archive-root runs/engineering-B-delivery --delivery-manifest-sha256 "$B_ARCHIVE_SHA256"
+done
+for asset in portable-scientific-workflow-v0.2.0.tar.gz CANDIDATE.json SHA256SUMS; do
+  cmp "dist/candidate-workflow-first/$asset" "dist/candidate-workflow-second/$asset"
+done
+```
+
+第二条链生成新 UUID，仅消费经过核验的制备输入和原 seal，工程阶段从零执行。私有真值限可信控制器。该入口不具备角色、Judge、评分、科学准入或正式 bench_output 权限。只在 A 对新 seed 计算一次固定 comparator 并走官方纯输出导入。验收记录如引用 A 的 comparator，须先逐项核对 task/scorer、public/data/private truth、source/profile/backend、预先冻结的选择、方法和输出摘要，并保留 A 的来源。B 的工程收据只涵盖 B 执行的阶段。
 
 ## 依赖、缓存和账号
 

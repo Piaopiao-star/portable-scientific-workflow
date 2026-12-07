@@ -26,3 +26,5 @@ Lead、Builder、Reviewer 与 run 控制器共享可信交接边界。Reviewer �
 `scientific-review-export` 绑定封存来源、plan、config、实际 backend 和任务。Builder 在可信区封存 `authoring/evidence/admission/` 中的三类真实控制清单及对应原始文件。键分别是 `comparator`、`public_answer_recovery`、`scorer_sensitivity`，每个 JSON 含 `kind`、`status=completed`、`public_identity`、`truth_identity`、非空方法 `method` 和 `artifacts`，其中 artifacts 使用完整的任务内相对路径和已冻结 SHA256。所有原件须另外核查可发布范围，可信私有证据使用私有归档。
 
 Reviewer 输出 `review.md` 和 `analysis.json`。后者绑定候选输入的 `context_sha256`、`outcome=approve|reject|rework`、实际 `calibration.judge` 与 `calibration.score` 摘要，以及三类 `controls` 的 `method`、相对输入 `evidence` 和 `conclusion=supported|failed|inconclusive`。批准若遗漏原始附件或有失败/未定控制，生产消费者拒绝。工作流核对独立 turn、输出、原件和技术证据后，才能分别确认科学有效性和已观察校准。已知 HumanPilot 风险在审读之前阻断。
+
+`engineering-import-prepared` 是复现工程验收的来源种类。该命令以受信外部双摘要复核第二次 prepare，保留封存任务身份但新建工程 UUID。导入不产生角色记录、Judge 权限、科学评分或准入决议。工程轨迹的 `role_backed=false` 与动态证据来源 `live_controller` / `offline_synthetic` 是独立字段，实际无模型容器探针和离线 I/O 替身可得的技术结论不同。

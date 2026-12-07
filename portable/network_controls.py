@@ -3,6 +3,7 @@ import hashlib
 import json
 import http.client
 import ipaddress
+from math import isfinite
 import os
 import re
 import ssl
@@ -19,6 +20,38 @@ MAX_WINDOW = 25
 TARGETS = (HOST, "www.iana.org")
 PROTOCOLS = (("HTTP", 80), ("HTTPS", 443))
 METHOD = "authenticated-dns-paired-control-v1"
+HOST_CLOCK = "host-system-utc-monotonic-v1"
+CONTAINER_CLOCK = "docker-linux-local-monotonic-v1"
+CLOCK_TOLERANCE_SECONDS = 1.0
+
+
+def clock_sample():
+    return {"utc": time.time(), "monotonic": time.monotonic(), "domain": HOST_CLOCK}
+
+
+def time_span(first, last, domain):
+    values = [row[key] for row in (first, last) for key in ("utc", "monotonic")]
+    if any(row["domain"] != domain for row in (first, last)) or not all(
+            type(value) in (float, int) and isfinite(value) for value in values):
+        return False
+    utc = last["utc"] - first["utc"]
+    mono = last["monotonic"] - first["monotonic"]
+    return (0 <= utc and 0 <= mono and abs(utc - mono) <= CLOCK_TOLERANCE_SECONDS)
+
+
+def range_clock(record, stage):
+    return {"utc": record[stage], "monotonic": record[stage + "_monotonic"], "domain": record["clock_domain"]}
+
+
+def host_window(pin, origin, stages, *, final):
+    verify_pin(pin)
+    initial, received = (range_clock(pin, key) for key in ("started", "received"))
+    if (pin["expires_monotonic"] != initial["monotonic"] + pin["ttl"]
+            or not final["monotonic"] < pin["expires_monotonic"] or not final["utc"] < pin["expires"]):
+        return False
+    sequence = (origin, initial, received, *stages, final)
+    return all(time_span(a, b, HOST_CLOCK) for a, b in zip(sequence, sequence[1:])) and time_span(initial, final, HOST_CLOCK)
+
 
 
 def dns_selection(response, host=HOST):
@@ -90,7 +123,7 @@ def _issue_pin(host=HOST):
     pin = dns_selection(response, host)
     return {**pin, "dns_host": DOH, "dns_peer": peer, "dns_tls_verified": True, "dns_response": response,
             "dns_response_sha256": hashlib.sha256(raw).hexdigest(), "dns_response_raw": raw.decode(),
-            "started": start, "received": time.time(), "expires": start + pin["ttl"],
+            "started": start, "received": time.time(), "expires": start + pin["ttl"], "clock_domain": HOST_CLOCK,
             "started_monotonic": start_mono, "received_monotonic": time.monotonic(),
             "expires_monotonic": start_mono + pin["ttl"]}
 
@@ -231,7 +264,8 @@ def issue_pin(host=HOST):
 
 
 def host_request_batch(pins):
-    return _bounded_host_control("matrix", pins)
+    return [{**row, "clock_domain": HOST_CLOCK} for row in _bounded_host_control("matrix", pins)]
+
 
 
 def host_request_web(pin):
@@ -262,12 +296,18 @@ def validate_pair_set(proof, *, expected_context, policy_active):
                            ("container_before_utc", "container_after_utc"))
                 or not 0 <= proof["container_after_utc"] - proof["container_before_utc"] <= MAX_WINDOW):
             return "evidence_incomplete"
+        reserve, opened, collected, final = (proof[key] for key in ("reserve_clock", "dispatch_clock", "collected_clock", "terminal_clock"))
+        if ((reserve["utc"], reserve["monotonic"], opened["monotonic"], collected["monotonic"], final["utc"], final["monotonic"])
+                != (proof["container_before_utc"], before_mono, begin, end, proof["container_after_utc"], after_mono)
+                or not time_span(reserve, final, HOST_CLOCK)):
+            return "evidence_incomplete"
         pins = proof["pins"]
         if [row["host"] for row in pins] != list(TARGETS) or proof["pins_sha256"] != identity(pins):
             return "evidence_incomplete"
         keys = {}
         for pin in pins:
-            verify_pin(pin)
+            if not host_window(pin, proof["origin_clock"], (reserve, opened, collected), final=final):
+                return "evidence_incomplete"
             if (not all(type(pin.get(x)) in (float, int) and isfinite(pin[x]) for x in (
                     "started_monotonic", "received_monotonic", "expires_monotonic"))
                     or pin["expires_monotonic"] != pin["started_monotonic"] + pin["ttl"]
@@ -285,7 +325,11 @@ def validate_pair_set(proof, *, expected_context, policy_active):
                 return "evidence_incomplete"
             for row, key in zip(rows, ids, strict=True):
                 pin = keys[key]
-                if (not pin["received"] <= row["started"] <= row["ended"] < pin["expires"]
+                first, last = (range_clock(row, stage) for stage in ("started", "ended"))
+                clock_domain = HOST_CLOCK if field == "allow" else CONTAINER_CLOCK
+                if (not time_span(first, last, clock_domain)
+                        or (field == "allow" and (not time_span(opened, first, HOST_CLOCK) or not time_span(last, collected, HOST_CLOCK)))
+                        or not pin["received"] <= row["started"] <= row["ended"] < pin["expires"]
                         or not proof["container_before_utc"] - 0.25 <= row["started"] <= row["ended"] <= proof["container_after_utc"] + 0.25
                         or not all(type(row.get(clock)) in (int, float) and isfinite(row[clock]) for clock in
                                    ("started", "ended", "started_monotonic", "ended_monotonic"))

@@ -3,11 +3,12 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from portable.evidence_origin import current, evidence_origin, require_origin, operational_status
 from portable.integrity import Blocked, Invalid, read, sha, subtree, verify, write
 from portable.profiles import OFFICIAL, backend_contract, from_seal
 from portable.readiness import VerifiedEvidence, subject
 
-from .public_boundary import nft_policy, policy_implementation_digest, require_kernel_policy, verify_live_window
+from .public_boundary import PolicyMismatch, UnsupportedTopology, nft_policy, policy_implementation_digest, verify_live_window, verify_protected_routes
 
 
 def require_cleanup(cleanup):
@@ -22,6 +23,8 @@ def exercise(public, seal, build, run_id, destination):
     if (from_seal(seal).name != OFFICIAL or build["task_identity"] != seal["task_identity"]
             or seal.get("backend") != backend_contract(from_seal(seal))):
         raise Invalid("public fixture requires this official run's audited image")
+    scope = current()
+    require_origin(scope, build)
     captured = subject(seal, run_id)
     manifest = subtree(seal["task"], "environment/public")
     verify(public, manifest)
@@ -39,16 +42,19 @@ def exercise(public, seal, build, run_id, destination):
                 proof = shell.audit(missing=(str(sentinel),))
                 if "public_transport" not in proof:
                     raise Blocked("No effective public namespace proof was produced")
+                require_origin(scope, proof["public_transport"])
                 write(destination / "boundary.json", proof)
             require_cleanup(shell.cleanup)
             verify(public, manifest)
     except BaseException as error:
         if shell is not None and getattr(shell, "boundary", {}) and not (destination / "boundary.json").exists():
             write(destination / "boundary-incomplete.json", shell.boundary)
-        write(destination / "RESULT.json", {"status": "blocked", "subject": captured, "reason": str(error),
+        reason = ("unsupported_topology" if isinstance(error, UnsupportedTopology)
+                  else "policy_failed" if isinstance(error, PolicyMismatch) else "evidence_incomplete")
+        write(destination / "RESULT.json", {"status": "blocked", "failure_kind": reason, "execution_origin": scope, "subject": captured, "reason": str(error),
               "cleanup": shell.cleanup if shell else {}})
         raise
-    result = {"status": "passed", "producer": "portable_public_no_model_fixture_v1", "subject": captured,
+    result = {"status": "passed", "execution_origin": scope, "producer": "portable_public_no_model_fixture_v1", "subject": captured,
               "image_id": build["image_id"], "docker_engine_id": build["docker_engine_id"],
               "boundary_sha256": sha(destination / "boundary.json"), "policy_source": policy_implementation_digest(),
               "full_attempt_seconds": from_seal(seal).seconds, "cleanup": shell.cleanup}
@@ -64,6 +70,8 @@ def verify_public_fixture(directory, seal, run_id, expected, build, *, helper_im
         if sha(directory / "RESULT.json") != expected:
             raise Invalid("fixture digest changed")
         result = read(directory / "RESULT.json")
+        scope = evidence_origin(result)
+        require_origin(scope, build)
         require_cleanup(result["cleanup"])
         if (result["producer"] != "portable_public_no_model_fixture_v1" or result["status"] != "passed"
                 or result["subject"] != binding or result["policy_source"] != policy_implementation_digest()
@@ -73,11 +81,12 @@ def verify_public_fixture(directory, seal, run_id, expected, build, *, helper_im
             raise Invalid("fixture subject, policy, image, resources or cleanup do not match")
         data = read(directory / "boundary.json")
         proof = data["public_transport"]
+        require_origin(scope, proof)
         from portable.integrity import identity
 
         window = data["public_live_window"]
-        network = verify_live_window(window, data["probe"], proof["excluded_routes"])
-        require_kernel_policy(proof["kernel_rules"], proof["excluded_routes"])
+        effective = verify_protected_routes(proof, data["container"], build["docker_engine_id"], window, data["probe"])
+        network = verify_live_window(window, data["probe"], effective)
         if (proof["producer"] != "live_docker_namespace_public_egress_v1"
                 or (helper_image is not None and proof["helper_image"] != helper_image)
                 or proof["excluded_routes_sha256"] != identity(proof["excluded_routes"])
@@ -97,4 +106,4 @@ def verify_public_fixture(directory, seal, run_id, expected, build, *, helper_im
             raise Invalid("fixture evidence does not demonstrate the actual bound namespace")
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise Blocked(f"Formal public Judge requires verified public-only egress: {error}") from error
-    return VerifiedEvidence("network_isolation", "passed", expected, binding)
+    return VerifiedEvidence("network_isolation", operational_status(scope), expected, binding, scope)

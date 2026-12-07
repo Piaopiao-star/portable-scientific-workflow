@@ -1,5 +1,5 @@
 """Namespace-local public transport. The learner never receives NET_ADMIN."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import ipaddress
 import json
 from pathlib import Path
@@ -10,7 +10,9 @@ import subprocess
 import time
 from contextlib import contextmanager
 
+from portable.evidence_origin import current, evidence_origin, require_origin
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
+from portable.network_controls import HOST_CLOCK, clock_sample, time_span
 
 # Already pinned by the Harbor 0.28.0 wheel's egress sidecar Dockerfile.
 NFT_IMAGE = ("gogost/gost:3.2.7-nightly.20260602@"
@@ -18,12 +20,21 @@ NFT_IMAGE = ("gogost/gost:3.2.7-nightly.20260602@"
 EGRESS_LABEL = "org.scienceharbor.public-egress-attempt"
 RESOLVER = "1.1.1.1"
 TABLE = "portable_egress"
+ROUTE_SCHEMA = "mac-ipv4-ifconfig-netstat-v2"
 ID = re.compile(r"[0-9a-f]{64}")
 SPECIAL = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
     "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
     "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
 )
+
+
+class UnsupportedTopology(Blocked):
+    """Complete route data in a form whose safe policy is outside this backend."""
+
+
+class PolicyMismatch(Blocked):
+    """The installed or observed rules violate the required policy."""
 
 
 def image_identity(row):
@@ -60,7 +71,7 @@ def prepare_helper(run, seal, run_id, engine_id):
     if docker_ready() != engine_id:
         raise Blocked("Local engine changed during public helper preparation")
     result = {"producer": "portable_fixed_public_helper", "status": "passed", "subject": subject(seal, run_id),
-              "image": image, "engine": engine_id, "action": action}
+              "image": image, "engine": engine_id, "action": action, "execution_origin": current()}
     write(destination, result)
     return result
 
@@ -72,13 +83,15 @@ def verify_helper(path, seal, run_id, engine_id, *, live=False):
         raise Blocked("Prepare the fixed public helper for this run before opening Docker trials")
     result = read(path)
     image = result.get("image", {})
-    if (set(result) != {"producer", "status", "subject", "image", "engine", "action"}
+    if (set(result) != {"producer", "status", "subject", "image", "engine", "action", "execution_origin"}
             or result["producer"] != "portable_fixed_public_helper" or result["status"] != "passed"
             or result["subject"] != subject(seal, run_id) or result["engine"] != engine_id
             or image.get("registry_ref") != NFT_IMAGE or image.get("platform") != "linux/arm64"
             or result["action"] not in {"verified_cache", "pinned_registry_pull"}):
         raise Invalid("The helper receipt belongs to another engine, task or pin")
+    evidence_origin(result)
     if live:
+        require_origin(current(), result)
         from portable.images import docker
 
         row, = json.loads(docker("image", "inspect", NFT_IMAGE, capture_output=True, text=True).stdout)
@@ -94,6 +107,7 @@ class RouteSnapshot:
     default: tuple
     interfaces: tuple
     decisions: tuple
+    samples: tuple = field(default=(), compare=False)
 
 
 def interface_values(raw):
@@ -109,7 +123,7 @@ def interface_values(raw):
         if re.match(r"^\s*inet ", line):
             row = re.match(r"^\s*inet ([0-9.]+)(?: --> ([0-9.]+))? netmask (0x[0-9a-f]+)(?: |$)", line)
             if not current or not row:
-                raise Blocked("Unsupported macOS interface IPv4 address/mask")
+                raise UnsupportedTopology("Unsupported macOS interface IPv4 address/mask")
             own = ipaddress.IPv4Address(row[1])
             peer = ipaddress.IPv4Address(row[2]) if row[2] else None
             mask = ipaddress.IPv4Address(int(row[3], 16))
@@ -121,18 +135,26 @@ def interface_values(raw):
 
 
 def classified_routes(raw, interfaces, indices):
-    routes, defaults, decisions = set(), [], []
-    for row in interfaces.values():
+    protected, decisions = set(), []
+    interface_ranges = {}
+    for name, row in interfaces.items():
+        owned = set()
         for own, net, peer in row["addresses"]:
-            routes.update((ipaddress.IPv4Network(own), ipaddress.IPv4Network(net)))
+            owned.add(ipaddress.IPv4Network(own))
+            if not peer:
+                owned.add(ipaddress.IPv4Network(net))
             if peer:
-                routes.add(ipaddress.IPv4Network(peer))
+                owned.add(ipaddress.IPv4Network(peer))
+        protected.update(owned)
+        interface_ranges[name] = owned
+    fixed = tuple(ipaddress.IPv4Network(item) for item in SPECIAL)
     header = None
+    parsed = []
     for line in raw.splitlines():
         columns = line.split()
         if line.startswith("Destination "):
             if "Netif" not in columns or columns[:3] != ["Destination", "Gateway", "Flags"]:
-                raise Blocked("Unsupported macOS route table headers")
+                raise UnsupportedTopology("Unsupported macOS route table headers")
             header = columns.index("Netif")
             continue
         if header is None or not columns:
@@ -140,39 +162,65 @@ def classified_routes(raw, interfaces, indices):
         if len(columns) <= header or len(columns) >= header + 3:
             raise Blocked("Cannot prove the macOS IPv4 route table")
         dest, gateway, flags, interface = *columns[:3], columns[header]
-        if (not re.fullmatch(r"[UGHRSBCILWbimcPrYgD]+", flags)
-                or (interfaces and interface not in interfaces)):
-            raise Blocked("Unclassified macOS route flags or interface")
+        if (not re.fullmatch(r"[UGHRSBCILWbimcPrYgD]+", flags) or interface not in interfaces or "U" not in flags):
+            raise UnsupportedTopology("Unclassified macOS route flags, state or interface")
+        parsed.append((dest, gateway, flags, interface))
+    defaults = [row for row in parsed if row[0] == "default"]
+    if len(defaults) != 1:
+        raise UnsupportedTopology("Expected one stable physical IPv4 default route")
+    _, default_gateway, physical_flags, default_device = defaults[0]
+    physical = interfaces[default_device]
+    gate = ipaddress.IPv4Address(default_gateway)
+    if (not re.fullmatch(r"en[0-9]+", default_device) or "G" not in physical_flags or "I" in physical_flags
+            or {"UP", "RUNNING"} - set(physical["flags"]) or "POINTOPOINT" in physical["flags"]
+            or not any(gate in ipaddress.IPv4Network(net) for _, net, _ in physical["addresses"])):
+        raise UnsupportedTopology("The physical IPv4 default does not match a unique on-link gateway")
+    transit_forms = {
+        frozenset(f"{part}/1" for part in ("0.0.0.0", "128.0.0.0")),
+        frozenset(f"{part}/2" for part in ("0.0.0.0", "64.0.0.0", "128.0.0.0", "192.0.0.0")),
+        frozenset(("0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/2")),
+        frozenset(("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/1")),
+    }
+    by_group, retained, exact_dest = {}, [], set()
+    for dest, gateway, flags, interface in parsed:
         if dest == "default":
-            if "G" not in flags or "I" in flags or not re.fullmatch(r"en[0-9]+", interface):
-                raise Blocked("The public backend requires one unscoped physical IPv4 default")
-            addr = ipaddress.IPv4Address(gateway)
-            linked = any(addr in ipaddress.IPv4Network(net) for _, net, _ in interfaces.get(interface, {}).get("addresses", []))
-            if interfaces and not linked:
-                raise Blocked("The default gateway disagrees with the physical interface")
-            defaults.append((gateway, interface))
             decisions.append((dest, gateway, flags, interface, "physical_default"))
             continue
         net, sep, prefix = dest.partition("/")
         parts = net.split(".")
         if not 1 <= len(parts) <= 4 or any(not p.isdecimal() for p in parts):
-            raise Blocked("Unsupported address in macOS IPv4 route table")
+            raise UnsupportedTopology("Unsupported address in macOS IPv4 route table")
         address = ".".join(parts + ["0"] * (4 - len(parts)))
-        network = ipaddress.IPv4Network(f"{address}/{prefix if sep else 8 * len(parts)}", strict=False)
-        facts = interfaces.get(interface, {})
-        is_p2p = ({"UP", "RUNNING", "POINTOPOINT"} <= set(facts.get("flags", ()))
-                  and facts.get("addresses") and all(peer for _, _, peer in facts["addresses"]))
-        transit = (interface.startswith("utun") and is_p2p and network.prefixlen <= 8
-                   and network.prefixlen > 0 and "U" in flags and set(flags) <= {"U", "G"}
-                   and interface in indices and gateway == f"link#{indices[interface]}")
-        decisions.append((str(network), gateway, flags, interface, "delegated_transport" if transit else "protected_route"))
-        if not transit:
-            routes.add(network)
-    if len(defaults) != 1:
-        raise Blocked("Expected one stable physical IPv4 default route")
+        try:
+            network = ipaddress.IPv4Network(f"{address}/{prefix if sep else 8 * len(parts)}", strict=True)
+        except ValueError as error:
+            raise UnsupportedTopology("Malformed or non-aligned macOS IPv4 route prefix") from error
+        if network in exact_dest:
+            raise UnsupportedTopology("Repeated IPv4 prefix has an unsupported alternate route")
+        exact_dest.add(network)
+        facts = interfaces[interface]
+        if gateway.startswith("link#") and gateway != f"link#{indices.get(interface)}":
+            raise UnsupportedTopology("Route link gateway does not name its recorded interface index")
+        if any(network.subnet_of(protect) for protect in (*interface_ranges[interface], *fixed)):
+            classification = "independently_protected_link_or_reserved"
+        elif interface == default_device and gateway == default_gateway and "I" not in flags:
+            classification = "routed_through_verified_physical_gateway"
+        elif (interface.startswith("utun") and 0 < network.prefixlen <= 8 and set(flags) <= {"U", "G"}
+              and {"UP", "RUNNING", "POINTOPOINT"} <= set(facts["flags"]) and facts["addresses"]
+              and all(peer for _, _, peer in facts["addresses"]) and gateway == f"link#{indices.get(interface)}"):
+            classification = "delegated_default_range"
+            by_group.setdefault((interface, gateway), set()).add(str(network))
+            retained.append(network)
+        else:
+            raise UnsupportedTopology(f"Unsupported or ambiguous IPv4 route {network} on {interface}; no evidence of local scope or transit")
+        decisions.append((str(network), gateway, flags, interface, classification))
+    if by_group and (len(by_group) != 1 or frozenset(next(iter(by_group.values()))) not in transit_forms):
+        raise UnsupportedTopology("The active tunnel has no uniquely supported split-default route structure")
+    if any(a.overlaps(b) for i, a in enumerate(retained) for b in retained[i+1:]):
+        raise UnsupportedTopology("Tunnel split-default routes overlap")
     facts = tuple((name, tuple(row["flags"]), tuple(sorted(row["addresses"])), indices.get(name))
                   for name, row in sorted(interfaces.items()))
-    return RouteSnapshot(frozenset(routes), defaults[0], facts, tuple(sorted(decisions)))
+    return RouteSnapshot(frozenset(protected), (default_gateway, default_device), facts, tuple(sorted(decisions)))
 
 
 def host_routes(raw, interfaces_raw="", indices=None):
@@ -289,8 +337,30 @@ def require_kernel_policy(rows, deny):
             normalized.append(expr)
         actual[row["chain"]].append(normalized)
     if actual != expected_rules():
-        raise Blocked("The installed nft firewall rule semantics or order differ from the planned policy")
+        raise PolicyMismatch("The installed nft firewall rule semantics or order differ from the planned policy")
 
+
+
+def parse_route_samples(samples):
+    if len(samples) != 2:
+        raise Blocked("Mac topology requires two independent successive raw observations")
+    views = []
+    prior = None
+    for sample in samples:
+        if (sample["schema"] != ROUTE_SCHEMA or not time_span(sample["start"], sample["end"], HOST_CLOCK)
+                or prior is not None and not time_span(prior, sample["start"], HOST_CLOCK)):
+            raise Blocked("Raw route observation lacks a stable observer clock")
+        prior = sample["end"]
+        interfaces = interface_values(sample["ifconfig"])
+        indices = sample["ifindices"]
+        if (set(indices) != set(interfaces) or not any(row["addresses"] for row in interfaces.values())
+                or any(type(value) is not int or value < 1 for value in indices.values())
+                or len(set(indices.values())) != len(indices)):
+            raise Blocked("Raw interface and kernel ifindex observations disagree")
+        views.append(classified_routes(sample["netstat"], interfaces, indices))
+    if views[0] != views[1]:
+        raise Blocked("Mac interface or route identity changed during the snapshot")
+    return replace(views[0], samples=tuple(samples))
 
 
 def route_snapshot(attempt=None):
@@ -299,19 +369,66 @@ def route_snapshot(attempt=None):
                                        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
 
     def sample():
-        interfaces = interface_values(query("/sbin/ifconfig", "-a"))
-        if not any(row["addresses"] for row in interfaces.values()):
-            raise Blocked("No macOS IPv4 interface address could be verified")
+        start = clock_sample()
+        raw = query("/sbin/ifconfig", "-a")
+        interfaces = interface_values(raw)
         indices = {name: socket.if_nametoindex(name) for name in interfaces}
-        return classified_routes(query("/usr/sbin/netstat", "-rn", "-f", "inet"), interfaces, indices)
+        routes = query("/usr/sbin/netstat", "-rn", "-f", "inet")
+        return {"schema": ROUTE_SCHEMA, "ifconfig": raw, "ifindices": indices, "netstat": routes,
+                "start": start, "end": clock_sample()}
 
     try:
-        first, second = sample(), sample()
+        return parse_route_samples((sample(), sample()))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise Blocked("Cannot verify the current Mac IPv4 topology") from error
-    if first != second:
-        raise Blocked("Mac interface or route identity changed during the snapshot")
-    return first
+
+
+def bridge_identity(network, token, owner, network_id):
+    if (network["Id"] != network_id or network["Labels"].get(EGRESS_LABEL) != token
+            or network["Name"] != "portable-egress-" + token
+            or network["Driver"] != "bridge" or network["Scope"] != "local"
+            or network["EnableIPv6"] or network["Internal"]
+            or network["Options"].get("com.docker.network.bridge.enable_icc") != "false"
+            or set(network["Containers"] or {}) != {owner}):
+        raise Blocked("Unexpected dedicated egress bridge, owner or isolation settings")
+    subnet, = network["IPAM"]["Config"]
+    cidr, gateway = ipaddress.IPv4Network(subnet["Subnet"]), ipaddress.IPv4Address(subnet["Gateway"])
+    member = ipaddress.IPv4Interface(network["Containers"][owner]["IPv4Address"])
+    if gateway not in cidr or member.network != cidr or member.ip == gateway:
+        raise Blocked("Inconsistent dedicated network address, gateway or member")
+    return cidr
+
+
+def verify_protected_routes(proof, container, engine, window, probe):
+    token, owner, network = (proof[key] for key in ("attempt_token", "namespace_owner_id", "network_id"))
+    if (not re.fullmatch(r"[0-9a-f]{32}", token) or not ID.fullmatch(owner) or not ID.fullmatch(network)
+            or proof["engine_id"] != engine or container["attempt_token"] != token
+            or container["host_config"]["NetworkMode"] != "container:" + owner
+            or proof["namespace_before"] != proof["netns"] or proof["namespace_after"] != proof["netns"]
+            or proof["netns"] != probe["net_namespace"]):
+        raise Blocked("The raw route/bridge observation belongs to another Engine, run or namespace")
+    initial = parse_route_samples(proof["route_initial"])
+    final = parse_route_samples(proof["route_final"])
+    if initial != final:
+        raise Blocked("Archived public-route observations disagree")
+    initial_bridge, final_bridge = proof["bridge_initial"], proof["bridge_final"]
+    first = bridge_identity(initial_bridge, token, owner, network)
+    last = bridge_identity(final_bridge, token, owner, network)
+    stable_fields = ("Id", "Name", "Driver", "Scope", "EnableIPv6", "Internal", "Options", "IPAM", "Containers", "Labels")
+    if first != last or any(initial_bridge[key] != final_bridge[key] for key in stable_fields):
+        raise Blocked("The bridge changed between public policy install and live verification")
+    terminal = final.samples[-1]["end"]
+    origin = initial.samples[-1]["end"]
+    before = {**window["clock_before"], "domain": HOST_CLOCK}
+    after = {**window["clock_after"], "domain": HOST_CLOCK}
+    if (not time_span(origin, before, HOST_CLOCK) or not time_span(before, terminal, HOST_CLOCK)
+            or not time_span(terminal, after, HOST_CLOCK)):
+        raise Blocked("The route evidence is outside the same live attempt window")
+    expected = restricted_ranges(initial.protected, [str(first)])
+    if proof["excluded_routes"] != expected:
+        raise PolicyMismatch("The effective deny set omits original host, LAN, bridge or mandatory reserved protection")
+    require_kernel_policy(proof["kernel_rules"], expected)
+    return expected
 
 
 @contextmanager
@@ -420,6 +537,7 @@ class PublicBoundary:
         self.owner = self.network = None
         self.rules = self.routes = self.denied = self.gateway = self.netns = None
         self.image_id = None
+        self.execution_origin = current()
         self.cleanup = {}
         self.addresses = stage / "public-resolv.conf"
         self.name = "portable-egress-" + token
@@ -428,6 +546,9 @@ class PublicBoundary:
     def start(self):
         self.routes = route_snapshot()
         try:
+            self.engine_id = self.docker("info", "--format", "{{.ID}}").stdout.strip()
+            if not self.engine_id:
+                raise Blocked("The public helper Engine has no verified identity")
             inspected, = json.loads(self.docker("image", "inspect", NFT_IMAGE).stdout)
             self.image_id = image_identity(inspected)["id"]
             self.network = self.docker("network", "create", "--driver", "bridge", "--label", self.label,
@@ -444,6 +565,7 @@ class PublicBoundary:
                 raise Blocked("Invalid dedicated egress container identity")
             self.docker("start", self.owner)
             network = self.inspect_network()
+            self.initial_bridge = network
             ipam = network["IPAM"]["Config"]
             if len(ipam) != 1:
                 raise Blocked("Egress bridge must have one known IPv4 subnet")
@@ -465,11 +587,7 @@ class PublicBoundary:
     def inspect_network(self, docker=None):
         docker = docker or self.docker
         network, = json.loads(docker("network", "inspect", self.network).stdout)
-        if (network["Id"] != self.network or network["Labels"].get(EGRESS_LABEL) != self.token
-                or network["Driver"] != "bridge" or network["Scope"] != "local"
-                or network["EnableIPv6"] or network["Internal"]
-                or set(network["Containers"] or {}) != {self.owner}):
-            raise Blocked("Unexpected dedicated egress bridge or member")
+        bridge_identity(network, self.token, self.owner, self.network)
         return network
 
     def inspect_rules(self, docker=None):
@@ -509,7 +627,10 @@ class PublicBoundary:
             network = verify_live_window(window, probe, self.denied)
         except (KeyError, TypeError, ValueError) as error:
             raise Blocked("The fresh public transport window is incomplete") from error
-        return {"producer": "live_docker_namespace_public_egress_v1", "network_id": self.network,
+        return {"attempt_token": self.token, "engine_id": self.engine_id, "namespace_before": self.netns,
+                "namespace_after": self.last_namespace, "route_initial": self.routes.samples,
+                "route_final": self.last_routes.samples, "bridge_initial": self.initial_bridge, "bridge_final": self.last_bridge,
+                "producer": "live_docker_namespace_public_egress_v1", "execution_origin": self.execution_origin, "network_id": self.network,
                 "namespace_owner_id": self.owner, "helper_image": self.image_id, "netns": self.netns,
                 "policy_sha256": identity(self.rules), "kernel_rules_sha256": identity(self.ruleset),
                 "kernel_rules": self.ruleset,
@@ -525,8 +646,13 @@ class PublicBoundary:
             maximum = min(8, attempt.remaining("public_kernel_policy_read")) if attempt else 8
             return self.docker(*args, timeout=maximum)
 
-        if self.routes != route_snapshot(attempt) or self.inspect_rules(bounded) != self.ruleset:
-            raise Blocked("Mac routes or the installed public namespace policy changed")
+        self.last_routes = route_snapshot(attempt)
+        self.last_bridge = self.inspect_network(bounded)
+        self.last_namespace = bounded("exec", self.owner, "readlink", "/proc/self/ns/net").stdout.strip()
+        if (self.engine_id != bounded("info", "--format", "{{.ID}}").stdout.strip()
+                or self.netns != self.last_namespace or self.routes != self.last_routes
+                or self.inspect_rules(bounded) != self.ruleset):
+            raise Blocked("Mac routes, Engine, namespace or the installed public policy changed")
 
     def close(self):
         for kind, argv in (("containers", ("ps", "-aq", "--no-trunc")),

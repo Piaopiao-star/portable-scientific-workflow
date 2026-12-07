@@ -10,6 +10,7 @@ class VerifiedEvidence:
     status: str
     digest: str
     subject: dict
+    origin: str = "controller_static"
 
 
 DEFAULT = {
@@ -63,7 +64,12 @@ def operational_readiness(*, seal=None, task=None, run_id=None, evidence=()):
         axes["author_metadata"] = {"status": "blocked", "reason": "no_verified_author_declaration",
                                    "evidence_sha256": []}
     expected = subject(seal, run_id) if evidence else None
+    from .evidence_origin import CONTROLLER, OFFLINE
+
     for item in evidence:
+        if item.axis in {"runtime_reproduction", "network_isolation"} and (
+                (item.status, item.origin) not in {("passed", CONTROLLER), ("fixture_only", OFFLINE)}):
+            raise Invalid("Dynamic readiness proof lacks live or offline producer provenance")
         if item.subject != expected or item.axis not in TECHNICAL + SCIENTIFIC or axes[item.axis]["evidence_sha256"]:
             raise Invalid("readiness producer has the wrong subject or a duplicate axis")
         axes[item.axis] = {"status": item.status, "reason": "verified_" + item.axis,

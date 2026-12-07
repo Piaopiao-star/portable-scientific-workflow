@@ -40,9 +40,13 @@ def workflow_cli(args):
     attest.add_argument("--request", required=True, type=Path)
     attest.add_argument("--artifacts", required=True, type=Path)
     for command in ("init", "status", "role-export", "role-import", "orca-dispatch", "freeze-plan",
-                    "freeze-task", "validate-official", "prepare-helper", "scientific-review-export", "scientific-review-import", "build", "accept", "public-export", "export-task", "fixture-public", "judge", "score", "revision", "archive"):
+                    "freeze-task", "validate-official", "prepare-helper", "engineering-import-prepared", "oracle-output-ingest", "scientific-review-export", "scientific-review-import", "build", "accept", "public-export", "export-task", "fixture-public", "judge", "score", "revision", "archive"):
         op = commands.add_parser(command)
         config_run(op)
+        if command == "engineering-import-prepared":
+            op.add_argument("--prepared-run", type=Path, required=True)
+            op.add_argument("--prepare-receipt-sha256", required=True)
+            op.add_argument("--prepared-seal-sha256", required=True)
         if command == "init":
             op.add_argument("--config", required=True, type=Path)
             op.add_argument("--profile", choices=PROFILES, default=OFFICIAL)
@@ -96,11 +100,29 @@ def workflow_cli(args):
         return delivery.deliver(opts.run, None, opts.delivery_root)
     if opts.command == "role-attest":
         return workflow.role_claim(opts.request, opts.artifacts)
+    if opts.command == "engineering-import-prepared":
+        return workflow.import_prepared_engineering(opts.run, opts.prepared_run,
+                    expected_receipt=opts.prepare_receipt_sha256, expected_seal=opts.prepared_seal_sha256)
     if opts.command == "init":
         opts.run.parent.mkdir(parents=True, exist_ok=True)
         workflow.init(opts.run, opts.config, opts.profile)
     with workflow.locked(opts.run) as (run, state):
         command = opts.command
+        if command in {"role-export", "role-import", "orca-dispatch", "freeze-plan", "freeze-task",
+                       "scientific-review-export", "scientific-review-import", "judge", "score", "revision"}:
+            workflow.require_role_backed(state)
+        if command == "oracle-output-ingest":
+            from .images import docker_ready, verified_build
+
+            workflow.require(state, "public_exported")
+            task, seal, _ = workflow.frozen(run, state)
+            live.require_official(run, state, task, seal)
+            engine = docker_ready()
+            if verified_build(task, seal, run / "build")["docker_engine_id"] != engine:
+                from .integrity import Invalid
+
+                raise Invalid("Oracle output replay needs this run's audited engine")
+            return reproduce.oracle_reingest(run, opts.runtime_root.resolve(), task, seal, engine, state["id"])
         if command in ("init", "status"):
             return state
         if command == "role-export":

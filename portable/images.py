@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from .integrity import Blocked, Invalid, identity, inventory, parse, private_fingerprints, read, sha, subtree, write
 
+from .evidence_origin import current
 from .profiles import OFFICIAL, from_seal
 
 OCI_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
@@ -269,7 +270,7 @@ def fresh_build(task, seal, destination):
                 raise Invalid("audit container remains after cleanup")
     if inventory(context) != entries:
         raise Invalid("build context changed while Docker was building")
-    result.update(status="passed", profile=profile.receipt(), source=seal.get("source"), docker_engine_id=engine_id, image_id=image_id, build_iid=build_id, image_tag=image_tag,
+    result.update(status="passed", execution_origin=current(), profile=profile.receipt(), source=seal.get("source"), docker_engine_id=engine_id, image_id=image_id, build_iid=build_id, image_tag=image_tag,
                   base_config_sha256=sha(ROOT / "locks/base-rootfs.json"), task_identity=seal["task_identity"],
                   platform="linux/arm64", context_sha256=identity(entries), dockerfile_sha256=sha(dockerfile),
                   base=base, science_package_versions=package_versions, inspector={key: inspection[key] for key in ("Id", "Architecture", "Os", "RootFS")},

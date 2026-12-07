@@ -28,3 +28,16 @@ Mac 由可信操作者在新根按 README 执行，串行使用已有本机 Dock
 - 官方运行、静态、网络和归档各技术轴从受信 controller 阶段原件重验。cold helper、真实 Engine、实际运行来源及 optional 私有交付摘要独立绑定。外置归档摘要通过可信操作者输出固定，本地记录无法替代签名。本机可信操作者和控制器路径在威胁边界之外。四技术轴通过不会产生科学或官方提交流程的声明。
 - Reviewer 科学准入是独立阶段，保留冻结研究来源、科学控制、真实 Judge/评分、Review turn 与具体证据指向。未知 pending、已知恢复 blocked 和真实审读结论分列。科学有效性与校准分别判定。已有示例阻断不受 Reviewer 决议影响。
 - 使用同一个新私有 seed 重新 prepare 两次，逐项对比 task/private/hashes/data。固定 comparator 在需要新 seed 的官方当次任务上按原方法执行一次，再独立纯 output ingest。复用只允许 data/truth/selection/output 字节等价的证据，历史 0 不映射到新种子或新官方运行。
+
+## d165 独审修复的验收重点
+
+| 项 | 本轮新增约束与证据 |
+|---|---|
+| D1 | 按锁定 Harbor 0.28.0 的 learner/verifier content hash 核原生角色上下文及实际选用的 Compose 项目。归档实际生成的 Compose、配置渲染和执行指令，核对角色、任务、Engine、解析到的镜像 ID、原始 OCI config 与有序 DiffID。独立 verifier 的构建输入来自测试上下文，经过核验的测试传输视图另列。 |
+| D2 | 归档重读并重新分类两次初始与两次末端宿主路由样本、实际 bridge、Engine 与 namespace。以原件推导强制保护集合和有序规则，自洽但遗漏保留区、真实地址或 bridge 的摘要不会通过。 |
+| D3 | 在同宿主时间域记录认证 DNS 原响应、开始/实际请求/末端 main 观察的 UTC 和单调时钟。容器单调钟只在该容器内验证经过时间。配对完整且末端严格早于最短 TTL 才能生效。 |
+| D4 | 所有离线 I/O 替身带 `offline_synthetic` 来源，动态轴最多 `fixture_only`。仅在真实 Docker、观测和清理均通过时，无模型工程 fixture 可产生动态工程证据。 |
+| D5 | 直接 LAN/bridge、接口地址与 P2P peer、保留区优先拒绝。物理出口需有唯一可证 on-link 网关，普通、未限定作用域的静态公网主机路由可沿该网关转运。TUN 转运仅接受稳定、活跃且带对端的 P2P 接口、匹配 ifindex 的 link#、无重叠同一网关的完整二分/四分组合。未知、非规范前缀、多 default、冲突、无法核验的静态或 scoped TUN 及运行时变化均停止，记录不支持的具体理由。 |
+| H1 | 用新根、同 seed 的第二次 prepare 和运行根以外的双摘要创建新的工程 UUID，原 seal 字节保留。两链独立验实际 build、Oracle/Nop/纯输出 replay、G1、归档与打包。B 不继承 A 工程通过，无角色或科学归档权限。 |
+
+Mac 以 [README 的两个公开入口](README.md#通用命令的工程验收入口) 和候选中 `mac_validation_argv`、`mac_engineering_validation_argv` 为准。任一非作者静态诊断、资源不符、实际 role/Engine/构建配置身份不符、网络证据不足、输出不符或清理残留应停止推进并保留前置通过及实际退出码。作者诊断保留原始 exit 1。每条链分别在运行根以外固定归档摘要再验证，重打同一包比对字节。root staging 转 UID 1000 用 022、027、077，保留坏模式负例；工程过程不得把历史 tar 的模式覆盖为本次执行模式。Docker Desktop 动态结果、当前机器 TUN 适用性、新 seed comparator/ingest 与实际跨 owner 模式均待新 Mac 验收。

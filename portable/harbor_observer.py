@@ -16,8 +16,11 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
+from .evidence_origin import require_origin
 from .integrity import Invalid, identity, parse, read, sha, write
-from .network_controls import METHOD, TARGETS, host_request_batch, issue_pin, pinned_request, pinned_tls, request_batch, validate_pair_set
+from .native_build import verify_native_build, verify_sidecar_image
+from .network_controls import (CONTAINER_CLOCK, HOST, METHOD, TARGETS, clock_sample, host_request_batch, host_window,
+                               issue_pin, pinned_request, pinned_tls, range_clock, request_batch, time_span, validate_pair_set)
 
 PROJECT_KEY = "com.docker.compose.project"
 SERVICE_KEY = "com.docker.compose.service"
@@ -125,14 +128,21 @@ def verifier_exec(events, *, verifier_id=None, command=VERIFIER_COMMAND):
 
 
 def pinned_public(probe):
-    from .network_controls import verify_pin
-
-    pin = verify_pin(probe["pin"])
+    pin = probe["pin"]
     response = probe["verifier_tls"]
-    return (probe["pin_sha256"] == identity(pin) and response.get("peer") == pin["ip"]
+    life = probe["learner_window"]
+    begin, terminal = life["before"], life["after"]
+    return (pin["host"] == HOST and probe["pin_sha256"] == identity(pin) and response.get("peer") == pin["ip"]
             and response["host"] == pin["host"] == response["sni"] and response["port"] == 443
-            and response["connected"] is True and response["tls_verified"] is True and response["status"] == 200
-            and pin["received"] <= response["started"] <= response["ended"] < pin["expires"])
+            and response["connected"] is True and response["socket_connected"] is True
+            and response["tls_verified"] is True and response["status"] == 200
+            and begin == terminal and begin["running"] is True and type(begin["pid"]) is int and begin["pid"] > 0
+            and bool(begin["started_at"]) and begin["netns"] == probe["netns"]
+            and host_window(pin, life["origin_clock"], (life["reserve_clock"], life["dispatch_clock"], life["collected_clock"]),
+                            final=life["terminal_clock"])
+            and life["dispatch_clock"]["utc"] - 0.25 <= response["started"] <= response["ended"] <= life["collected_clock"]["utc"] + 0.25
+            and pin["received"] <= response["started"] <= response["ended"] < pin["expires"]
+            and time_span(range_clock(response, "started"), range_clock(response, "ended"), CONTAINER_CLOCK))
 
 
 def public_observation(probe):
@@ -207,8 +217,7 @@ def sidecar_policy_valid(row, active, context):
             or host["port_bindings"] or host["binds"]
             or set(host["cap_add"] or []) != {"NET_ADMIN", "NET_RAW"}
             or host["network_mode"] not in {"bridge", row["project"] + "_default"}
-            or row["user"] not in {"", "0", "root", "0:0"}
-            or row["compose"]["static"].get("docker-compose-egress-control.yaml") != STATIC_COMPOSE["docker-compose-egress-control.yaml"]):
+            or row["user"] not in {"", "0", "root", "0:0"}):
         return False
     digest = row["image_id"]
     if (not IMAGE_ID.fullmatch(digest) or row["image"]["id"] != digest
@@ -225,25 +234,15 @@ def sidecar_policy_valid(row, active, context):
     return rules == native_policy_text(resolver)
 
 
-def native_image_valid(row, context, role):
-    from .integrity import HASH
+def native_image_valid(row):
 
     img = row["image"]
     if (not IMAGE_ID.fullmatch(row["image_id"]) or img["id"] != row["image_id"]
             or img["lookup_id"] != row["image_id"] or (img["os"], img["architecture"]) != ("linux", "arm64")
-            or img["ref"].split(":")[0] != "hb__" + row["project"] or not img["layers"]
+            or not img["layers"]
             or not all(IMAGE_ID.fullmatch(item) for item in img["layers"]) or row["mounts"]
             or row["host"]["binds"] or row["host"]["pid_mode"] or row["host"]["port_bindings"]
             or row["host"]["cap_add"]):
-        return False
-    files = row["compose"]
-    if (files["engine"] != context["engine"] or files["task_context"] != context["task_context"]
-            or files["dockerfile_sha256"] != context["dockerfile_sha256"] or files["instruction_sha256"] != context["instruction_sha256"]
-            or files["static"].get("docker-compose-build.yaml") != STATIC_COMPOSE["docker-compose-build.yaml"]
-            or set(files["static"]) - STATIC_COMPOSE.keys()
-            or any(STATIC_COMPOSE[key] != digest for key, digest in files["static"].items())
-            or not files["generated"] or not all(HASH.fullmatch(value) for value in files["generated"].values())
-            or not all(re.fullmatch(r"(?:docker-compose[-_][a-z-]+|compose)\.json", name) for name in files["generated"])):
         return False
     return True
 
@@ -269,6 +268,7 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
         raise Invalid("Harbor observation digest changed")
     try:
         raw = read(root / "observer.json")
+        require_origin(subject["execution_origin"], raw)
         if raw["producer"] != "docker_engine_live_observer_v2" or raw["subject"] != subject:
             raise Invalid("Harbor observer is not bound to this attempt")
         for name, digest in raw["artifacts"].items():
@@ -277,6 +277,11 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
             real_directory(target.parent)
             if sha(target) != digest:
                 raise Invalid("Harbor raw observer artifact changed")
+        base = root / "compose-capture"
+        observed_compose = {p.relative_to(root).as_posix() for p in base.rglob("*") if p.is_file()} if base.is_dir() else set()
+        listed = {name for name in raw["artifacts"] if name.startswith("compose-capture/")}
+        if listed != observed_compose:
+            raise Invalid("Native Compose original evidence is missing or unlisted")
         if (not raw["stream_open"] or raw["errors"] or not raw["temporary_files_observed"]
                 or not raw["inspections"] or any(value is not False for value in raw["residual"].values())):
             return {"status": "evidence_incomplete", "reason": "observer/temp/cleanup evidence missing"}
@@ -325,10 +330,16 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
             expected = (profile.cpus, profile.memory_bytes) if learner else (
                 profile.verifier_cpus, profile.verifier_memory_bytes)
             user = {"solver", "1000", "1000:1000"} if learner else {"", "root", "0", "0:0"}
-            if (not native_image_valid(row, contract, role)
+            if (not native_image_valid(row)
                     or probe["content"] != contract[role]
                     or ("output_content" in contract and not learner and probe.get("output_content") != contract["output_content"])):
                 return {"status": "policy_failed", "reason": role + " force-build identity, mount or role content"}
+            verify_native_build(root, row, subject, role, original_tmp=raw["tempdir"])
+            if row["host"]["network_mode"].startswith("container:"):
+                linked = row["host"]["network_mode"].split(":", 1)[1]
+                if linked not in sidecars:
+                    return {"status": "evidence_incomplete", "reason": "native network holder is not bound to this trial"}
+                verify_sidecar_image(root, sidecars[linked][0], subject)
             pair_ok = False
             if not learner or profile.harbor_network != "public":
                 paired = probe.get("pair") or {}
@@ -336,6 +347,8 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
                 expected_context = {"subject_sha256": identity(subject), "trial": trial,
                                     "container_id": container_id, "role": role, "method": METHOD,
                                     "observer_policy_sha256": observer_policy_digest(), "nonce": nonce}
+                if paired.get("container_before", {}).get("netns") != probe["netns"]:
+                    return {"status": "evidence_incomplete", "reason": "paired controls used an unbound network namespace"}
                 if not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce):
                     return {"status": "evidence_incomplete", "reason": role + " has no unique observer nonce"}
                 commands = []
@@ -362,7 +375,7 @@ def engineering_evidence(root, *, trial, profile, subject, expected_sha=None):
                     return {"status": result, "reason": role + " control pair set", "control": control,
                             "service_observation": public_observation(probe)}
                 pair_ok = True
-            elif not pinned_public(probe):
+            elif (probe["learner_window"]["before"]["id"] != container_id or not pinned_public(probe)):
                 return {"status": "evidence_incomplete", "reason": "named public TLS control could not be established"}
             if not probes_match(row, probe, role, public=profile.harbor_network == "public",
                                 sidecars=sidecars, expected=expected, user=user,
@@ -430,28 +443,6 @@ def observe(job, root, env, *, subject, task):
             raise Invalid(f"Docker {args[0]} returned {result.returncode}: {result.stderr[:300]}")
         return result.stdout
 
-    def capture_compose(paths):
-        from .integrity import inventory
-
-        static, generated = {}, {}
-        for value in paths.split(","):
-            path = Path(value)
-            if path.name in STATIC_COMPOSE and path.parent.name == "docker":
-                if path.name in static:
-                    raise Invalid("duplicate locked native Compose source")
-                static[path.name] = sha(path)
-            elif (path.is_absolute() and path.is_relative_to(tmp) and len(path.relative_to(tmp).parts) == 2
-                  and re.fullmatch(r"(?:docker-compose[-_][a-z-]+|compose)\.json", path.name)):
-                if path.name in generated:
-                    raise Invalid("duplicate native Compose overlay")
-                generated[path.name] = sha(path)
-            else:
-                raise Invalid("unapproved native Compose source")
-        return {"static": static, "generated": generated, "engine": engine,
-                "task_context": identity(inventory(task / "environment")),
-                "dockerfile_sha256": sha(task / "environment/Dockerfile"),
-                "instruction_sha256": sha(task / "instruction.md")}
-
     def inspect(cid, project, service, role):
         try:
             info = parse(docker("inspect", "--format", "{{json .}}", cid))
@@ -470,10 +461,10 @@ def observe(job, root, env, *, subject, task):
                 image_identity(base)
                 build["base_layers"] = base["RootFS"]["Layers"]
             labels = info["Config"]["Labels"]
-            compose = capture_compose(labels["com.docker.compose.project.config_files"])
+            compose_files = labels["com.docker.compose.project.config_files"].split(",")
             write(captured / (cid + ".json"), {
                 "container_id": cid, "project": project, "service": service, "user": info["Config"]["User"],
-                "image_id": info["Image"], "image": build, "compose": compose, "mounts": info["Mounts"], "host": {
+                "image_id": info["Image"], "image": build, "compose_files": compose_files, "mounts": info["Mounts"], "host": {
                     "ram_limit_bytes": host["Memory"], "memory_plus_swap_limit_bytes": host["MemorySwap"],
                     "cpu_nanos": host["NanoCpus"], "network_mode": host["NetworkMode"],
                     "privileged": host["Privileged"], "devices": host["Devices"],
@@ -489,25 +480,26 @@ def observe(job, root, env, *, subject, task):
                 script = (f"VISIBLE_FILES={sorted(files)!r}\n"
                           + python_inspect.getsource(pinned_tls) + "\n" + python_inspect.getsource(pinned_request)
                           + "\n" + python_inspect.getsource(request_batch) + "\n" + KERNEL_PROBE)
-                if needs_pair:
-                    def process_identity():
-                        state = parse(docker("inspect", "--format", "{{json .State}}", cid))
-                        return {"id": cid, "pid": state["Pid"], "started_at": state["StartedAt"], "running": state["Running"]}
+                def process_identity():
+                    state = parse(docker("inspect", "--format", "{{json .State}}", cid))
+                    ns = docker("exec", cid, "readlink", "/proc/1/ns/net").strip()
+                    return {"id": cid, "pid": state["Pid"], "started_at": state["StartedAt"], "running": state["Running"], "netns": ns}
 
+                origin = clock_sample()
+                if needs_pair:
                     pins = [issue_pin(name) for name in TARGETS]
                     nonce = uuid4().hex
                     # Evict immediately if the planned observation cannot fit its shortest live lease.
                     if min(pin["expires_monotonic"] for pin in pins) - time.monotonic() < 10:
                         raise Invalid("authenticated control leases cannot contain the bounded live observation")
                     before = process_identity()
-                    before_mono, before_utc = time.monotonic(), time.time()
-                    request_start = time.monotonic()
+                    reserve, dispatch = clock_sample(), clock_sample()
                     with ThreadPoolExecutor(max_workers=1) as allowed_side:
                         allowed = allowed_side.submit(host_request_batch, pins)
                         raw_probe = docker("exec", *selector, cid, "/usr/local/bin/python3", "-I", "-c",
                                            script, json.dumps(pins, separators=(",", ":")), nonce)
                         allowed_rows = allowed.result(timeout=8)
-                    request_end = time.monotonic()
+                    collected = clock_sample()
                     probe = parse(raw_probe)
                     sidecar_network = host["NetworkMode"].partition(":")
                     if sidecar_network[0] == "container" and CID.fullmatch(sidecar_network[2]):
@@ -526,20 +518,32 @@ def observe(job, root, env, *, subject, task):
                             "allowlist": docker("exec", linked, "cat", "/opt/egress-sidecar/allowlist.txt"),
                             "rules": docker("exec", linked, "nft", "list", "table", "inet", "gost_egress")}
                     after = process_identity()
+                    terminal = clock_sample()
                     trial_name = next((item.name for item in job.iterdir() if project_role(project, item) == role), None)
                     probe["pair"] = {"method": METHOD, "nonce": nonce, "pins": pins, "pins_sha256": identity(pins),
                         "context": {"subject_sha256": identity(subject), "trial": trial_name, "container_id": cid,
                                     "role": role, "method": METHOD, "observer_policy_sha256": observer_policy_digest(),
                                     "nonce": nonce},
-                        "container_before": before, "container_after": after, "container_before_monotonic": before_mono,
-                        "requests_start_monotonic": request_start, "requests_end_monotonic": request_end,
-                        "container_after_monotonic": time.monotonic(), "container_before_utc": before_utc,
-                        "container_after_utc": time.time(), "allow": allowed_rows,
-                        "verifier": probe["verifier_requests"]}
+                        "container_before": before, "container_after": after,
+                        "origin_clock": origin, "reserve_clock": reserve, "dispatch_clock": dispatch,
+                        "collected_clock": collected, "terminal_clock": terminal,
+                        "container_before_monotonic": reserve["monotonic"], "requests_start_monotonic": dispatch["monotonic"],
+                        "requests_end_monotonic": collected["monotonic"], "container_after_monotonic": terminal["monotonic"],
+                        "container_before_utc": reserve["utc"], "container_after_utc": terminal["utc"], "allow": allowed_rows,
+                        "verifier": [{**row, "clock_domain": CONTAINER_CLOCK} for row in probe["verifier_requests"]]}
                 else:
                     pin = issue_pin()
+                    before = process_identity()
+                    reserve, dispatch = clock_sample(), clock_sample()
                     probe = parse(docker("exec", *selector, cid, "/usr/local/bin/python3", "-I", "-c", script, json.dumps(pin)))
-                    probe.update(pin=pin, pin_sha256=identity(pin))
+                    collected = clock_sample()
+                    after = process_identity()
+                    terminal = clock_sample()
+                    probe["verifier_tls"]["clock_domain"] = CONTAINER_CLOCK
+                    probe.update(pin=pin, pin_sha256=identity(pin),
+                                 learner_window={"before": before, "after": after, "origin_clock": origin,
+                                                 "reserve_clock": reserve, "dispatch_clock": dispatch,
+                                                 "collected_clock": collected, "terminal_clock": terminal})
             else:
                 probe = {"netns": docker("exec", cid, "readlink", "/proc/self/ns/net").strip()}
             if service == "main" and role == "verifier" and "output_content" in roles:
@@ -629,7 +633,9 @@ def observe(job, root, env, *, subject, task):
             except (Invalid, OSError, subprocess.SubprocessError) as error:
                 residual[cid] = None
                 failures.append("cleanup probe: " + str(error))
-        artifacts = {p.relative_to(root).as_posix(): sha(p) for p in [stream, *sorted(captured.glob("*.json"))]}
+        artifacts = {p.relative_to(root).as_posix(): sha(p) for p in [stream, *sorted(captured.glob("*.json")),
+                     *(p for p in sorted((root / "compose-capture").rglob("*")) if p.is_file())]}
         write(root / "observer.json", {"producer": "docker_engine_live_observer_v2", "subject": subject,
-              "stream_open": stream_open, "engine": engine, "errors": failures, "inspections": sorted(inspections),
+              "stream_open": stream_open, "engine": engine, "errors": failures,
+              "execution_origin": subject["execution_origin"], "inspections": sorted(inspections),
               "tempdir": str(tmp), "residual": residual, "artifacts": artifacts, "temporary_files_observed": sorted(observed_tmp)})

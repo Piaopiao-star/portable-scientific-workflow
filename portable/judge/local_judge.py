@@ -101,11 +101,12 @@ def run(args, *, fixture_url=None, seconds=None, memory=MEMORY_BYTES,
     if not fixture and (profile != from_seal(args.seal) or args.build.get("source") != args.seal.get("source")):
         raise RunError("Build receipt differs from the sealed profile and source")
     if not fixture and profile.name == OFFICIAL:
+        from portable.evidence_origin import CONTROLLER
         from portable.readiness import VerifiedEvidence, subject
 
         authorization = getattr(args, "public_authorization", None)
         if (not isinstance(authorization, VerifiedEvidence) or authorization.axis != "network_isolation"
-                or authorization.status != "passed" or authorization.subject != subject(args.seal, args.run_id)):
+                or authorization.status != "passed" or authorization.origin != CONTROLLER or authorization.subject != subject(args.seal, args.run_id)):
             raise Blocked("Formal public Judge requires same-run verified public-only egress")
 
     if seconds is None:

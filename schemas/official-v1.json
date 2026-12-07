@@ -765,6 +765,7 @@
         "status": {
           "enum": [
             "not_run",
+            "fixture_only",
             "pending",
             "passed",
             "failed",
@@ -890,6 +891,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "execution_origin",
         "schema",
         "kind",
         "run_id",
@@ -904,6 +906,7 @@
         "readiness"
       ],
       "properties": {
+        "execution_origin": {"enum": ["live_controller", "offline_synthetic"]},
         "schema": {
           "const": 1
         },

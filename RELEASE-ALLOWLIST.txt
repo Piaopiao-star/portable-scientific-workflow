@@ -45,6 +45,7 @@ portable/auth/protocol/tag-object.json
 portable/auth/test_auth_preflight.py
 portable/cli.py
 portable/delivery.py
+portable/evidence_origin.py
 portable/harbor_ingest.py
 portable/harbor_observer.py
 portable/images.py
@@ -62,6 +63,7 @@ portable/judge/r2/judge_run.py
 portable/judge/r2/judge_smoke.py
 portable/judge/scripts/judge_model_catalog.json
 portable/live.py
+portable/native_build.py
 portable/native_trajectory.py
 portable/network_controls.py
 portable/official.py
@@ -103,6 +105,7 @@ tasks/life-sciences/biology/spatial-domain/tests/test_outputs.py
 tasks/life-sciences/biology/spatial-domain/tests/verify.py
 tests/test_official.py
 tests/test_repair_748.py
+tests/test_repair_d165.py
 tests/test_repair_e48.py
 tests/test_stage_b.py
 tests/test_workflow.py

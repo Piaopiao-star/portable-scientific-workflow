@@ -90,19 +90,22 @@ def context_for(root, task, state, seal):
     context = request_context(root, task, state, seal, build)
     require_official(root, state, task, seal)
     helper = verify_helper(root / "public-helper.json", seal, state["id"], build["docker_engine_id"])
-    verify_baselines_receipt(root / "acceptance", seal, state["id"], context["runtime_receipt_sha256"],
-                             engine_id=build["docker_engine_id"])
+    runtime_evidence = verify_baselines_receipt(root / "acceptance", seal, state["id"], context["runtime_receipt_sha256"],
+                             engine_id=build["docker_engine_id"], task=task)
     attempt = state["public_boundary_fixture"]["attempt"]
     if not isinstance(attempt, str) or not attempt.isascii() or not attempt.isdecimal():
         raise Invalid("Malformed scientific-review fixture attempt")
-    verify_public_fixture(root / "public-boundary-fixture" / attempt, seal, state["id"], context["network_receipt_sha256"],
+    network_evidence = verify_public_fixture(root / "public-boundary-fixture" / attempt, seal, state["id"], context["network_receipt_sha256"],
                           build, helper_image=helper["image"]["id"])
+    if any(row.status != "passed" for row in (runtime_evidence, network_evidence)):
+        raise Blocked("Scientific review needs actual live engineering provenance")
     return context
 
 
 def export_review(run, state):
-    from .workflow import ROLES, frozen, require
+    from .workflow import ROLES, frozen, require, require_role_backed
 
+    require_role_backed(state)
     require(state, *ALLOWED)
     task, seal, _ = frozen(run, state)
     context = context_for(run, task, state, seal)
@@ -172,8 +175,9 @@ def verify_packet(root, task, state, seal):
 
 def import_review(run, state, artifacts, rollout, turn_id):
     from .integrity import regular
-    from .workflow import check_role_thread, frozen, move, require, turn_evidence
+    from .workflow import check_role_thread, frozen, move, require, require_role_backed, turn_evidence
 
+    require_role_backed(state)
     require(state, *ALLOWED)
     task, seal, _ = frozen(run, state)
     request = verify_packet(run, task, state, seal)

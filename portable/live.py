@@ -8,6 +8,7 @@ import signal
 import subprocess
 from types import SimpleNamespace
 
+from .evidence_origin import current, evidence_origin, require_live, require_origin
 from .acceptance import baselines, bytes_only, ingest
 from .images import docker_ready, fresh_build, verified_build
 from .integrity import Blocked, Invalid, OUTPUT_CAP, PUBLIC_CAP, identity, inventory, read, sha, subtree, verify, write
@@ -92,6 +93,8 @@ def build_accept_export(run, state, command, runtime):
     states = {"build": "task_frozen", "accept": "image_audited", "public-export": "accepted"}
     require(state, states[command])
     task, seal, proof = frozen(run, state)
+    if from_seal(seal).name == OFFICIAL:
+        require_origin(current(), state)
     if command == "build":
         if from_seal(seal).name == OFFICIAL:
             from .judge.public_boundary import verify_helper
@@ -113,7 +116,7 @@ def build_accept_export(run, state, command, runtime):
             from .acceptance import verify_baselines_receipt
 
             require_official(run, state, task, seal)
-            verify_baselines_receipt(run / "acceptance", seal, state["id"], proof["acceptance"]["receipt.json"]["sha256"])
+            verify_baselines_receipt(run / "acceptance", seal, state["id"], proof["acceptance"]["receipt.json"]["sha256"], task=task)
         public = run / "public"
         public.mkdir(mode=0o700)
         shutil.copytree(task / "environment/public", public / "input-tree")
@@ -134,6 +137,7 @@ def public_fixture(run, state):
     from .judge.public_fixture import exercise, verify_public_fixture
 
     require(state, "public_exported")
+    require_origin(current(), state)
     task, seal, _ = frozen(run, state)
     require_official(run, state, task, seal)
     build = verified_build(task, seal, run / "build")
@@ -154,10 +158,15 @@ def public_fixture(run, state):
 
 
 def judge(run, state, runtime, auth_file):
+    from .workflow import require_role_backed
+
+    require_role_backed(state)
     require(state, "public_exported")
     task, seal, proof = frozen(run, state)
     official = from_seal(seal).name == OFFICIAL
     gate = state.get("public_boundary_fixture")
+    if official and "execution_origin" in state:
+        require_live(evidence_origin(state))
     if official and not gate:
         raise Blocked("Formal public Judge requires a controller-bound workflow fixture-public pass")
     engine_id = docker_ready()
@@ -177,6 +186,8 @@ def judge(run, state, runtime, auth_file):
             raise Invalid("public fixture attempt must be local to this run")
         authorized = verify_public_fixture(run / "public-boundary-fixture" / step, seal, state["id"],
                                            gate["sha256"], build, helper_image=helper["image"]["id"])
+    if official:
+        require_live(authorized.origin)
     args = SimpleNamespace(public_dir=run / "public/input-tree", instruction=run / "public/instruction.md",
                            destination=run / "judge", codex_bin=component_codex(runtime),
                            auth_file=auth_file, build=build, seal=seal, effort="high", public_authorization=authorized,
@@ -235,6 +246,9 @@ def scoring_input(run, state):
 
 
 def score(run, state, runtime):
+    from .workflow import require_role_backed
+
+    require_role_backed(state)
     require(state, "judge_completed", "score_invalid")
     attempt, build, proof, subject = scoring_input(run, state)
     previous = state.get("score_attempt")
