@@ -48,6 +48,7 @@ portable/cli.py
 portable/compose_contract.py
 portable/delivery.py
 portable/evidence_origin.py
+portable/execution_graph.py
 portable/harbor_ingest.py
 portable/harbor_observer.py
 portable/images.py
@@ -71,6 +72,7 @@ portable/native_trajectory.py
 portable/network_controls.py
 portable/official.py
 portable/preflight.py
+portable/process_capture.py
 portable/profiles.py
 portable/readiness.py
 portable/release.py
@@ -114,6 +116,7 @@ tasks/life-sciences/biology/spatial-domain/tests/verify.py
 tests/test_official.py
 tests/test_repair_13c.py
 tests/test_repair_748.py
+tests/test_repair_7a4.py
 tests/test_repair_d165.py
 tests/test_repair_e48.py
 tests/test_stage_b.py

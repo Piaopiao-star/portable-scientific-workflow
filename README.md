@@ -14,7 +14,10 @@ export PORTABLE_RUNTIME_ROOT="$PWD/.runtime"
 mkdir -p .private
 (umask 077 && .runtime/venv/bin/python -c 'import secrets; print(secrets.token_hex(16))' > .private/repro-seed.hex)
 r() { ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro "$@"; }
-./scripts/workflow preflight-bootstrap --run runs/bootstrap-preflight --profile official-tbs-62f1ce92 > evidence-local/bootstrap-preflight.stdout
+./scripts/workflow preflight-dependencies --run runs/dependency-baseline --profile official-tbs-62f1ce92 > evidence-local/preflight-dependencies.stdout
+# 验收者在 canary 启动前核依赖来源并在 run 外固定依赖批准摘要
+: "${DEPENDENCY_SHA256:?需要独立固定的依赖批准摘要}"
+./scripts/workflow preflight-bootstrap --run runs/bootstrap-preflight --profile official-tbs-62f1ce92 --dependency-run runs/dependency-baseline --dependency-sha256 "$DEPENDENCY_SHA256" > evidence-local/bootstrap-preflight.stdout
 # 从独立验收记录取摘要，然后继续输入准备
 : "${BOOTSTRAP_SHA256:?需要独立固定的 bootstrap preflight 摘要}"
 r --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
@@ -57,6 +60,8 @@ done
 源码包发布入口要求独立 Git checkout 且状态干净。下载源码 tar 后可运行其余复现命令，打包时使用对应 commit 的干净 Git 副本。版本候选、校验和和源码包写到 `--output`。修复候选使用独立输出目录，旧版本包保留原处。
 
 Mac 验收者在两条链外核验 bootstrap 的真实安装依赖清单、固定 marker 试验、非 root 模式、实际退出与清理，再固定 `BOOTSTRAP_SHA256`、源码、profile/backend、Engine 和操作者。运行时、镜像、Compose 或拓扑变化、过期、失败与残留会要求重做受影响验证。Bootstrap 不提供历史 live DNS pin。每条链围绕其新容器取得本次目标网络证据，正式 Judge 还会重新核 live 边界。
+
+依赖批准在 canary 前完成。验收者核已固定源码、解释器发行包、锁定 wheel 及有效安装映射，以及本机受信 Docker、Compose、系统程序、加载上下文和共享缓存身份，再在 run 外保存 `dependency-baseline.json` 的摘要、适用候选、profile/backend、runtime 和 Engine。真实启动来源、逐进程 argv/退出和装载原件用于验证这份批准。短命子进程或共享缓存成员无法取得可归属证据时，保留原退出与清理结论并阻断验收。历史归档用封存的批准及原件重验。实时复用还核当前安装身份。
 
 ## 通用命令的工程验收入口
 

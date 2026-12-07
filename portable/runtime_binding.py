@@ -128,13 +128,69 @@ def python_tree(root):
     return rows
 
 
-def freeze(runtime, requirements):
+def validate_python_source(runtime,archive,expected):
+    """Tie the actual stand-alone installation to the pinned distribution, including links."""
+    import tarfile
+
+    if sha(archive)!=expected:
+        raise Invalid("Standalone Python archive differs from the upstream lock")
+    rows={}
+    deferred={}
+    with tarfile.open(archive,"r:*") as bundle:
+        for item in bundle:
+            name=Path(item.name)
+            if name.is_absolute() or ".." in name.parts or not name.parts or name.parts[0]!="python":
+                raise Invalid("Unexpected path in the standalone Python distribution")
+            if item.isdir():
+                continue
+            relative=name.relative_to("python").as_posix()
+            if relative in rows or relative in deferred:
+                raise Invalid("Duplicate Python distribution member")
+            if item.issym():
+                rows[relative]={"link":item.linkname}
+            elif item.isfile():
+                with bundle.extractfile(item) as stream:
+                    rows[relative]={"sha256":hashlib.file_digest(stream,"sha256").hexdigest()}
+            elif item.islnk():
+                link=Path(item.linkname)
+                if not link.parts or link.parts[0]!="python" or ".." in link.parts:
+                    raise Invalid("Unbound Python distribution hard link")
+                deferred[relative]=link.relative_to("python").as_posix()
+            else:
+                raise Invalid("Unknown Python distribution member")
+    for key,link in deferred.items():
+        if link not in rows or "sha256" not in rows[link]:
+            raise Invalid("Python distribution hard link lacked original bytes")
+        rows[key]=rows[link]
+    if rows!=python_tree(runtime/"python"):
+        raise Invalid("Actual interpreter/standard library does not match the approved distribution")
+    return identity(rows)
+
+
+def freeze(runtime, requirements, *, python_archive, python_sha256):
     site=site_directory(runtime)
     items=validate_wheels(runtime/"wheels",site,requirements)
     tree=installation(runtime)
-    result={"wheel_sources":items,"install_tree":tree,"install_sha256":identity(tree)}
+    python_source=validate_python_source(runtime,python_archive,python_sha256)
+    result={"wheel_sources":items,"install_tree":tree,"install_sha256":identity(tree),
+            "python_source":{"archive_sha256":python_sha256,"files_sha256":python_source}}
     write(runtime/"installed-files.json",result)
     return sha(runtime/"installed-files.json")
+
+
+def approved_index(runtime, *, observed=None):
+    from .images import ROOT
+    from .release import release_inventory
+
+    tree=observed or read(runtime/"installed-files.json")["install_tree"]
+    site=site_directory(runtime).relative_to(runtime).as_posix()
+    files={f"{site}/{name}":row["sha256"] for name,row in tree["site"].items()
+           if row["type"]=="file"}
+    files.update({f"python/{name}":row["sha256"] for name,row in tree["python_installation"].items()
+                  if "sha256" in row})
+    files.update({f"venv/bin/{name}":row["sha256"] for name,row in tree["bin"].items()
+                  if "link" not in row})
+    return {"runtime":files,"project":release_inventory()}
 
 
 def current_binding(runtime, engine):
@@ -148,6 +204,11 @@ def current_binding(runtime, engine):
         raise Blocked("Runtime installation is not bound to bootstrap, install the fixed dependencies")
     manifest=read(record)
     locks=[ROOT/"locks"/name for name in boot["lock_sha256"]]
+    distribution=read(ROOT/"locks/upstream.json")["python"][boot["profile"]]["sha256"]
+    if (manifest["python_source"]["archive_sha256"]!=distribution or
+            manifest["python_source"]["files_sha256"]!=identity(manifest["install_tree"]["python_installation"])
+            or sha(root/"downloads"/distribution)!=distribution):
+        raise Invalid("Actual bootstrap did not bind the approved interpreter distribution")
     if validate_wheels(root/"wheels",site_directory(root),locks)!=manifest["wheel_sources"]:
         raise Invalid("Installed runtime wheel set differs from bootstrap")
     observed=installation(root)
@@ -173,10 +234,28 @@ def current_binding(runtime, engine):
         if observed["site"][relative]["sha256"]!=sha(file):
             raise Invalid("Actual Harbor import path differs from verified installed module")
         code[name]={"path":relative,"sha256":sha(file)}
-    return {"runtime_root":str(root),"bootstrap_sha256":sha(root/"bootstrap.json"),
+    from .native_loader import DarwinImages
+    compose=compose_identity(selected,env)
+    interpreter=executable(component_python(root))
+    harbor=executable(root/"venv/bin/harbor")
+    codex=executable(component_codex(root))
+    owner=executable(__import__("sys").executable)
+    if owner!=interpreter:
+        raise Blocked("Native subprocess controller must use the verified runtime interpreter")
+    image_api=DarwinImages()
+    system={}
+    for candidate in ("/bin/bash","/bin/sh","/usr/bin/git","/usr/bin/uname"):
+        if Path(candidate).is_file():
+            item=executable(candidate)
+            system[item["path"]]=item
+    for name in ("harbor","harbor.trial.trial"):
+        code[name]["required"]=True
+    return {"runtime_root":str(root),"project_root":str(ROOT),"bootstrap_sha256":sha(root/"bootstrap.json"),
             "installation_sha256":sha(record),"project_source":source_identity(),"engine":engine,
-            "python":executable(component_python(root)),"harbor":executable(root/"venv/bin/harbor"),
-            "codex":executable(component_codex(root)),"compose":compose_identity(selected,env),"modules":code,
+            "python":interpreter,"harbor":harbor,"codex":codex,"compose":compose,"modules":code,
+            "owner_program":owner,"programs":{"python":interpreter,"docker":compose["docker"],"compose":compose["plugin"]},
+            "system_programs":system,"native_cache":{"uuid":image_api.cache},
+            "file_index_sha256":identity(approved_index(root,observed=observed)),
             "agent_selectors":["oracle","nop","portable.harbor_ingest:SubmissionIngest"]}
 
 
@@ -211,38 +290,49 @@ def loaded_files(runtime,project):
 def run_harbor():
     import runpy
     import sys
+    from .evidence_origin import CONTROLLER
     from .images import ROOT
+    from .native_loader import DarwinImages,check_search,fingerprint
+    from .process_capture import instrument
+    from .stage_ledger import process_identity
 
     program,report,*args=sys.argv[1:]
     selected=Path(program).resolve(strict=True)
     out=Path(report)
     runtime=selected.parent.parent.parent
-    from .native_loader import DarwinImages,check_search,fingerprint
     check_search(os.environ)
+    binding=read(out.parent/"execution-binding.json")
+    shim=binding["shim"]
+    expected=binding["approval"]
     natives=DarwinImages(track=True)
-    invocations=[]
-    def audit(event,details):
-        if event=="ctypes.dlopen" and details[0] is not None:
-            value=os.fsdecode(details[0])
-            fingerprint(value,(runtime,),natives)
-        if event!="subprocess.Popen":
-            return
-        requested,argv,cwd,env=details
-        raw=os.fsdecode(requested)
-        located=raw if Path(raw).is_absolute() else shutil.which(raw,path=(env or os.environ).get("PATH"))
-        if not located:
-            raise Invalid("Harbor child executable cannot be located")
-        path=Path(located).resolve(strict=True)
-        if not any(path.is_relative_to(base) for base in (out.parent,runtime,Path("/usr/bin"),Path("/bin"),
-                                                        Path("/usr/sbin"),Path("/sbin"))):
-            raise Invalid("Harbor selected an unbound subprocess executable")
-        invocations.append({"program":executable(path),"argv":[os.fsdecode(arg) for arg in argv],"cwd":str(cwd or Path.cwd())})
-    sys.addaudithook(audit)
+    if natives.cache!=expected["native_cache"]["uuid"]:
+        raise Blocked("Native cache changed between preparation and launch")
+    from .execution_graph import approved_bytes,image_allowed
+    approved=approved_bytes(expected,read(out.parent/"approved-files.json"))
+    def inspect_load(event,args):
+        if event=="ctypes.dlopen" and args[0] is not None:
+            image=fingerprint(os.fsdecode(args[0]),(runtime,),natives)
+            cache={"uuid":natives.cache,"members":[image["path"]]} if image["kind"]=="darwin_shared_cache" else expected["native_cache"]
+            image_allowed(image,approved,cache)
+    sys.addaudithook(inspect_load)
+    actual=process_identity(os.getpid())
     sys.argv=[str(selected),*args]
+    claim=list(sys.argv)
+    primary=None
+    children=[]
     try:
-        runpy.run_path(str(selected),run_name="__main__")
+        with instrument(out.parent/"processes","harbor",approval=expected,outer_program=shim) as children:
+            runpy.run_path(str(selected),run_name="__main__")
+    except BaseException as error:
+        primary=error
+        raise
     finally:
-        write(out,{"python":executable(sys.executable),"harbor":executable(selected),
-                   "argv":sys.argv,"modules":loaded_files(runtime,ROOT),"children":invocations,
-                   "native_cache_uuid":natives.cache,
-                   "native_images":[fingerprint(name,(runtime,),natives) for name in natives.snapshot()]})
+        try:
+            write(out,{"python":executable(sys.executable),"harbor":executable(selected),"execution_origin":CONTROLLER,
+                       "argv":claim,"process":actual,"modules":loaded_files(runtime,ROOT),"children":children,
+                       "native_cache_uuid":natives.cache,
+                       "native_images":[fingerprint(name,(runtime,),natives) for name in natives.snapshot()]})
+        except (OSError,ValueError,RuntimeError) as error:
+            if primary is None or isinstance(primary,SystemExit) and primary.code in (None,0):
+                raise
+            primary.add_note(f"Harbor dependency observation separately failed: {error}")

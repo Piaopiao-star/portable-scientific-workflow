@@ -282,79 +282,158 @@ def trial_command(task, jobs, agent, name, extra=()):
             "--jobs-dir", str(jobs), "--job-name", name, "--max-retries", "0", "--force-build"]
 
 
-def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_subject, runtime=None):
-    args = trial_command(task, destination / "jobs", agent, name, extra)
-    observation = destination / (name + "-runtime")
-    tmp = observation / "tmp"
-    tmp.mkdir(mode=0o700, parents=True)
-    env = install_shim(observation, harbor_env(tmp), attempt_subject)
-    if attempt_subject["execution_origin"]!="offline_synthetic":
-        env.update(DYLD_PRINT_LIBRARIES="1",DYLD_PRINT_TO_FILE=str(observation/"native-loader.log"))
-    resolved = subprocess.check_output([sys.executable, "-I", "-c",
-                                       "import tempfile; print(tempfile.gettempdir())"],
-                                      text=True, env=env).strip()
-    if Path(resolved) != tmp or Path(resolved).resolve() != tmp.resolve():
-        raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")
-    write(destination / (name + "-command.json"),
-          {"argv": [str(executable), *args], "tempfile_gettempdir": resolved})
-    command_result = destination / (name + "-command-result.json")
-    from datetime import timezone
+def artifact_digest(path):
+    return sha(path) if path.is_file() else None
 
-    started = datetime.now(timezone.utc).isoformat()
-    failure, exit_code = None, None
-    owned = observation / (name + "-owned.json")
-    started_clock = clock()
+
+def dependency_observation(observation,attempt,owned,command):
+    from .execution_graph import process_records,shim_exec_records,validate_graph
+    from .native_loader import DarwinImages, trace_receipt
+
+    expected=attempt["runtime_closure"]
+    binding=read(observation/"execution-binding.json")
+    if binding["approval"]!=expected or artifact_digest(observation/"native-docker-bin/docker")!=binding["shim"]["sha256"]:
+        raise Invalid("Prepared native executable identities changed")
+    approved=read(observation/"approved-files.json")
+    runtime=Path(expected["runtime_root"])
+    paths=[Path(row["path"]).parent for row in expected["programs"].values()]
+    paths.extend(Path(p).parent for p in expected["system_programs"])
+    trace=observation/"native-loader.log"
+    raw=trace.read_text()
+    images=DarwinImages()
+    if images.cache!=expected["native_cache"]["uuid"]:
+        raise Blocked("Loader cache identity changed during the owned invocation")
+    parsed=trace_receipt(raw,(runtime,*paths),images,expected_programs=[
+        Path(expected["programs"][role]["path"]) for role in ("python","docker","compose")])
+    scope=sha(observation/"execution-binding.json")
+    evidence,processes,parents=process_records(observation/"processes",attempt["execution_origin"],scope)
+    execs=shim_exec_records(observation/"shim-execs",attempt["execution_origin"],scope)
+    cache_members=sorted({row["path"] for group in parsed["pid_images"].values()
+                          for row in group.values() if row["kind"]=="darwin_shared_cache"})
+    report={**parsed,"trace_sha256":sha(trace),"attempt_dir":str(observation),
+            "process_records":evidence,"processes":processes,"process_parents":parents,"shim_execs":execs,
+            "cache_members":cache_members,"execution_origin":attempt["execution_origin"]}
+    validate_graph(expected,approved,read(owned),read(observation/"runtime-loaded.json"),report,raw,
+                   command=command,shim=binding["shim"],proof_origin=attempt["execution_origin"])
+    write(observation/"native-loader.json",report)
+
+
+def run_trial(executable, task, destination, agent, name, extra=(), *, attempt_subject, runtime=None):
+    from datetime import timezone
+    from uuid import uuid4
+    from .runtime_binding import approved_index, executable as resolved_program, harbor_launch
+
+    args=trial_command(task,destination/"jobs",agent,name,extra)
+    command=[str(executable),*args]
+    observation=destination/(name+"-runtime")
+    tmp=observation/"tmp"
+    tmp.mkdir(mode=0o700,parents=True)
+    owned=observation/(name+"-owned.json")
+    native_cleanup=observation/"native-cleanup.json"
+    command_path=destination/(name+"-command.json")
+    command_result=destination/(name+"-command-result.json")
+    observer=observation/"observer.json"
+    started_clock=clock()
+    started=datetime.now(timezone.utc).isoformat()
+    live=attempt_subject["execution_origin"]!="offline_synthetic"
+    budget=240 if attempt_subject.get("technical_canary") else attempt_subject["profile"]["definition"]["seconds"]+3600
+    primary=None
+    errors=[]
+    loader={"status":"not_run"}
+    runner_called=False
+    observer_started=False
     registry=None
+    child_exit=None
     if runtime is not None:
-        from uuid import uuid4
         registry=runtime/"cleanup-index"/f"{uuid4().hex}.json"
         write(registry,{"confirmed":False,"owner":attempt_subject["run_id"],"stage":name,"started":started_clock})
+    cleanup={"owned":"not_started","engine":"not_started","confirmed":False}
     try:
-        with observe(destination / "jobs" / name, observation, env, subject=attempt_subject, task=task):
-            profile_seconds = attempt_subject["profile"]["definition"]["seconds"]
-            bound=240 if attempt_subject.get("technical_canary") else profile_seconds+3600
-            from .runtime_binding import harbor_launch
+        observer_env=harbor_env(tmp)
+        env=install_shim(observation,observer_env,attempt_subject)
+        resolved=subprocess.check_output([sys.executable,"-I","-c","import tempfile; print(tempfile.gettempdir())"],
+                                         text=True,env=observer_env).strip()
+        if Path(resolved)!=tmp or Path(resolved).resolve()!=tmp.resolve():
+            raise Invalid("Harbor process did not resolve the attempt-local TMPDIR")
+        write(command_path,{"argv":command,"tempfile_gettempdir":resolved})
+        if live:
+            approval=attempt_subject["runtime_closure"]
+            files=approved_index(Path(approval["runtime_root"]))
+            from .execution_graph import approved_bytes
+            approved_bytes(approval,files)
+            write(observation/"approved-files.json",files)
+            write(observation/"execution-binding.json",{"approval":approval,
+                   "attempt_sha256":identity(attempt_subject),"shim":resolved_program(observation/"native-docker-bin/docker")})
+            trace=str(observation/"native-loader.log")
+            env.update(DYLD_PRINT_LIBRARIES="1",DYLD_PRINT_TO_FILE=trace,PORTABLE_LOADER_LOG=trace)
+        # The observer has its own controller process tree, separate from the owned
+        # Harbor trace. Its commands never become members of the Harbor launch graph.
+        observer_started=True
+        with observe(destination/"jobs"/name,observation,observer_env,subject=attempt_subject,task=task):
+            runner_called=True
             run_owned(harbor_launch(executable,args,observation/"runtime-loaded.json"),
-                      cwd=ROOT, env=env, timeout=bound,
-                      output=destination / (name + ".log"), receipt=owned)
-            exit_code = 0
-    except (Invalid, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        failure = str(error)
-        if isinstance(error, subprocess.CalledProcessError):
-            exit_code = error.returncode
-    native_receipt=observation/"native-loader.json"
-    if attempt_subject["execution_origin"]!="offline_synthetic" and (observation/"runtime-loaded.json").is_file():
+                      cwd=ROOT,env=env,timeout=budget,output=destination/(name+".log"),receipt=owned)
+            child_exit=0
+    except BaseException as error:
+        primary=error
+        if isinstance(error,subprocess.CalledProcessError):
+            child_exit=error.returncode
+    finally:
+        for part,path in (("owned",owned),("engine",native_cleanup)):
+            try:
+                if path.is_file():
+                    record=read(path)
+                    proof=record["cleanup"] if part=="owned" else record
+                    cleanup[part]="confirmed" if proof.get("confirmed") is True else "unknown"
+                    if part=="owned" and type(record.get("exit")) is int:
+                        child_exit=record["exit"]
+                elif runner_called or (part=="engine" and observer_started):
+                    cleanup[part]="unknown"
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                cleanup[part]="unknown"
+                errors.append({"stage":part,"type":type(error).__name__,"reason":str(error)})
+        cleanup["confirmed"]=all(cleanup[part] in {"confirmed","not_started"} for part in ("owned","engine"))
+        if live and runner_called:
+            try:
+                dependency_observation(observation,attempt_subject,owned,
+                                       [str(Path(executable).resolve()),*args])
+                loader={"status":"passed"}
+            except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as error:
+                loader={"status":"blocked" if isinstance(error,Blocked) else "evidence_incomplete",
+                        "type":type(error).__name__,"reason":str(error)}
+                if primary is None:
+                    primary=error
+        if registry is not None:
+            try:
+                write(registry,{"confirmed":cleanup["confirmed"],"cleanup":cleanup,
+                    "owner":attempt_subject["run_id"],"stage":name,"started":started_clock,"ended":clock(),
+                    "native_sha256":artifact_digest(native_cleanup)})
+            except (OSError,ValueError) as error:
+                errors.append({"stage":"cleanup_index","type":type(error).__name__,"reason":str(error)})
+                if primary is None:
+                    primary=error
         try:
-            from .native_loader import DarwinImages,trace_receipt
-            from .runtime_binding import executable
-            recorded=attempt_subject["runtime_closure"]
-            paths=[Path(recorded["compose"][key]["path"]) for key in ("docker","plugin")]
-            directories=tuple({path.parent for path in paths}|{Path(recorded["runtime_root"])})
-            trace=observation/"native-loader.log"
-            data=trace_receipt(trace.read_text(),directories,DarwinImages(),expected_programs=[
-                *paths,Path(recorded["python"]["path"])])
-            write(native_receipt,{**data,"trace_sha256":sha(trace)})
-        except (OSError,ValueError,AttributeError) as error:
-            failure=f"{type(error).__name__}: {error}"
-    write(command_result, {"subject": attempt_subject, "exit": exit_code, "error": failure,
-                           "started_utc": started, "finished_utc": datetime.now(timezone.utc).isoformat(),
-                           "started_clock":started_clock,"finished_clock":clock(),
-                           "owned_sha256":sha(owned) if owned.is_file() else None,
-                           "native_cleanup_sha256":sha(observation/"native-cleanup.json") if (observation/"native-cleanup.json").is_file() else None,
-                           "native_loader_sha256":sha(native_receipt) if native_receipt.is_file() else None,
-                           "runtime_loaded_sha256":sha(observation/"runtime-loaded.json") if (observation/"runtime-loaded.json").is_file() else None,
-                           "supervisor":{"setup_and_cleanup_allowance":3600,"learner_extension_seconds":0},
-                           "harbor_runtime_files": HARBOR_RUNTIME_FILES, "command_sha256": sha(destination / (name + "-command.json")),
-                           "execution_origin": attempt_subject["execution_origin"]})
-    report = observation / "observer.json"
-    if registry is not None:
-        native=observation/"native-cleanup.json"
-        confirmed=(owned.is_file() and read(owned)["cleanup"]["confirmed"] and native.is_file()
-                   and read(native)["confirmed"])
-        write(registry,{"confirmed":confirmed,"owner":attempt_subject["run_id"],"stage":name,
-                        "started":started_clock,"ended":clock(),"native_sha256":sha(native) if native.is_file() else None})
-    return {"observer_sha256": sha(report) if report.is_file() else None,
-            "command_result_sha256": sha(command_result)}
+            write(command_result,{"subject":attempt_subject,"exit":child_exit,
+                "error":str(primary) if primary is not None else None,
+                "error_type":type(primary).__name__ if primary is not None else None,
+                "loader":loader,"cleanup":cleanup,"secondary_errors":errors,
+                "started_utc":started,"finished_utc":datetime.now(timezone.utc).isoformat(),
+                "started_clock":started_clock,"finished_clock":clock(),
+                "owned_sha256":artifact_digest(owned),"native_cleanup_sha256":artifact_digest(native_cleanup),
+                "native_loader_sha256":artifact_digest(observation/"native-loader.json"),
+                "runtime_loaded_sha256":artifact_digest(observation/"runtime-loaded.json"),
+                "observer_sha256":artifact_digest(observer),"harbor_runtime_files":HARBOR_RUNTIME_FILES,
+                "supervisor":{"bound_seconds":budget,"learner_extension_seconds":0},
+                "command_sha256":artifact_digest(command_path),"execution_origin":attempt_subject["execution_origin"]})
+        except (OSError,ValueError) as error:
+            print(f"native command finalization failed: {error}",file=sys.stderr)
+            if primary is None:
+                raise
+            primary.add_note(f"Native command evidence separately failed: {error}")
+            raise primary from error
+    if primary is not None and (not runner_called or isinstance(primary,(KeyboardInterrupt,InterruptedError,SystemExit))):
+        raise primary
+    return {"observer_sha256":artifact_digest(observer),"command_result_sha256":artifact_digest(command_result)}
 
 
 def attempt_subject(seal, run_id, agent, phase, *, output=None, output_files=None, engine_id, origin=None, task=None, original_task=None, runtime_closure=None):
@@ -397,7 +476,7 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
                 or command_result["command_sha256"] != sha(destination / (name + "-command.json"))
                 or not observed["observer_sha256"]):
             raise Invalid("missing successful same-attempt Harbor command or observer")
-        if attempt["execution_origin"] != "offline_synthetic":
+        if attempt["execution_origin"] != "offline_synthetic" or "runtime_closure" in attempt:
             owned = destination / (name + "-runtime") / (name + "-owned.json")
             receipt = read(owned)
             cleanup = read(owned.parent / "native-cleanup.json")
@@ -408,21 +487,41 @@ def check_trial_engineering(destination, name, observed, attempt, trial, profile
                 raise Invalid("Unconfirmed native launcher lifecycle or exact Engine cleanup")
             elapsed(command_result["started_clock"],command_result["finished_clock"])
             elapsed(receipt["started"],receipt["ended"])
+            from .execution_graph import process_records,shim_exec_records,validate_graph
+
             loaded_path=owned.parent/"runtime-loaded.json"
-            if sha(loaded_path)!=command_result["runtime_loaded_sha256"]:
-                raise Invalid("Actual Harbor module and subprocess record changed")
-            loaded=read(loaded_path)
             native_path=owned.parent/"native-loader.json"
-            if sha(native_path)!=command_result["native_loader_sha256"]:
-                raise Invalid("Actual Darwin native loader proof changed")
+            if (sha(loaded_path)!=command_result["runtime_loaded_sha256"]
+                    or sha(native_path)!=command_result["native_loader_sha256"]
+                    or command_result["loader"]["status"]!="passed"):
+                raise Invalid("Actual loader or subprocess receipt changed")
+            loaded=read(loaded_path)
             native=read(native_path)
-            if (native["trace_sha256"]!=sha(owned.parent/"native-loader.log")
-                    or native["cache_uuid"]!=loaded["native_cache_uuid"] or not loaded["native_images"]):
-                raise Invalid("Python and child native loader observations disagree")
+            raw=owned.parent/"native-loader.log"
+            binding=read(owned.parent/"execution-binding.json")
+            files=read(owned.parent/"approved-files.json")
+            scope=sha(owned.parent/"execution-binding.json")
+            events,processes,parents=process_records(owned.parent/"processes",attempt["execution_origin"],scope)
+            execs=shim_exec_records(owned.parent/"shim-execs",attempt["execution_origin"],scope)
+            if (execs!=native["shim_execs"] or binding["attempt_sha256"]!=identity(attempt)
+                    or native["trace_sha256"]!=sha(raw) or (events,processes,parents)!=(
+                    native["process_records"],native["processes"],native["process_parents"])
+                    or binding["approval"]!=attempt["runtime_closure"]
+                    or binding["shim"]["sha256"]!=sha(owned.parent/"native-docker-bin/docker")):
+                raise Invalid("Raw native process graph or executable material changed")
             expected=attempt["runtime_closure"]
-            if (loaded["python"]!=expected["python"] or loaded["harbor"]!=expected["harbor"] or
-                    not {"harbor","harbor.trial.trial"} <= loaded["modules"].keys() or not loaded["children"]):
-                raise Invalid("Missing actual installed Harbor execution closure")
+            from .native_build import shim_source
+            import hashlib
+
+            canonical=shim_source(expected["owner_program"]["path"],expected["project_root"],
+                expected["programs"]["docker"]["path"],native["attempt_dir"]+"/compose-capture",attempt["execution_origin"])
+            if binding["shim"]["sha256"]!=hashlib.sha256(canonical.encode()).hexdigest():
+                raise Invalid("Actual Docker shim bytes differ from the approved controller renderer")
+            command_argv=read(destination/(name+"-command.json"))["argv"]
+            if command_argv[0]!=expected["harbor"]["path"]:
+                raise Invalid("The actual Harbor entry point was not selected")
+            validate_graph(expected,files,receipt,loaded,native,raw.read_text(),command=command_argv,
+                           shim=binding["shim"],proof_origin=attempt["execution_origin"])
             agent=attempt["agent_selector"]
             module={"oracle":"harbor.agents.oracle","nop":"harbor.agents.nop",INGEST_SELECTOR:"portable.harbor_ingest"}[agent]
             if loaded["modules"].get(module,{}).get("sha256")!=expected["modules"][module]["sha256"]:

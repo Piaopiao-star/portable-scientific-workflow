@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 import shutil
+import secrets
 from uuid import uuid4
 
 from .evidence_origin import CONTROLLER, current, require_origin
@@ -123,6 +124,7 @@ def verify_bootstrap(root,expected,runtime,profile,*,engine=None):
 
     row=_fixed_record(root,"bootstrap-preflight.json",expected)
     require_origin(CONTROLLER,row)
+    replay_approval(root,row)
     if row["kind"]!="real_no_science_bootstrap_v1" or row["profile"]!=profile.receipt() or row["backend"]!=backend_contract(profile):
         raise Blocked("Bootstrap preflight used another production scope")
     _time_valid(row["started"],row["ended"],BOOTSTRAP_AGE)
@@ -185,7 +187,44 @@ def probe_views(root,task,seal,build,run_id,helper):
     verify_target_probes(root/"boundary",root/"modes",seal,build,run_id,helper)
 
 
-def bootstrap(root,runtime,profile):
+def dependency_baseline(root,runtime,profile):
+    from .images import docker_ready
+
+    if current()!=CONTROLLER:
+        raise Blocked("Only the real runtime can propose a dependency baseline")
+    root.parent.mkdir(parents=True,exist_ok=True)
+    root.mkdir(mode=0o700)
+    engine=docker_ready()
+    require_clean((runtime/"cleanup-index",))
+    record={"kind":"pre_execution_native_dependencies_v1","execution_origin":current(),
+            "profile":profile.receipt(),"backend":backend_contract(profile),
+            "runtime":closure(runtime,engine)}
+    path=root/"dependency-baseline.json"
+    write(path,record)
+    return {"status":"recorded_for_independent_approval","manifest_sha256":sha(path)}
+
+
+def approved_baseline(root,expected,runtime,profile,engine):
+    record=_fixed_record(root,"dependency-baseline.json",expected)
+    require_origin(CONTROLLER,record)
+    if record!={"kind":"pre_execution_native_dependencies_v1","execution_origin":CONTROLLER,
+                "profile":profile.receipt(),"backend":backend_contract(profile),"runtime":closure(runtime,engine)}:
+        raise Blocked("Independently approved native dependencies do not match this runtime")
+    return record
+
+
+def replay_approval(root,row):
+    approval=root/"dependency-baseline.json"
+    if sha(approval)!=row["dependency_baseline_sha256"]:
+        raise Invalid("Bootstrap does not bind the approved pre-execution dependency evidence")
+    supplied=read(approval)
+    require_origin(CONTROLLER,supplied)
+    if supplied!={"kind":"pre_execution_native_dependencies_v1","execution_origin":CONTROLLER,
+                  "profile":row["profile"],"backend":row["backend"],"runtime":row["runtime"]}:
+        raise Invalid("Archived pre-execution approval does not match the actual bootstrap")
+
+
+def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None):
     from .images import docker_ready,fresh_build
     from .judge.public_boundary import prepare_helper
     from .acceptance import baselines
@@ -200,7 +239,11 @@ def bootstrap(root,runtime,profile):
     with phase(root/"phase-ledger","bootstrap-preflight",binding={"run_id":run_id,"profile":profile.receipt()}):
         engine=docker_ready()
         require_clean((runtime/"cleanup-index",))
-        runtime_facts=closure(runtime,engine)
+        approved=approved_baseline(dependency_root,dependency_sha256,runtime,profile,engine)
+        runtime_facts=approved["runtime"]
+        write(root/"dependency-baseline.json",approved)
+        if sha(root/"dependency-baseline.json")!=dependency_sha256:
+            raise Invalid("Approved dependency receipt changed while freezing the bootstrap")
         routes=route_identity(profile)
         ev=root/"evidence"
         canary=(ev/"canary").resolve()
@@ -219,6 +262,10 @@ def bootstrap(root,runtime,profile):
             (fixture_input/"public").mkdir(parents=True)
             (fixture_input/"public/probe").write_bytes(STAGING_PHRASE)
             (fixture_input/"instruction").write_text("Read the marker using the supplied engineering shell.")
+            # Anonymous, single-attempt leak canaries stay on the controller side.
+            for name in ("private-answer", "auth-sentinel"):
+                with (fixture_input / name).open("x") as sentinel:
+                    sentinel.write(secrets.token_hex(32))
             full_attempt(ev/"stub", fixture_input, ["test -r /task/probe; printf marker >output/probe"],
                          build={**build,"profile":PROFILES[LEGACY].receipt()},codex=component_codex(runtime))
             baselines(canary,runtime,ev/"native",engine_id=engine,run_id=run_id)
@@ -227,7 +274,7 @@ def bootstrap(root,runtime,profile):
             raise Blocked("Bootstrap dependencies changed during the canary")
         record={"kind":"real_no_science_bootstrap_v1","execution_origin":current(),"run_id":run_id,
                 "started":started,"ended":clock(),"profile":profile.receipt(),"backend":backend_contract(profile),
-                "runtime":runtime_facts,"routes":routes,"task_identity":seal["task_identity"],"helper_image":helper,
+                "runtime":runtime_facts,"dependency_baseline_sha256":dependency_sha256,"routes":routes,"task_identity":seal["task_identity"],"helper_image":helper,
                 "baseline_sha256":sha(ev/"native/receipt.json"),"artifacts":inventory(ev)}
         _time_valid(record["started"],record["ended"],BOOTSTRAP_RUN_LIMIT)
         write(root/"bootstrap-preflight.json",record)
@@ -274,6 +321,7 @@ def target(run,runtime,task,seal,run_id,root,expected):
         basis=folder/"bootstrap-basis"
         basis.mkdir(mode=0o700)
         shutil.copy2(root/"bootstrap-preflight.json",basis/"bootstrap-preflight.json")
+        shutil.copy2(root/"dependency-baseline.json",basis/"dependency-baseline.json")
         shutil.copytree(root/"evidence",basis/"evidence")
         original=read(basis/"bootstrap-preflight.json")
         if sha(basis/"bootstrap-preflight.json")!=expected:
@@ -352,6 +400,7 @@ def verify_archived_target(run,task,seal,run_id):
     basis=row["bootstrap"]
     bootstrap_row=_fixed_record(original,"bootstrap-preflight.json",basis["sha256"])
     require_origin(CONTROLLER,bootstrap_row)
+    replay_approval(original,bootstrap_row)
     if (bootstrap_row["run_id"]!=basis["run_id"] or bootstrap_row["runtime"]!=row["runtime"]
             or bootstrap_row["profile"]!=profile.receipt() or bootstrap_row["backend"]!=backend_contract(profile)
             or bootstrap_row["kind"]!="real_no_science_bootstrap_v1"

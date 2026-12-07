@@ -51,6 +51,8 @@ def roots(task, seal):
     profile = seal_valid(seal)
     if profile.name == OFFICIAL:
         task_modes(task, seal["task"])
+        from .scientific_policy import validate_relation
+        validate_relation(task,seal)
         return official_task(task)
     return Path("task")
 

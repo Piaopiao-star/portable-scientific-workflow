@@ -48,3 +48,12 @@ Mac 以 [README 的两个公开入口](README.md#通用命令的工程验收入�
 - A 和 B 均使用外部固定的基础设施 preflight，实际目标独立重验权限和 live 边界。只有 `prepare-inputs` 可以作为新版本的 H1 无环输入。原始科学控制、评分、工程基线各自按阶段记录。Mac 真实无科学 canary 验证固定 Harbor 调用、资源、精确模式、live 拓扑、退出和清理，也运行一段 loopback no-model Judge 工具通路。
 - Docker Desktop 与 Compose 的解析后程序、实际 installed wheel/Python 文件、真实加载的 agent、宿主进程 native loader 搜索上下文与可归属镜像需有证据。Mac 的签名/加载器若无法交出完整可核观察，结果暂不具备动态准入。测试中的替身不生成真实动态通过。
 - 原生 launch 失败保留真实退出、控制器阶段与有效官方 reward 的区别。归档重验模式来源、实际运行前置证据和残留；历史来源清单缺项明确标 unknown。明确运行、准备与有界清理的不同时间窗。I02 所依赖的十题自定义提前计时接线不适用当前原生 Harbor 路径；I04 selector/本机库与 G3 正常返回内部失败是本项目防回归控制。
+
+## 7a4 独审增量
+
+| 项目 | 实现与证据范围 |
+|---|---|
+| K1 | 固定 canary 的真实公开入口和无模型 controller fixture 使用每 run 生成的匿名私有哨兵，公开树仍只有 marker。离线集成实际进入原生 Harbor launcher，替换外部 I/O 时保留 synthetic 来源。 |
+| K2 | canary 执行前外置固定批准依赖。每个实际加载文件与新进程按来源、解析后路径、内容、argv、启动实例和装载原件核验。实时复用与历史归档共享证据判定。实际 Darwin 采集、共享缓存与 Docker/Compose 短命启动链需由 Mac 原件验证。 |
+| K3 | 主异常、原生 child exit、loader 分类、观察原件和两类清理各自保留。未确认所有者或 Engine 清理便阻断下一阶段。缺载入证据时不可写成科学失败。 |
+| K4 | 已知公开输入能恢复计分目标的原问题持续阻断。仅重用来源时审查实例目标、公开字段和 scorer 的具体关系，独立前置 Reviewer 需要核绑定的实例证据。 |

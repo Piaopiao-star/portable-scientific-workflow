@@ -127,7 +127,9 @@ def bootstrap(profile, root):
         version = subprocess.check_output([str(binary), "--version"], text=True, timeout=15).strip()
         if version != "codex-cli " + codex_lock["version"]:
             raise Invalid("unexpected Codex version")
-    subprocess.run([str(python), "-m", "venv", "--clear", str(root / "venv")], check=True)
+    build_env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1"}
+    subprocess.run([str(python), "-B", "-m", "venv", "--clear", str(root / "venv")],
+                   check=True,env=build_env)
     requirements = [ROOT / "locks" / detected[1]]
     if profile == "macos-arm64":
         requirements.append(ROOT / "locks/harbor-macos-arm64.txt")
@@ -152,7 +154,7 @@ def bootstrap(profile, root):
             raise Invalid("installed Harbor is not the locked release")
         result.update(codex=version, harbor=harbor, codex_sha256=sha(binary))
     from .runtime_binding import freeze
-    result["installed_files_sha256"]=freeze(root,requirements)
+    result["installed_files_sha256"]=freeze(root,requirements,python_archive=archive,python_sha256=python_lock["sha256"])
     write(root / "bootstrap.json", result)
     return result
 

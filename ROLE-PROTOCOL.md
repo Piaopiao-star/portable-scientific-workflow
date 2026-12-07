@@ -33,4 +33,6 @@ Reviewer 输出 `review.md` 和 `analysis.json`。后者绑定候选输入的 `c
 
 Lead 可从 `examples/public-risk.template.json` 开始，填写目标类型、计分对象、`sources.json` 实际 SHA256、原站可见字段、公开答案恢复方法和绑定证据。盲预测、公开可复核重分析、其他明确目标、未定目标分别处理。没有可确定的实例摘要时保留空值与 pending。无预审证据的 `freeze-plan` 只产生 `plan_technical_draft`。前置 `workflow risk-review-export/import --scope plan` 使用全新独立 Reviewer 上下文，校实际来源、计划和网络 profile。如果 seed/public/scorer 实例到输入冻结时才确定，走 `--scope target` 重审该实例。旧 offline 决策不得沿用到新 public run。
 
+`--scope target` 的角色包包括绑定封存身份的 `target-evidence.json`、题面和评分程序。来源重合而关系未证明时保持待定。确有证据的新目标可在 `recovery_scope` 对象中提交 `conclusion=independently_distinct_target`、`target_relation_sha256`、审读理由 `reason` 和引用的完整 `scorer_evidence`。原 HumanPilot 的公开恢复关系持续阻断。封存的私有计分真值不进入前置审读包。
+
 官方 Builder 初次交接的 `scientific-controls.json` 写 `status=pending`，用于可信输入/实现交接。冻结、实际 build 和目标 preflight 完成后，用 `workflow controls-export` 取得同实例控制请求。在合适的独立 Builder turn 各执行一次错误与合法等价对照，写 `controls.json` 和原始附件，并执行 `workflow role-attest`。按真实 `controls-import --artifacts … --rollout … --turn-id …` 导入。正式 Judge 需要独立 risk 准入和同实例有效控制证据，不先要求 Judge 自己的校准成绩。

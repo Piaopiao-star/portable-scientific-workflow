@@ -21,13 +21,17 @@ MAC_PACKAGE = ["./scripts/package-release", "--version", "v0.2.0", "--repro-run-
                "--evidence-root", "evidence-local", "--official-receipt-sha256", "<OFFICIAL_RECEIPT_SHA256>",
                "--delivery-archive-root", "runs/repro-delivery", "--delivery-manifest-sha256",
                "<DELIVERY_MANIFEST_SHA256>", *MAC_RUNTIME, "--output"]
+MAC_DEPENDENCY_RUN = "runs/dependency-baseline"
 MAC_BOOTSTRAP_RUN = "runs/bootstrap-preflight"
 MAC_BOOTSTRAP_ANCHOR = ["--bootstrap-run",MAC_BOOTSTRAP_RUN,"--bootstrap-sha256","<BOOTSTRAP_SHA256>"]
 MAC_VALIDATION = [
     ["./scripts/bootstrap", "--profile", "macos-arm64", *MAC_RUNTIME],
     ["./scripts/check", "--suite", "source", "--evidence", "evidence-local/source", *MAC_RUNTIME],
-    ["./scripts/workflow","preflight-bootstrap","--run",MAC_BOOTSTRAP_RUN,
+    ["./scripts/workflow","preflight-dependencies","--run",MAC_DEPENDENCY_RUN,
      "--profile",OFFICIAL_PROFILE,*MAC_RUNTIME],
+    ["./scripts/workflow","preflight-bootstrap","--run",MAC_BOOTSTRAP_RUN,
+     "--profile",OFFICIAL_PROFILE,"--dependency-run",MAC_DEPENDENCY_RUN,
+     "--dependency-sha256","<DEPENDENCY_SHA256>",*MAC_RUNTIME],
     [*MAC_REPRO,"prepare-inputs","--seed-file","<LOCAL_SEED_FILE>",*MAC_BOOTSTRAP_ANCHOR],
     ["./scripts/reproduce", "--example", "spatial-domain", "--profile", OFFICIAL_PROFILE, "--run-root",
      "runs/repro-second-prepare", *MAC_RUNTIME, "--phase", "prepare-inputs", "--seed-file", "<LOCAL_SEED_FILE>",*MAC_BOOTSTRAP_ANCHOR],
@@ -341,6 +345,7 @@ def package(version, output, *, evidence_root=None, repro_run_root=None, officia
               "mac_validation_argv": MAC_VALIDATION,
               "mac_engineering_validation_argv": MAC_ENGINEERING_VALIDATION,
               "mac_validation_inputs": {
+                  "DEPENDENCY_SHA256":"operator-approved and run-external dependency approval digest, fixed before the canary",
                   "BOOTSTRAP_SHA256":"independent run-external ledger digest of real completed bootstrap and exact cleanup",
                   "B_PREPARE_SHA256":"independently fixed inputs-only prepare.json digest before B starts",
                   "B_SEAL_SHA256":"independently fixed second prepare seal.json digest before B starts",

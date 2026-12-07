@@ -6,6 +6,8 @@ from pathlib import Path
 import signal
 import subprocess
 import time
+import sys
+from tempfile import TemporaryDirectory
 from contextlib import contextmanager
 from uuid import uuid4
 
@@ -30,68 +32,211 @@ def elapsed(before, after):
     return mono
 
 
+def process_identity(pid):
+    """Kernel process-instance witness, including start time at native precision."""
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text()
+        except FileNotFoundError as exc:
+            raise ProcessLookupError(pid) from exc
+        tail = raw.rsplit(")", 1)[1].split()
+        return {"pid": pid, "ppid": int(tail[1]), "pgid": int(tail[2]), "session": int(tail[3]),
+                "start": ["linux_ticks", int(tail[19])]}
+    if sys.platform != "darwin":
+        raise Blocked("Kernel process-instance provenance is unavailable on this platform")
+    import ctypes
+
+    class BSDInfo(ctypes.Structure):
+        _fields_ = [(key, ctypes.c_uint32) for key in (
+            "flags","status","xstatus","pid","ppid","uid","gid","ruid","rgid","svuid","svgid","rfu")] + [
+            ("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
+            (key, ctypes.c_uint32) for key in ("nfiles","pgid","pjobc","tdev","tpgid","nice")] + [
+            ("start_sec",ctypes.c_uint64),("start_usec",ctypes.c_uint64)]
+    api = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    api.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    info = BSDInfo()
+    if api.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+        if ctypes.get_errno() == 3:
+            raise ProcessLookupError(pid)
+        raise Blocked("Could not prove Darwin process-instance identity")
+    session = os.getsid(pid)
+    if info.pid != pid or info.start_sec <= 0:
+        raise Blocked("Darwin process witness did not match the requested PID")
+    return {"pid":pid, "ppid":info.ppid, "pgid":info.pgid, "session":session,
+            "start":["darwin_timeval",info.start_sec,info.start_usec]}
+
+
 def members(pgid):
     output = subprocess.check_output(["/bin/ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=3)
     return sorted(int(pid) for pid, group, state in (line.split() for line in output.splitlines())
                   if int(group) == pgid and not state.startswith("Z"))
 
 
-def drain(process, seconds=8):
-    start = clock()
-    process.poll()
-    before = members(process.pid)
-    if before:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(process.pid, sig)
-            except ProcessLookupError:
+def same_instance(left,right):
+    return all(left[key]==right[key] for key in ("pid","pgid","session","start"))
+
+
+def owned_members(owner):
+    try:
+        actual=process_identity(owner["pid"])
+    except ProcessLookupError:
+        return None
+    if not same_instance(actual,owner) or owner["pid"]!=owner["pgid"] or owner["session"]!=owner["pid"]:
+        return None
+    rows=[]
+    for pid in members(owner["pgid"]):
+        if pid == owner["pid"]:
+            continue
+        try:
+            instance=process_identity(pid)
+        except ProcessLookupError:
+            continue
+        if instance["session"]!=owner["session"] or instance["pgid"]!=owner["pgid"]:
+            return None
+        rows.append(instance)
+    return rows
+
+
+def signal_instance(row,sig):
+    """Signal a verified member, never a bare group ID after its owner disappears."""
+    if hasattr(os,"pidfd_open") and hasattr(signal,"pidfd_send_signal"):
+        try:
+            fd=os.pidfd_open(row["pid"])
+        except ProcessLookupError:
+            return
+        try:
+            if same_instance(process_identity(row["pid"]),row):
+                signal.pidfd_send_signal(fd,sig)
+        except ProcessLookupError:
+            return
+        finally:
+            os.close(fd)
+    else:
+        try:
+            if same_instance(process_identity(row["pid"]),row):
+                os.kill(row["pid"],sig)
+        except ProcessLookupError:
+            return
+
+
+def drain(process,owner,seconds=8):
+    start=clock()
+    before=owned_members(owner)
+    remaining=before
+    if remaining:
+        for sig in (signal.SIGTERM,signal.SIGKILL):
+            if remaining is None:
                 break
-            end = min(start["monotonic"] + seconds, time.monotonic() + 2)
-            while time.monotonic() < end:
-                process.poll()
-                if not members(process.pid):
+            for row in remaining:
+                if owned_members(owner) is None:
+                    remaining=None
                     break
-                time.sleep(0.04)
-            if not members(process.pid):
+                signal_instance(row,sig)
+            end=min(start["monotonic"]+seconds,time.monotonic()+2)
+            while remaining and time.monotonic()<end:
+                time.sleep(.04)
+                remaining=owned_members(owner)
+            if not remaining:
                 break
-    remaining = members(process.pid)
-    return {"clock_start":start,"clock_end":clock(),"initial_members":before,
-            "remaining":remaining,"confirmed":not remaining}
+    result={"clock_start":start,"clock_end":clock(),
+            "initial_members":None if before is None else [row["pid"] for row in before],
+            "remaining":None if remaining is None else [row["pid"] for row in remaining],
+            "confirmed":remaining==[]}
+    if result["confirmed"]:
+        process.stdin.close()
+        process.wait(timeout=max(.1,start["monotonic"]+seconds-time.monotonic()))
+    return result
+
+
+# The session leader stays alive after the worker exits, so no bare PID/PGID
+# is ever re-acquired as a cleanup authority. Child stdout stays in the original log.
+WARDEN = """
+import json, os, pathlib, subprocess, sys
+root=pathlib.Path(sys.argv[1])
+p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL)
+def store(name,body):
+    tmp=root/(name+'.tmp')
+    tmp.write_text(json.dumps(body))
+    tmp.rename(root/name)
+store('child',{'pid':p.pid})
+store('exit',{'returncode':p.wait()})
+sys.stdin.buffer.read(1)
+"""
 
 
 def run_owned(argv, *, cwd, env, timeout, output, receipt):
-    started = clock()
-    process, failure = None, None
-    cleanup = {"confirmed":False, "reason":"process creation or identity not yet confirmed"}
+    started=clock()
+    end=started["monotonic"]+timeout
+    process=owner=worker=actual_exit=launcher=None
+    primary=None
+    cleanup={"confirmed":False,"reason":"process creation or identity not yet confirmed"}
     try:
-        with output.open("x") as log:
-            flags = signal.getsignal(signal.SIGTERM)
-            def terminate(_signum, _frame):
+        with output.open("x") as log, TemporaryDirectory(dir=receipt.parent,prefix=".owner-") as scratch:
+            root=Path(scratch)
+            def terminate(_signum,_frame):
                 raise InterruptedError("Owned launcher received SIGTERM")
-            signal.signal(signal.SIGTERM, terminate)
+            flags=signal.signal(signal.SIGTERM,terminate)
+            secondary=None
             try:
-                process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=log,
-                                           stderr=subprocess.STDOUT, start_new_session=True)
-                try:
-                    process.wait(timeout=max(0, started["monotonic"] + timeout - time.monotonic()))
-                    if process.returncode:
-                        raise subprocess.CalledProcessError(process.returncode, argv)
-                finally:
-                    cleanup = drain(process)
+                launcher=[str(Path(sys.executable).resolve()),"-I","-B","-c",WARDEN,scratch,*argv]
+                process=subprocess.Popen(launcher,
+                    cwd=cwd,env=env,stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+                owner=process_identity(process.pid)
+                while not (root/"exit").is_file():
+                    if (root/"child").is_file() and worker is None:
+                        child=read(root/"child")["pid"]
+                        try:
+                            worker=process_identity(child)
+                        except ProcessLookupError:
+                            pass
+                    if process.poll() is not None:
+                        raise Invalid("Owned launcher lost its session leader before completion")
+                    if time.monotonic()>=end:
+                        raise subprocess.TimeoutExpired(argv,timeout)
+                    time.sleep(.015)
+                actual_exit=read(root/"exit")["returncode"]
+                if worker is None and (receipt.parent/"runtime-loaded.json").is_file():
+                    observed=read(receipt.parent/"runtime-loaded.json")["process"]
+                    if observed["pid"]==read(root/"child")["pid"] and observed["ppid"]==owner["pid"]:
+                        worker=observed
+                if actual_exit:
+                    raise subprocess.CalledProcessError(actual_exit,argv)
+            except BaseException as error:
+                primary=error
+                raise
             finally:
-                signal.signal(signal.SIGTERM, flags)
-        if not cleanup["confirmed"] or cleanup["initial_members"]:
-            raise Invalid("Native launcher left an owned process group running")
-        if elapsed(started, clock()) >= timeout:
-            raise subprocess.TimeoutExpired(argv, timeout)
+                if owner is not None:
+                    try:
+                        cleanup=drain(process,owner)
+                        if actual_exit is None and (root/"exit").is_file():
+                            actual_exit=read(root/"exit")["returncode"]
+                    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+                        cleanup={"confirmed":False,"reason":str(error),"error_type":type(error).__name__}
+                        secondary=error
+                signal.signal(signal.SIGTERM,flags)
+                if secondary:
+                    if primary is None:
+                        raise secondary
+                    primary.add_note(f"Cleanup separately failed: {secondary}")
+            if not cleanup["confirmed"] or cleanup["initial_members"]:
+                raise Invalid("Native launcher left an owned process group running")
+            # Cleanup has its own bound; it does not extend the child's budget.
     except BaseException as error:
-        failure = type(error).__name__
+        primary=error
         raise
     finally:
-        write(receipt, {"execution_origin":current(),"argv":argv,"pid":process.pid if process else None,
-                        "pgid":process.pid if process else None,"session_leader":process.pid if process else None,
-                        "exit":process.returncode if process else None, "error_type":failure,
-                        "started":started,"ended":clock(),"supervisor_limit_seconds":timeout,"cleanup":cleanup})
+        record={"execution_origin":current(),"argv":argv,"pid":owner["pid"] if owner else None,
+                "pgid":owner["pgid"] if owner else None,"session_leader":owner["session"] if owner else None,
+                "owner":owner,"worker":worker,"launcher_argv":launcher,"exit":actual_exit,
+                "error_type":type(primary).__name__ if primary else None,
+                "started":started,"ended":clock(),"supervisor_limit_seconds":timeout,"cleanup":cleanup}
+        try:
+            write(receipt,record)
+        except (OSError,ValueError) as error:
+            if primary is None:
+                raise
+            primary.add_note(f"Could not persist owner receipt: {error}")
+            print(f"owner receipt write failed: {error}",file=sys.stderr)
 
 
 def require_clean(roots):
@@ -117,9 +262,11 @@ def phase(root, name, *, binding, remaining=()):
               "reward":None,"reward_valid":None,
               "remaining_phases":{key:{"status":"not_run","because":name} for key in remaining}}
     write(path, record)
+    primary=None
     try:
         yield record
     except BaseException as error:
+        primary=error
         if isinstance(error,KeyboardInterrupt):
             status,exit_code="cancelled",130
         elif isinstance(error,Blocked):
@@ -138,7 +285,7 @@ def phase(root, name, *, binding, remaining=()):
             record["elapsed_seconds"] = elapsed(record["started"], record["ended"])
             write(path,record)
         except (OSError,ValueError) as error:
-            import sys
-
             print(f"controller ledger could not close {name}: {type(error).__name__}",file=sys.stderr)
-            raise
+            if primary is None:
+                raise
+            primary.add_note(f"Phase ledger separately failed: {error}")

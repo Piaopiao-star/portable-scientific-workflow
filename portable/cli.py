@@ -54,6 +54,12 @@ def workflow_cli(args):
     config_runtime(bootstrap,inherited=True)
     config_run(bootstrap)
     bootstrap.add_argument("--profile",choices=PROFILES,default=OFFICIAL)
+    bootstrap.add_argument("--dependency-run",type=Path)
+    bootstrap.add_argument("--dependency-sha256")
+    dependencies=commands.add_parser("preflight-dependencies")
+    config_runtime(dependencies,inherited=True)
+    config_run(dependencies)
+    dependencies.add_argument("--profile",choices=PROFILES,default=OFFICIAL)
     for command in ("init", "status","target-preflight","science-controls","risk-review-export","risk-review-import","controls-export","controls-import", "role-export", "role-import", "orca-dispatch", "freeze-plan",
                     "freeze-task", "validate-official", "prepare-helper", "engineering-import-prepared", "oracle-output-ingest", "scientific-review-export", "scientific-review-import", "build", "accept", "public-export", "export-task", "fixture-public", "judge", "score", "revision", "archive"):
         op = commands.add_parser(command)
@@ -164,7 +170,10 @@ def workflow_operation(opts):
                               opts.agent, opts.model, opts.runtime_root, opts.output)
     from . import delivery, preflight
     if opts.command=="preflight-bootstrap":
-        return preflight.bootstrap(opts.run.absolute(),opts.runtime_root.resolve(),PROFILES[opts.profile])
+        return preflight.bootstrap(opts.run.absolute(),opts.runtime_root.resolve(),PROFILES[opts.profile],
+                                   dependency_root=opts.dependency_run,dependency_sha256=opts.dependency_sha256)
+    if opts.command=="preflight-dependencies":
+        return preflight.dependency_baseline(opts.run.absolute(),opts.runtime_root.resolve(),PROFILES[opts.profile])
     if opts.command == "verify-archive":
         return delivery.verify_archive(opts.archive_root, opts.expected_manifest_sha256)
     if opts.command == "export-task" and not (opts.run / "state.json").exists():

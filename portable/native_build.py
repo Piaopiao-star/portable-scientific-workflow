@@ -171,30 +171,61 @@ def take_image(docker, tag, root, *, base=None):
     return {"ref": tag, "id": image_id, "diff_ids": layers, "config_sha256": sha(root / "image-config.json")}
 
 
+def shim_source(python,project,docker,capture,origin):
+    call=[python,"-I","-B","-c",
+          "import sys; sys.path.insert(0,sys.argv.pop(1)); from portable.native_build import shim; raise SystemExit(shim())",
+          project,docker,capture,origin]
+    trace=('if [ -n "${PORTABLE_LOADER_LOG:-}" ]; then\n'
+           '  export DYLD_PRINT_LIBRARIES=1 DYLD_PRINT_TO_FILE="$PORTABLE_LOADER_LOG"\nfi\n')
+    return "#!/bin/sh\n"+trace+"exec "+shlex.join(call)+' "$@"\n'
+
+
 def install_shim(root, env, attempt):
     from .images import ROOT
 
-    docker = shutil.which("docker", path=env.get("PATH"))
+    docker=shutil.which("docker",path=env.get("PATH"))
     if not docker:
         raise Invalid("Docker CLI was not found for the trusted native observer")
-    directory = root / "native-docker-bin"
+    directory=root/"native-docker-bin"
     directory.mkdir(mode=0o700)
-    capture = root / "compose-capture"
+    capture=root/"compose-capture"
     capture.mkdir(mode=0o700)
-    # The wrapper is confined to the controller subprocess tree and never mounted.
-    call = [sys.executable, "-I", "-B", "-c",
-            "import sys; sys.path.insert(0,sys.argv.pop(1)); from portable.native_build import shim; raise SystemExit(shim())",
-            str(ROOT), str(Path(docker).resolve()), str(capture), attempt["execution_origin"]]
-    (directory / "docker").write_text("#!/bin/sh\nexec " + shlex.join(call) + ' "$@"\n')
-    (directory / "docker").chmod(0o700)
-    return {**env, "PATH": str(directory) + os.pathsep + env["PATH"]}
+    source=shim_source(str(Path(sys.executable).resolve()),str(ROOT),str(Path(docker).resolve()),
+                       str(capture),attempt["execution_origin"])
+    (directory/"docker").write_text(source)
+    (directory/"docker").chmod(0o700)
+    return {**env,"PATH":str(directory)+os.pathsep+env["PATH"]}
 
 
 def shim():
-    docker, capture, origin, *argv = sys.argv[1:]
+    from .process_capture import instrument
+    from .runtime_binding import executable
+    from .stage_ledger import clock,process_identity
+    from uuid import uuid4
+
+    docker,capture,origin,*argv=sys.argv[1:]
+    root=Path(capture).parent
+    binding=read(root/"execution-binding.json")
+    if executable(root/"native-docker-bin/docker")!=binding["shim"]:
+        raise Invalid("Attempt-local Docker shim changed")
+    process=process_identity(os.getpid())
+    exec_path=root/"shim-execs"/f"{uuid4().hex}.json"
+    started=clock()
+    result=None
+    try:
+        with instrument(root/"processes","shim",approval=binding["approval"],outer_program=binding["shim"]):
+            result=shim_command(docker,capture,origin,argv)
+            return result
+    finally:
+        write(exec_path,{"execution_origin":origin,"scope_sha256":sha(root/"execution-binding.json"),"instance":process,
+                         "script":binding["shim"],"image":executable(sys.executable),"docker_argv":[docker,*argv],
+                         "start":started,"end":clock(),"exit":result})
+
+
+def shim_command(docker,capture,origin,argv):
     details = compose_call(argv)
     if details is None:
-        os.execv(docker, [docker, *argv])
+        return subprocess.run([docker,*argv],check=False).returncode
     project, directory, files, operation, prefix = details
     root = Path(capture) / project / operation
     root.mkdir(parents=True, mode=0o700)

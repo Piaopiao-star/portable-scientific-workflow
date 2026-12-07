@@ -562,10 +562,11 @@ def seal_task(run, state=None, *, example=None, profile_name=None):
               "revision": state["revision"] if state else 1, "hashes": groups,
               "task": entries, "private": private_entries, "resources": RESOURCES, "example": example,
               "role_backed": state is not None}
-    from .scientific_policy import assessment
+    from .scientific_policy import assessment, frozen_relation
 
     if profile.name == OFFICIAL:
         record["backend"] = backend_contract(profile)
+        record["scientific_relation"]=frozen_relation(frozen_root/"task",record)
     record["scientific_policy"] = assessment(record)
     if profile.name == OFFICIAL:
         from .risk_review import seal_status
@@ -591,6 +592,13 @@ def seal_fields(seal):
         if seal["scientific_policy"] != assessment(seal):
             raise Invalid("frozen scientific exclusion differs from fixed policy")
         extended.add("scientific_policy")
+    if "scientific_relation" in seal:
+        relation=seal["scientific_relation"]
+        if (relation.get("schema")!=1 or relation.get("status") not in {
+                "recovery_applies","shared_sources_unresolved","not_matched"}
+                or from_seal(seal).name!=OFFICIAL or "scientific_policy" not in seal):
+            raise Invalid("Unknown frozen recovery relation schema")
+        extended.add("scientific_relation")
     if "scientific_preflight" in seal:
         if seal["scientific_preflight"].get("status") not in {"admitted","pending","blocked"}:
             raise Invalid("Invalid target public-risk status")
@@ -627,6 +635,8 @@ def check_seal(run):
         from .task_modes import task_modes
 
         task_modes(task, seal["task"])
+        from .scientific_policy import validate_relation
+        validate_relation(task,seal)
     verify(run / "private", seal["private"])
     return task, seal
 
