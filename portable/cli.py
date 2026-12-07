@@ -366,7 +366,10 @@ def main():
         print(json.dumps({"status": status, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 3 if status == "blocked" else 1
     print(json.dumps(output, ensure_ascii=False, sort_keys=True))
-    return 1 if output.get("status") == "user_author_draft" else 0
+    status=output.get("status")
+    if status=="blocked":
+        return 3
+    return 1 if status in {"user_author_draft","failed","policy_failed","evidence_incomplete"} else 0
 
 
 if __name__ == "__main__":

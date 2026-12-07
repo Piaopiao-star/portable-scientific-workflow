@@ -183,6 +183,12 @@ def attach_mode_authority(run,seal,source,expected,run_id):
     if not HASH.fullmatch(expected) or sha(source)!=expected:
         raise Invalid("Historical authority requires its independent digest")
     authority=run/"historical-authority"
+    if authority.exists():
+        current_authority=mode_authority(run,seal)
+        if not current_authority or current_authority["binding"]!={"external_sha256":expected,
+                "subject":{"task_identity":seal["task_identity"],"run_id":run_id}}:
+            raise Invalid("Cannot replace a frozen historical mode source")
+        return
     authority.mkdir(mode=0o700)
     shutil.copy2(source,authority/"manifest.json")
     write(authority/"binding.json",{"external_sha256":expected,"subject":{"task_identity":seal["task_identity"],"run_id":run_id}})

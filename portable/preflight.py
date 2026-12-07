@@ -246,6 +246,21 @@ def target(run,runtime,task,seal,run_id,root,expected):
 
     start=clock()
     profile=from_seal(seal)
+    if profile.name==OFFICIAL:
+        if (run/"state.json").is_file():
+            from .live import require_official
+            require_official(run,read(run/"state.json"),task,seal)
+        else:
+            from .official import verify_official_receipt
+            proof=run/"reproduction.json"
+            if not proof.is_file():
+                raise Blocked("Validate the frozen official task before target preflight")
+            recorded=read(proof)
+            from .readiness import subject
+            if recorded["subject"]!=subject(seal,run_id) or "technical_structure" not in recorded["proofs"]:
+                raise Blocked("Target preflight needs this instance's frozen official checks")
+            verify_official_receipt(run/"official-validation/0001/checks",seal,task,run_id,
+                                    recorded["proofs"]["technical_structure"])
     reference=bootstrap_reference(run,root,expected,runtime,profile)
     build=verified_build(task,seal,run/"build")
     engine=docker_ready()

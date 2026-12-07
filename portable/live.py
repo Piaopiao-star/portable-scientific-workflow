@@ -217,6 +217,12 @@ def judge(run, state, runtime, auth_file):
         result = controller_run(args)
         observed=read(run/"judge/receipt/receipt.json")
         require_completed_judge(result)
+        cleanup=observed.get("docker",{}).get("cleanup",{})
+        if cleanup.get("residual_ids")!=[]:
+            raise Invalid("Judge terminal state has no exact container cleanup evidence")
+        if official:
+            from .judge.public_fixture import require_cleanup
+            require_cleanup(cleanup)
         if (observed!=result or observed.get("task_identity")!=seal["task_identity"]
                 or observed.get("image_id")!=build["image_id"] or from_seal(observed)!=from_seal(seal)
                 or observed.get("source")!=seal["source"] or observed.get("run_id")!=state["id"]):

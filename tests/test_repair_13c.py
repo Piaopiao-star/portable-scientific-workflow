@@ -252,7 +252,8 @@ class NarrowApplicability(unittest.TestCase):
                 run.mkdir()
                 state={"id":terminal,"state":"public_exported","history":[],"profile":profile,"revision":1}
                 row={**completed_judge(),"run_status":terminal,"run_id":state["id"],
-                     "profile":profile,"source":None,"task_identity":seal["task_identity"],"image_id":build["image_id"]}
+                     "profile":profile,"source":None,"task_identity":seal["task_identity"],"image_id":build["image_id"],
+                     "docker":{"removed":True,"cleanup":{"residual_ids":[]}}}
                 def controller(args):
                     (args.destination/"submission/output").mkdir(parents=True)
                     output=args.destination/"receipt/output-manifest.json"
