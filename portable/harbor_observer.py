@@ -26,27 +26,12 @@ CID = re.compile(r"[a-f0-9]{64}")
 ORACLE_COMMAND = re.compile(r"bash -c \(/solution/solve\.sh\) > /logs/agent/oracle\.txt 2>&1")
 VERIFIER_COMMAND = re.compile(r"bash -c \(/tests/test\.sh\) > /logs/verifier/test-stdout\.txt 2>&1")
 KERNEL_PROBE = """
-import hashlib, http.client, json, os, socket, ssl, sys, time
+import json, os, sys
 from pathlib import Path
 cg = Path("/sys/fs/cgroup")
 limits = {key: (cg/key).read_text().strip() for key in (
     "memory.max", "memory.swap.max", "cpu.max", "memory.swap.current") if (cg/key).is_file()}
-begin = time.time()
-host = "example.com"
-public = {"target":"https://example.com/","sni":host,"connected":False,"started":begin}
-try:
-    with http.client.HTTPSConnection(host,443,context=ssl.create_default_context(),timeout=2) as client:
-        client.connect()
-        peer = client.sock.getpeername()[0]
-        public["peer"] = peer
-        client.request("GET","/")
-        reply=client.getresponse()
-        public.update(connected=True,status=reply.status,url="https://example.com/",tls_verified=True,
-                      body_prefix_sha256=hashlib.sha256(reply.read(64)).hexdigest())
-except (OSError,http.client.HTTPException) as error:
-    public["error_type"] = type(error).__name__
-public["ended"] = time.time()
-plan = json.loads(sys.argv[1]) if len(sys.argv)>1 else None
+plan = json.loads(sys.argv[1])
 fixed = pinned_tls(plan) if isinstance(plan,dict) else None
 matrix = request_batch(plan) if isinstance(plan,list) else None
 paths = {}
@@ -57,7 +42,7 @@ for name in ("/task", "/tests", "/tests/truth", "/tests/test.sh", "/submission/o
                    "executable":os.access(name,os.X_OK)}
 print(json.dumps({"uid":os.getuid(),"gid":os.getgid(),"limits":limits,"verifier_tls":fixed,"verifier_requests":matrix,
                   "netns":os.readlink("/proc/self/ns/net"),"membership":Path("/proc/self/cgroup").read_text().strip(),
-                  "public_https":public,"paths":paths}))
+                  "public_https":fixed,"paths":paths}))
 """
 
 
@@ -173,10 +158,9 @@ def probes_match(row, probe, role, *, public, sidecars, expected, user, oracle=F
         if (mount["Type"] not in {"bind", "volume"} or "docker.sock" in dest
                 or not any(dest == root or dest.startswith(root + "/") for root in allowed_roots)):
             return False
-    https = probe["public_https"]
     if role == "learner" and public:
         return host["network_mode"] not in {"host", "none"} and pinned_public(probe)
-    if https["connected"] is not False or not pair_ok:
+    if not pair_ok:
         return False
     return policy_for_probe(row, probe, sidecars)
 

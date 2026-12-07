@@ -1,18 +1,20 @@
 """Engineering-only regressions for the 748 repair; no network, Docker or model calls."""
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
-from unittest.mock import patch
+from contextlib import nullcontext, redirect_stdout
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from portable import acceptance, delivery, live, native_trajectory, official, readiness, workflow
-from portable.harbor_observer import (PROJECT_KEY, SERVICE_KEY, engineering_evidence,
+from portable.harbor_observer import (KERNEL_PROBE, PROJECT_KEY, SERVICE_KEY, engineering_evidence,
                                       observer_policy_digest, paths_match, public_observation, verifier_exec)
 from portable.integrity import Blocked, Invalid, identity, read, sha, write
 from portable.judge.mode_fixture import PROBE, make_view
@@ -295,6 +297,20 @@ class NetworkAndModeTests(unittest.TestCase):
                        {"Answer":[{"name":"example.com.","type":5,"TTL":25,"data":"example.com."}]}):
             with self.assertRaises(Invalid):
                 dns_selection({**answer,**change})
+
+    def test_kernel_probe_sends_only_the_planned_matrix_or_single_learner_request(self):
+        pins = synthetic_pins()
+        cases = [(pins, [], 0, 1), (pins[0], None, 1, 0)]
+        for plan, matrix_result, pinned_calls, matrix_calls in cases:
+            fixed = Mock(return_value={"connected": True})
+            matrix = Mock(return_value=matrix_result)
+            with patch.object(sys, "argv", ["trusted-kernel-probe", json.dumps(plan)]), redirect_stdout(io.StringIO()) as output:
+                exec(KERNEL_PROBE, {"pinned_tls": fixed, "request_batch": matrix})
+            row = json.loads(output.getvalue())
+            self.assertEqual(matrix_calls, matrix.call_count)
+            self.assertEqual(pinned_calls, fixed.call_count)
+            self.assertEqual(row["verifier_requests"], matrix_result)
+            self.assertEqual(row["public_https"], {"connected": True} if pinned_calls else None)
 
     def test_policy_default_denies_private_and_mode_views_are_actual(self):
         routes, _ = host_routes("Internet:\nDestination Gateway Flags Netif Expire\ndefault 192.168.1.1 UG en0\n198.18/15 link#1 U utun6\n192.168.1 link#2 U en0\n")
