@@ -1,14 +1,17 @@
 """A04 production consumers with anonymous Docker/Harbor I/O only."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
 import os
 import shutil
+import stat
+import sys
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +36,19 @@ def tar_bytes(items):
             row.size=len(data)
             tar.addfile(row,io.BytesIO(data))
     return out.getvalue()
+
+
+STAGE_LINE="42 31 0:48 / /stage rw,nosuid,nodev - tmpfs tmpfs rw"
+VISIBLE_LINE="43 31 0:49 /fixtures /visible ro - ext4 /dev/fixture rw"
+
+
+def mode_mount(mask,entry):
+    paths={"stage":"/stage","view":"/stage/"+mask,"visible":"/visible"}
+    if entry:
+        paths["entry"]=paths["view"]+"/"+entry
+    return {"paths":paths,"mountinfo":[STAGE_LINE,VISIBLE_LINE],
+            "statvfs":{key:1 if key=="visible" else 6 for key in paths},
+            "effective":{"stage":"exec,nosuid,nodev,rw","visible":"ro"}}
 
 
 class DockerIO:
@@ -64,6 +80,7 @@ class DockerIO:
         self.cleanup_error=None
         self.publish_error=False
         self.fail_check=False
+        self.mode_probe=None
 
     def approved_runtime(self, source, root):
         exe={"path":"/fixture/docker","sha256":"0"*64}
@@ -97,6 +114,7 @@ class DockerIO:
         self.next_pid+=1
         pid=self.next_pid
         code,data,interrupt=0,b"",None
+        diagnostic=None
         if args[0]=="info":
             data=json.dumps({"ID":self.engine,"OSType":"linux","Architecture":"aarch64","CgroupVersion":"2"}).encode()
         elif args[:2]==["image","inspect"]:
@@ -120,10 +138,14 @@ class DockerIO:
             self.containers[cid]={"Id":cid,"Name":"/"+name,"Config":{"Labels":{images.LABEL:label}}}
             if args[0]=="create":
                 data=cid.encode()
+            elif self.mode_probe is not None:
+                code,data,diagnostic=self.mode_probe(args)
             else:
                 view=json.loads(args[-1])
                 data=json.dumps([{"stage_uid":0,"reader_uid":1000,"reader_gid":1000,"umask":oct(mask),
-                                  "files_checked":len(view["entries"]),"negative_controls":[
+                                  "files_checked":len(view["entries"]),"view":view["view"],"entry":view["entry"],
+                                  "reader":mode_fixture.READER,"mount":mode_mount(oct(mask),view["entry"]),
+                                  "negative_controls":[
                                       {"path":name,"mode":oct(mode),"exit":1} for name,mode in view["negative"]]}
                                  for mask in (0o022,0o027,0o077)]).encode()
         elif args[0]=="export":
@@ -147,7 +169,8 @@ class DockerIO:
         else:
             raise AssertionError(args)
         stdout.write(data)
-        stderr.write(b"original fixture stream\xff\n" if code else b"fixture diagnostic\n")
+        stderr.write(diagnostic if diagnostic is not None else
+                     b"original fixture stream\xff\n" if code else b"fixture diagnostic\n")
         return FakeProc(pid,code,interrupt)
 
 
@@ -170,6 +193,96 @@ class FakeProc:
     def kill(self):
         self.interrupt=None
         self.code=-9
+
+
+
+def run_mode_probe(args, *, denied=False, wrong_uid=False, missing_mount=False, hidden_ancestor=False):
+    """Execute both embedded layers with credential, mount and child I/O fixtures."""
+    assert args[args.index("--tmpfs")+1]==mode_fixture.STAGING_TMPFS
+    source=Path(args[args.index("--mount")+1].removeprefix("type=bind,src=").removesuffix(",dst=/visible,readonly"))
+    with tempfile.TemporaryDirectory() as tmp:
+        staging=Path(tmp).resolve()/"stage"
+        staging.mkdir(mode=0o755)
+        staging.chmod(0o755)  # Simulate tmpfs mode=0755 independently of the host umask.
+        mode_code=args[-2]
+        namespace={"__name__":"offline_mode_probe"}
+        error_stream=io.StringIO()
+        original_stat=Path.stat
+        original_access=os.access
+        original_open=Path.open
+
+        def mountinfo_or_file(path,*args,**kwargs):
+            if path==Path("/proc/self/mountinfo"):
+                if missing_mount:
+                    return io.StringIO(VISIBLE_LINE+"\n")
+                stage=STAGE_LINE.replace("nodev","nodev,noexec") if denied else STAGE_LINE
+                return io.StringIO(stage+"\n"+VISIBLE_LINE+"\n")
+            return original_open(path,*args,**kwargs)
+
+        def flags(path):
+            return SimpleNamespace(f_flag=1 if path==source else 14 if denied else 6)
+
+        def root_owned(path,*args,**kwargs):
+            node=original_stat(path,*args,**kwargs)
+            if path.is_relative_to(staging):
+                fields=list(node)
+                fields[4]=fields[5]=0
+                return os.stat_result(fields)
+            return node
+
+        def reader_access(path,flags):
+            path=Path(path)
+            if not path.is_relative_to(staging):
+                return original_access(path,flags)
+            actual=original_stat(path).st_mode
+            if denied and stat.S_ISREG(actual) and flags&os.X_OK:
+                return False
+            if hidden_ancestor and path.name=="solution" and flags&os.X_OK:
+                return False
+            return flags&~actual==0  # UID/GID fixture uses the other's mode bits.
+
+        def run_reader(argv,*,preexec_fn=None,capture_output=False,text=False,timeout=None,check=False):
+            if argv[0]=="bash":
+                assert argv[1]=="-n" and check
+                assert Path(argv[2]).read_bytes().startswith(b"#!")
+                return subprocess.CompletedProcess(argv,0)
+            assert argv[1:4]==["-I","-c",mode_fixture.MODE_CHECK]
+            assert preexec_fn is namespace["learner_identity"] and capture_output and text and timeout==90
+            reader_stderr=io.StringIO()
+            reader_stdout=io.StringIO()
+            code=0
+            with (patch.object(os,"setuid") as setuid,patch.object(os,"setgid") as setgid,
+                  patch.object(os,"setgroups") as setgroups,
+                  patch.object(os,"getuid",return_value=999 if wrong_uid else 1000),
+                  patch.object(os,"geteuid",return_value=1000),patch.object(os,"getegid",return_value=1000),
+                  patch.object(os,"getgid",return_value=1000),patch.object(os,"getgroups",return_value=[1000]),patch.object(os,"access",side_effect=reader_access),
+                  patch.object(sys,"argv",["-c",*argv[4:]]),redirect_stderr(reader_stderr),
+                  redirect_stdout(reader_stdout)):
+                preexec_fn()
+                setuid.assert_called_once_with(1000)
+                setgid.assert_called_once_with(1000)
+                setgroups.assert_called_once_with([1000])
+                try:
+                    exec(compile(argv[3],"<anonymous UID 1000 checker>","exec"),{})
+                except SystemExit as stop:
+                    code=stop.code
+            return subprocess.CompletedProcess(argv,code,reader_stdout.getvalue(),reader_stderr.getvalue())
+
+        original_mask=os.umask(0o077)
+        try:
+            with (patch.object(sys,"argv",["-c",args[-1]]),
+                  patch.object(Path,"stat",root_owned),
+                  patch.object(subprocess,"run",side_effect=run_reader),
+                  patch.object(Path,"open",mountinfo_or_file),patch.object(os,"statvfs",side_effect=flags),
+                  redirect_stderr(error_stream)):
+                exec(compile(mode_code,"<anonymous mode staging>","exec"),namespace)
+                try:
+                    results=namespace["probe_views"](source,staging)
+                except SystemExit as stop:
+                    return stop.code,b"",error_stream.getvalue().encode()
+                return 0,json.dumps(results).encode(),error_stream.getvalue().encode()
+        finally:
+            os.umask(original_mask)
 
 
 class BootstrapPreparationTests(unittest.TestCase):
@@ -316,18 +429,63 @@ class BootstrapPreparationTests(unittest.TestCase):
             entry=next(entry for entry in index["commands"] if
                        read(proof/entry["directory"]/"start.json")["argv"][3]=="run")
             folder=proof/entry["directory"]
-            planned=read(folder/"start.json")
-            planned["argv"].remove("--read-only")
-            write(folder/"start.json",planned)
+            pristine_start=read(folder/"start.json")
             terminal=read(folder/"result.json")
+
+            def reseal():
+                write(folder/"result.json",terminal)
+                entry["result_sha256"]=sha(folder/"result.json")
+                index["artifacts"]={k:v for k,v in inventory(proof).items() if k!="index.json"}
+                write(proof/"index.json",index)
+
+            def replay():
+                return bootstrap_docker.verify_audit(proof,sha(proof/"index.json"),runtime,prepared,receipt["run_id"],
+                                                     seal,origin=OFFLINE)
+
+            for option in ("no-readonly","implicit-exec","late-noexec","wrong-stage"):
+                with self.subTest(option=option):
+                    argv=pristine_start["argv"].copy()
+                    tmpfs=argv.index("--tmpfs")+1
+                    if option=="no-readonly":
+                        argv.remove("--read-only")
+                    elif option=="implicit-exec":
+                        argv[tmpfs]=argv[tmpfs].replace(",exec","")
+                    elif option=="late-noexec":
+                        argv[tmpfs]+=",noexec"
+                    else:
+                        argv[tmpfs]=argv[tmpfs].replace("/stage:","/wrong-stage:")
+                    write(folder/"start.json",{**pristine_start,"argv":argv})
+                    terminal["start_sha256"]=sha(folder/"start.json")
+                    reseal()
+                    with self.assertRaisesRegex(Invalid,"exact bounded view command"):
+                        replay()
+            write(folder/"start.json",pristine_start)
             terminal["start_sha256"]=sha(folder/"start.json")
-            write(folder/"result.json",terminal)
-            entry["result_sha256"]=sha(folder/"result.json")
-            index["artifacts"]={k:v for k,v in inventory(proof).items() if k!="index.json"}
-            write(proof/"index.json",index)
-            with self.assertRaisesRegex(Invalid,"exact bounded view command"):
-                bootstrap_docker.verify_audit(proof,sha(proof/"index.json"),runtime,prepared,receipt["run_id"],
-                                              seal,origin=OFFLINE)
+            mode_receipt=copied/"modes/frozen-learner/RESULT.json"
+            pristine_mode=read(mode_receipt)
+            for case in ("missing","nested","nonexec","scope"):
+                with self.subTest(mount=case):
+                    observed=read(mode_receipt)
+                    observed["results"]=json.loads(json.dumps(pristine_mode["results"]))
+                    row=observed["results"][0]
+                    if case=="missing":
+                        del row["mount"]
+                    elif case=="nested":
+                        row["mount"]["mountinfo"].append(STAGE_LINE.replace("/stage ","/stage/0o22 "))
+                    elif case=="nonexec":
+                        row["mount"]["statvfs"]["view"]|=8
+                    else:
+                        row["mount"]["paths"]["view"]="/stage/0o27"
+                    write(mode_receipt,observed)
+                    write(folder/"stdout.bin",observed["results"])
+                    raw=folder/"stdout.bin"
+                    terminal["streams"]["stdout.bin"]={"bytes":raw.stat().st_size,"sha256":sha(raw)}
+                    reseal()
+                    with self.assertRaisesRegex(Invalid,"mount evidence"):
+                        replay()
+                    build=read(copied/"build/receipt.json")
+                    with self.assertRaisesRegex(Invalid,"mount evidence"):
+                        mode_fixture.verify_modes(copied/"modes",seal,build,preparation=prepared)
             (call_dir/"stderr.bin").unlink()
             with self.assertRaisesRegex(Invalid,"raw observations changed"):
                 bootstrap_docker.verify_audit(geometry,index_sha,runtime,prepared,receipt["run_id"],seal,origin=OFFLINE)
@@ -446,6 +604,57 @@ class BootstrapPreparationTests(unittest.TestCase):
                         self.assertEqual(sha(approval),digest)
                         with self.assertRaisesRegex(Invalid,"different pre-execution approval digest"):
                             preflight.verify_preparation(boot,task,seal,bootstrap,expected=sha(path))
+
+    def test_a04_embedded_permission_check_and_failure_diagnostic(self):
+        cases=(("allowed",{},None),("noexec",{"denied":True},"read_and_execute_access"),
+               ("wrong_uid",{"wrong_uid":True},"reader_identity"),
+               ("missing_mount",{"missing_mount":True},"effective_mount"),
+               ("hidden_ancestor",{"hidden_ancestor":True},"read_and_execute_access"))
+        for name,settings,check in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                fixture=DockerIO()
+                fixture.mode_probe=lambda argv:run_mode_probe(
+                    argv,**({} if name=="noexec" and not json.loads(argv[-1])["entry"] else settings))
+                boot,stages,_=self.run_bootstrap(Path(temp).resolve(),fixture,
+                                               error=subprocess.CalledProcessError if check else None)
+                evidence=boot/"evidence"
+                modes=evidence/"modes"
+                self.assertEqual(fixture.containers,{})
+                if not check:
+                    self.assertEqual(stages,["boundary","stub","native"])
+                    self.assertEqual(len(list(modes.glob("*/RESULT.json"))),9)
+                    self.assertTrue((boot/"bootstrap-preflight.json").is_file())
+                    rows=read(modes/"frozen-reference/RESULT.json")["results"]
+                    self.assertTrue(all(x["mount"]["statvfs"]["entry"]==6 for x in rows))
+                    self.assertTrue(all([a["mode"] for a in x["negative_controls"]]==
+                                        ["0o640","0o750","0o750"] for x in rows))
+                    continue
+                self.assertEqual(stages,[])
+                self.assertFalse((boot/"bootstrap-preflight.json").exists())
+                self.assertFalse((modes/"frozen-reference/RESULT.json").exists())
+                original=evidence/"bootstrap-docker"
+                index=read(original/"index.json")
+                failed,=[e for e in index["commands"] if e["exit"]==1]
+                call=original/failed["directory"]
+                error=(call/"stderr.bin").read_text()
+                diagnostic=json.loads(error.removeprefix("PORTABLE_MODE_CHECK "))
+                self.assertEqual(diagnostic["check"],check)
+                self.assertEqual(diagnostic["umask"],"0o22")
+                self.assertEqual(read(modes/diagnostic["view"]/"cleanup.json")["residual_ids"],[])
+                self.assertEqual(read(call/"result.json")["streams"]["stderr.bin"]["sha256"],sha(call/"stderr.bin"))
+                if name=="noexec":
+                    self.assertTrue((modes/"frozen-learner/RESULT.json").is_file())
+                    self.assertEqual(diagnostic["path"],"solution/solve.sh")
+                    self.assertEqual(diagnostic["reader"],mode_fixture.READER)
+                    self.assertEqual(diagnostic["actual"],{"mode":"0o755","uid":0,"gid":0,"type":"regular"})
+                    self.assertEqual(diagnostic["observed"],
+                                     {"read":True,"execute_or_search":False,"combined":False,"errno":None})
+                    self.assertEqual([x["path"] for x in diagnostic["ancestors"]],["solution",".","/stage"])
+                    self.assertTrue(all(x["search"] for x in diagnostic["ancestors"]))
+                    self.assertEqual(diagnostic["mount"]["statvfs"]["entry"],14)
+                    self.assertIsNotNone(diagnostic["content_sha256"])
+                if name=="hidden_ancestor":
+                    self.assertEqual(diagnostic["path"],"solution")
 
     def test_b_mode_projection_uses_workflow_uuid_and_keeps_p2(self):
         with tempfile.TemporaryDirectory() as temp, offline_io():

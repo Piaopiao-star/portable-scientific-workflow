@@ -368,7 +368,7 @@ def verify_audit(root, expected, runtime, preparation, run_id, seal, *, origin):
 def verify_sequence(commands,resources,evidence):
     """Replay the pinned command sequence and its links to the build and mode receipts."""
     from .images import LABEL
-    from .judge.mode_fixture import mode_argv
+    from .judge.mode_fixture import VIEW_ENTRIES, mode_argv, verify_mode_observations
     from .judge.public_boundary import NFT_IMAGE
 
     workloads=[(stage,command_kind(args)) for stage,args,_,_ in commands
@@ -440,9 +440,14 @@ def verify_sequence(commands,resources,evidence):
         if stage=="modes":
             stored=read(view/"RESULT.json")
             request=parse(args[-1])
+            entry=VIEW_ENTRIES[view.name.split("-",1)[1]]
+            if request["entry"]!=entry:
+                raise Invalid("Mode command did not inspect the expected view entry")
+            verify_mode_observations(stored["results"],view.name,entry)
             mount=args[args.index("--mount")+1]
             source=mount.removeprefix("type=bind,src=").removesuffix(",dst=/visible,readonly")
             if (not Path(source).is_absolute() or Path(source).name!=view.name
+                    or request.get("view")!=view.name
                     or args!=mode_argv(source,label.split("=",1)[1],build["image_id"],request)
                     or stored["view_sha256"]!=identity(request)
                     or stored["results"]!=parse((directory/"stdout.bin").read_bytes())):
