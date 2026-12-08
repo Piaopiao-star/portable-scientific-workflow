@@ -26,6 +26,22 @@ def command_kind(args):
     return " ".join(args[:2]) if args[0] in {"image", "container"} else args[0]
 
 
+def valid_process_start(instance):
+    start=instance.get("start") if isinstance(instance,dict) else None
+    if not isinstance(start,list) or not start or not isinstance(start[0],str) or not instance_valid(instance):
+        return False
+    return start[0]!="darwin_timeval" or (start[1]>0 and start[2]<1_000_000)
+
+
+def owned_invocation(controller, child, pid):
+    if not valid_process_start(controller) or not valid_process_start(child):
+        return False
+    parent_start,child_start=controller["start"],child["start"]
+    # Linux records in whole ticks, so a child can share its parent's tick.
+    return (type(pid) is int and child["pid"]==pid!=controller["pid"] and child["ppid"]==controller["pid"]
+            and child_start[0]==parent_start[0] and child_start[1:]>=parent_start[1:])
+
+
 def scope_for(root, run_id, runtime, preparation, seal, controller, *, origin):
     from .profiles import backend_contract, from_seal
 
@@ -117,7 +133,7 @@ class Audit:
         row={"directory":directory.name,"result_sha256":None,"exit":None,"error":None}
         self.entries.append(row)
         proc=primary=None
-        witness=None
+        witness=observation_error=None
         try:
             write(directory/"start.json",start)
             def open_private(path,flags):
@@ -129,18 +145,25 @@ class Audit:
                                       stdout=out,stderr=err)
                 try:
                     witness=process_identity(proc.pid)
-                except ProcessLookupError:
-                    # The still-owned direct Popen handle does not become a
-                    # guessed process-group or a reused PID cleanup authority.
-                    pass
+                except (OSError,Blocked) as error:
+                    observation_error=f"{type(error).__name__}: {error}"
+                if not owned_invocation(self.scope["controller"],witness,proc.pid):
+                    self.incomplete=True
+                    if observation_error is None:
+                        observation_error="Missing or inconsistent controller/child process-start witness"
+                # The direct Popen handle still owns this invocation. Wait
+                # for its real result even when the observation cannot qualify.
                 proc.wait(timeout=timeout)
+            if observation_error is not None:
+                raise Blocked("Unable to bind the Docker command to its launched instance")
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode,command)
-            if (witness is None or not instance_valid(witness) or witness["pid"]!=proc.pid
-                    or witness["ppid"]!=self.scope["controller"]["pid"]):
-                raise Blocked("Unable to bind a successful Docker command to its launched instance")
         except BaseException as error:
             primary=error
+            if observation_error is not None:
+                error.add_note(f"Docker launch observation: {observation_error}")
+                if proc.returncode not in (None,0):
+                    error.add_note(f"Docker invocation also exited {proc.returncode}")
             if proc is not None and proc.returncode is None:
                 try:
                     proc.kill()
@@ -156,8 +179,13 @@ class Audit:
                 if proc is not None and proc.returncode is None:
                     self.incomplete=True
                 terminal={**row,"streams":streams,"end":clock(),"pid":proc.pid if proc is not None else None,
-                          "instance":witness,"start_sha256":sha(directory/"start.json"),
+                          "instance":witness if valid_process_start(witness) else None,
+                          "start_sha256":sha(directory/"start.json"),
                           "secondary_errors":list(getattr(primary,"__notes__",()))}
+                if observation_error is not None:
+                    terminal["observation_error"]=observation_error
+                if witness is not None and terminal["instance"] is None:
+                    terminal["invalid_instance"]=repr(witness)
                 write(directory/"result.json",terminal)
                 row["result_sha256"]=sha(directory/"result.json")
             except BaseException as error:
@@ -281,7 +309,7 @@ def verify_audit(root, expected, runtime, preparation, run_id, seal, *, origin):
     index=read(path)
     require_origin(origin,index)
     if (index["kind"]!=KIND or index["evidence"]!="complete" or index["operation"]!="completed"
-            or not instance_valid(index["scope"]["controller"])):
+            or not valid_process_start(index["scope"]["controller"])):
         raise Invalid("Internal Docker preparation was not recorded completely")
     scope=index["scope"]
     expected_scope=scope_for(scope["directory"],run_id,runtime,preparation,seal,scope["controller"],origin=origin)
@@ -310,11 +338,9 @@ def verify_audit(root, expected, runtime, preparation, run_id, seal, *, origin):
                            "exit":result["exit"],"error":result["error"]}
                 or type(result["pid"]) is not int or result["pid"]<=0):
             raise Invalid("Invalid original internal Docker command identity or result")
-        witness=result["instance"]
-        if ((witness is None and result["exit"]==0) or (witness is not None and (
-                not instance_valid(witness) or witness["pid"]!=result["pid"]
-                or witness["ppid"]!=scope["controller"]["pid"]))):
-            raise Invalid("Docker command invocation was not a direct controller child")
+        if (result.get("observation_error") is not None
+                or not owned_invocation(scope["controller"],result.get("instance"),result["pid"])):
+            raise Invalid("Docker command invocation lacks a consistent controller/child process-start witness")
         if previous is not None:
             elapsed(previous,start["start"])
         elapsed(start["start"],result["end"])

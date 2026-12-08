@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from portable import bootstrap_docker, cli, delivery, images, preflight
 from portable.evidence_origin import CONTROLLER, OFFLINE, offline_io
-from portable.integrity import Blocked, Invalid, read, sha, write
+from portable.integrity import Blocked, Invalid, inventory, read, sha, write
 from portable.judge import mode_fixture, public_boundary
 from portable.profiles import OFFICIAL, PROFILES
 from test_repair_e48 import fixture_result, scoped_route_fixture
@@ -55,7 +56,9 @@ class DockerIO:
         self.cached=False
         self.containers={}
         self.calls=[]
-        self.next_pid=100
+        self.controller_start=["linux_ticks",100]
+        self.next_pid=os.getpid()+100
+        self.witness_override=None
         self.engine="fixture-engine"
         self.export_error=None
         self.cleanup_error=None
@@ -74,7 +77,17 @@ class DockerIO:
                 "native_cache":{"uuid":plan["cache"]},"recovery":plan}
 
     def witness(self,pid):
-        return {"pid":pid,"ppid":1,"pgid":1,"session":1,"start":["linux_ticks",pid*10]}
+        owner=os.getpid()
+        if pid==owner:
+            return {"pid":pid,"ppid":1,"pgid":1,"session":1,"start":self.controller_start.copy()}
+        assert pid==self.next_pid
+        start=self.controller_start.copy()
+        if start[0]=="darwin_timeval":
+            start[1]+=1
+        else:
+            start[1]+=len(self.calls)-1
+        child={"pid":pid,"ppid":owner,"pgid":1,"session":1,"start":start}
+        return self.witness_override(self.calls[-1],child) if self.witness_override else child
 
     def popen(self,argv,*,stdout,stderr,env,cwd,stdin):
         assert argv[:3]==["/fixture/docker","--host","unix:///fixture/docker.sock"]
@@ -219,8 +232,7 @@ class BootstrapPreparationTests(unittest.TestCase):
                 "portable.preflight.closure":lambda *_:facts,
                 "portable.runtime_binding.validate_system_catalog":lambda _:None,
                 "portable.bootstrap_docker.Recovery.check":verify_loader,
-                "portable.bootstrap_docker.process_identity":lambda pid:{
-                    **fixture.witness(pid),"ppid":os.getpid() if pid==fixture.next_pid else 1},
+                "portable.bootstrap_docker.process_identity":fixture.witness,
                 "portable.bootstrap_docker.subprocess.Popen":fixture.popen,
                 "portable.bootstrap_docker.write":record,
                 "portable.judge.public_boundary.subprocess.run":command,
@@ -297,9 +309,6 @@ class BootstrapPreparationTests(unittest.TestCase):
                 verify_preparation(boot,task,{**seal,"task_identity":"wrong"},receipt,expected=prepared)
             # Recompute the enclosing hashes as well. The actual mode argv
             # should still be rejected by historical semantic replay.
-            import shutil
-            from portable.integrity import inventory
-
             copied=boot/"historical"
             shutil.copytree(ev,copied)
             proof=copied/"bootstrap-docker"
@@ -325,6 +334,118 @@ class BootstrapPreparationTests(unittest.TestCase):
             (call_dir/"stderr.bin").write_bytes(b"changed")
             with self.assertRaisesRegex(Invalid,"raw observations changed"):
                 bootstrap_docker.verify_audit(geometry,index_sha,runtime,prepared,receipt["run_id"],seal,origin=OFFLINE)
+
+    def test_live_witness_rejection_keeps_child_result_and_owned_cleanup(self):
+        def disappeared(_child):
+            raise ProcessLookupError("anonymous child has no observed start")
+
+        cases=(
+            ("old",lambda child:{**child,"start":["linux_ticks",1]},"export",0),
+            ("foreign-domain",lambda child:{**child,"start":["darwin_timeval",1,0]},"export",0),
+            ("unknown",lambda child:{**child,"start":["unknown",123]},"export",0),
+            ("invalid",lambda child:{**child,"start":["linux_ticks",float("inf")]},"export",0),
+            ("wrong-parent",lambda child:{**child,"ppid":child["ppid"]+1},"export",0),
+            ("short-lived",disappeared,"info",0),
+            ("failed-cache-inspect",lambda child:None,"image",17),
+        )
+        for label,edit,operation,exit_code in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                fixture=DockerIO()
+                fixture.witness_override=lambda args,row:edit(row) if args[0]==operation else row
+                boot,stages,error=self.run_bootstrap(Path(temp).resolve(),fixture,error=Blocked)
+                self.assertIn("launched instance",str(error))
+                self.assertEqual(stages,[])
+                self.assertFalse((boot/"bootstrap-preflight.json").exists())
+                audit=boot/"evidence/bootstrap-docker"
+                index=read(audit/"index.json")
+                self.assertEqual(index["operation"],"failed")
+                self.assertEqual(index["evidence"],"incomplete")
+                original,=[read(audit/entry["directory"]/"result.json") for entry in index["commands"]
+                           if entry["error"] and entry["error"]["status"]=="blocked"]
+                self.assertEqual(original["exit"],exit_code)
+                self.assertEqual(original["error"]["exit"],3)
+                self.assertIsNotNone(original["observation_error"])
+                if label=="short-lived":
+                    self.assertIsNone(original["instance"])
+                    self.assertIn("ProcessLookupError",original["observation_error"])
+                if label=="failed-cache-inspect":
+                    self.assertNotIn("pull",[args[0] for args in fixture.calls])
+                if operation=="export":
+                    self.assertEqual(fixture.containers,{})
+                    cleanup=read(boot/"evidence/build/cleanup.json")
+                    self.assertEqual(cleanup["removed_ids"],[cleanup["id"]])
+                    self.assertEqual(cleanup["residual_ids"],[])
+                ledger,=(boot/"phase-ledger").glob("*.json")
+                self.assertEqual(read(ledger)["cleanup"],"unknown")
+
+    def test_historical_witness_replay_despite_resealed_envelopes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            fixture=DockerIO()
+            fixture.controller_start=["darwin_timeval",100,999_900]
+            boot,stages,prepared=self.run_bootstrap(root,fixture)
+            self.assertEqual(stages,["boundary","stub","native"])
+            evidence=boot/"evidence"
+            completed=read(boot/"bootstrap-preflight.json")
+            seal=read(evidence/"canary/frozen/seal.json")
+            proof=evidence/"bootstrap-docker"
+            runtime=completed["runtime"]
+            run_id=completed["run_id"]
+            with patch.object(bootstrap_docker,"process_identity",side_effect=AssertionError("current PID lookup")):
+                self.assertEqual(bootstrap_docker.verify_audit(proof,completed["docker_index_sha256"],
+                    runtime,prepared,run_id,seal,origin=OFFLINE)["operation"],"completed")
+
+                copied=root/"historical"
+                shutil.copytree(evidence,copied)
+                proof=copied/"bootstrap-docker"
+                index=read(proof/"index.json")
+                entry=index["commands"][0]
+                original=proof/entry["directory"]/"result.json"
+                record=read(original)
+                child=record["instance"]
+                cases=(
+                    ("old",{"instance":{**child,"start":["darwin_timeval",100,999_899]}}),
+                    ("foreign-domain",{"instance":{**child,"start":["linux_ticks",10000]}}),
+                    ("unknown-domain",{"instance":{**child,"start":["host_monotonic",10000]}}),
+                    ("invalid-timeval",{"instance":{**child,"start":["darwin_timeval",101,1_000_000]}}),
+                    ("malformed-domain",{"instance":{**child,"start":[[],101,0]}}),
+                    ("missing",{"instance":None}),
+                    ("wrong-parent",{"instance":{**child,"ppid":child["ppid"]+1}}),
+                )
+                for label,changes in cases:
+                    with self.subTest(label=label):
+                        write(original,{**record,**changes})
+                        entry["result_sha256"]=sha(original)
+                        index["artifacts"]={k:v for k,v in inventory(proof).items() if k!="index.json"}
+                        write(proof/"index.json",index)
+                        with self.assertRaisesRegex(Invalid,"consistent controller/child process-start witness"):
+                            bootstrap_docker.verify_audit(proof,sha(proof/"index.json"),runtime,prepared,run_id,
+                                                          seal,origin=OFFLINE)
+
+    def test_preparation_checks_its_declared_digest_against_unchanged_external_approval(self):
+        with tempfile.TemporaryDirectory() as temp:
+            boot,_,prepared=self.run_bootstrap(Path(temp).resolve(),DockerIO())
+            task=boot/"evidence/canary/frozen/task"
+            seal=read(task.parent/"seal.json")
+            bootstrap=read(boot/"bootstrap-preflight.json")
+            approval=boot/"dependency-baseline.json"
+            digest=sha(approval)
+            path=boot/"evidence/internal-preparation.json"
+            record=read(path)
+            key="dependency_baseline_sha256"
+            with (offline_io(),patch.object(preflight,"CONTROLLER",OFFLINE),
+                  patch("portable.runtime_binding.validate_system_catalog",return_value=None)):
+                self.assertEqual(preflight.verify_preparation(boot,task,seal,bootstrap,expected=prepared)[key],digest)
+                for claim in (None,77,"invalid-sha256","0"*64):
+                    with self.subTest(claim=claim):
+                        amended={**record,key:claim}
+                        if claim is None:
+                            del amended[key]
+                        write(path,amended)
+                        self.assertNotEqual(sha(path),prepared)
+                        self.assertEqual(sha(approval),digest)
+                        with self.assertRaisesRegex(Invalid,"different pre-execution approval digest"):
+                            preflight.verify_preparation(boot,task,seal,bootstrap,expected=sha(path))
 
     def test_b_mode_projection_uses_workflow_uuid_and_keeps_p2(self):
         with tempfile.TemporaryDirectory() as temp, offline_io():

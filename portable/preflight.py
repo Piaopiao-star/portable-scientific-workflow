@@ -136,6 +136,9 @@ def verify_preparation(root, task, seal, bootstrap, *, expected):
     approval=_fixed_record(root,"dependency-baseline.json",dependency)
     require_origin(bootstrap["execution_origin"],approval)
     replay_approval(root,bootstrap)
+    declared=record.get("dependency_baseline_sha256")
+    if not isinstance(declared,str) or not HASH.fullmatch(declared) or declared!=dependency:
+        raise Invalid("Internal preparation declares a different pre-execution approval digest")
     if (approval["runtime"]!=runtime or runtime["project_source"]!=seal["source"]
             or record["run_id"]!=bootstrap["run_id"] or record["engine"]!=runtime["engine"]
             or record["initial_observation"]!=bootstrap["route_observations"].get("initial")
