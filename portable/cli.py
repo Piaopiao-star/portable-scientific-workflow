@@ -153,7 +153,27 @@ def run_phase(run,stage,runtime_root,operation):
     context={"run":str(run.absolute()),"owner":known.get("id",run.name),"source":source_identity(),
              "profile":known.get("profile"),"task_identity":known.get("task_identity"),"revision":known.get("revision")}
     with phase(root,stage,binding=context) as ledger:
-        result=operation()
+        primary=None
+        try:
+            result=operation()
+        except BaseException as error:
+            primary=error
+            raise
+        finally:
+            if stage=="preflight-bootstrap":
+                from .preflight import bootstrap_phase_reference
+
+                try:
+                    reference=bootstrap_phase_reference(run)
+                    ledger["bootstrap_phase"]=reference
+                    if reference is not None:
+                        original=read(run/reference["path"])
+                        ledger["evidence"]=original["evidence"]
+                        ledger["cleanup"]=original["cleanup"]
+                except BaseException as storage:
+                    if primary is None:
+                        raise
+                    primary.add_note(f"Bootstrap phase reference separately failed: {storage}")
         ledger["result_status"]=result.get("status",result.get("state"))
         ledger["exit"]=result_exit(result)
         if ledger["exit"]:

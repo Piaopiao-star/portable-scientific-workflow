@@ -420,6 +420,15 @@ class PublicBootstrapIntegration(unittest.TestCase):
                         yield
                     finally:
                         write(observation/"native-cleanup.json",{"confirmed":True})
+                @contextlib.contextmanager
+                def preparation_io(root,*_args):
+                    class PreparationIO:
+                        stage=staticmethod(lambda _stage: contextlib.nullcontext())
+
+                    try:
+                        yield PreparationIO()
+                    finally:
+                        write(root/"index.json",{"evidence":"complete","execution_origin":OFFLINE})
                 def launch(argv,**opts):
                     agent=context["name"]
                     stages.append(agent)
@@ -453,9 +462,14 @@ class PublicBootstrapIntegration(unittest.TestCase):
                     substitute("portable.judge.fixture.threading.Thread",new=Thread)
                     substitute("portable.judge.fixture.socket.create_connection",return_value=contextlib.nullcontext())
                     substitute("portable.judge.fixture.run",side_effect=model_stub)
-                    # Only the real-launch admission guard is substituted. The
-                    # producer and all downstream receipts continue to mark OFFLINE.
-                    substitute("portable.preflight.current",side_effect=[CONTROLLER,OFFLINE])
+                    # Anonymous native I/O is under test here. The internal
+                    # preparation receipts have their own production-path fixture.
+                    substitute("portable.preflight.CONTROLLER",new=OFFLINE)
+                    substitute("portable.preflight.verify_preparation")
+                    substitute("portable.bootstrap_docker.activate",new=preparation_io)
+                    substitute("portable.bootstrap_docker.verify_audit")
+                    substitute("portable.judge.public_boundary.verify_helper")
+                    substitute("portable.images.verified_build")
                     substitute("portable.images.docker_ready",return_value="offline-engine")
                     substitute("portable.preflight.approved_baseline",return_value=claim)
                     substitute("portable.preflight.closure",return_value=claim["runtime"])

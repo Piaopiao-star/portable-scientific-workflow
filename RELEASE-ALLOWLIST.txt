@@ -44,6 +44,7 @@ portable/auth/protocol/official-source-sha256.tsv
 portable/auth/protocol/release-tag.json
 portable/auth/protocol/tag-object.json
 portable/auth/test_auth_preflight.py
+portable/bootstrap_docker.py
 portable/cli.py
 portable/compose_contract.py
 portable/delivery.py
@@ -120,6 +121,7 @@ tests/test_official.py
 tests/test_repair_13c.py
 tests/test_repair_748.py
 tests/test_repair_7a4.py
+tests/test_repair_9ee.py
 tests/test_repair_d165.py
 tests/test_repair_e48.py
 tests/test_repair_ec18.py

@@ -264,34 +264,12 @@ class RouteObservationTests(unittest.TestCase):
                 boundary.route_snapshot(root/"linked",scope=self.scope())
 
     def test_bootstrap_success_seals_both_route_decisions_for_archive_replay(self):
-        with tempfile.TemporaryDirectory() as scratch, offline_io():
-            root=Path(scratch).resolve()
-            boot=root/"bootstrap"
-            runtime=root/"runtime"
-            runtime.mkdir()
-            facts={"project_source":{"commit":"offline"},"engine":"offline"}
-            approved={"runtime":facts}
-            original=root/"dependency.json"
-            write(original,approved)
-            run,ifindex,calls=self.kernel()
-            def baselines(_canary,_runtime,destination,**_kwargs):
-                write(destination/"receipt.json",{"execution_origin":OFFLINE,"status":"fixture_only"})
-            with (patch.object(preflight,"CONTROLLER",OFFLINE),
-                  patch("portable.images.docker_ready",return_value="offline"),
-                  patch.object(preflight,"approved_baseline",return_value=approved),
-                  patch.object(preflight,"closure",return_value=facts),
-                  patch.object(preflight,"canary_task",return_value=(root/"synthetic-task",{"task_identity":"offline-marker"})),
-                  patch("portable.judge.public_boundary.prepare_helper",return_value={"image":{"id":"offline-helper"}}),
-                  patch("portable.images.fresh_build",return_value={}),
-                  patch.object(preflight,"probe_views"),
-                  patch("portable.judge.fixture.full_attempt"),
-                  patch("portable.acceptance.baselines",side_effect=baselines),
-                  patch.object(boundary.subprocess,"run",side_effect=run),
-                  patch.object(boundary.socket,"if_nameindex",side_effect=ifindex)):
-                result=preflight.bootstrap(boot,runtime,PROFILES[OFFICIAL],dependency_sha256=sha(original))
-            self.assertEqual(len(calls),8)
+        from test_repair_9ee import BootstrapPreparationTests, DockerIO
+
+        with tempfile.TemporaryDirectory() as scratch:
+            boot,_,_=BootstrapPreparationTests().run_bootstrap(Path(scratch).resolve(),DockerIO(),
+                                                                 samples=route_fixture()[0])
             record=read(boot/"bootstrap-preflight.json")
-            self.assertEqual(result["manifest_sha256"],sha(boot/"bootstrap-preflight.json"))
             self.assertEqual(record["execution_origin"],OFFLINE)
             with patch.object(boundary.subprocess,"run",side_effect=AssertionError("historical query")):
                 preflight.verify_bootstrap_routes(boot,record,PROFILES[OFFICIAL])
@@ -656,6 +634,7 @@ class RouteObservationTests(unittest.TestCase):
             consume,ifindex,calls=self.kernel(sample=samples[0][0])
             with (patch.object(preflight,"CONTROLLER",OFFLINE),
                   patch.object(preflight,"replay_approval"),patch.object(preflight,"verify_bootstrap_routes"),
+                  patch.object(preflight,"verify_bootstrap_preparation"),
                   patch.object(preflight,"closure",return_value=facts),patch.object(preflight,"verify_loaded_materials"),
                   patch.object(preflight,"verify_target_probes"),patch("portable.images.docker_ready",return_value="offline"),
                   patch("portable.workflow.check_seal",side_effect=lambda path: (root,canary) if path.name=="canary" else check_seal(path)),

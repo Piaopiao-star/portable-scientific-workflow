@@ -57,9 +57,15 @@ def image_identity(row):
     return {"id": row["Id"], "layers": layers, "platform": "linux/arm64", "registry_ref": NFT_IMAGE}
 
 
-def prepare_helper(run, seal, run_id, engine_id, *, bootstrap_recheck=None):
+def prepare_helper(run, seal, run_id, engine_id, *, bootstrap_recheck=None, preparation=None):
     from portable.images import docker, docker_ready
     from portable.readiness import subject
+
+    if preparation is not None:
+        from portable.preflight import require_active_preparation
+        _,binding,_=require_active_preparation(run,seal,preparation)
+        if (bootstrap_recheck is not None or run_id!=binding["run_id"] or engine_id!=binding["runtime"]["engine"]):
+            raise Invalid("Internal helper does not belong to this canary or Engine")
 
     def inspect():
         inspected, = json.loads(docker("image", "inspect", NFT_IMAGE, capture_output=True, text=True).stdout)
@@ -83,18 +89,21 @@ def prepare_helper(run, seal, run_id, engine_id, *, bootstrap_recheck=None):
               "image": image, "engine": engine_id, "action": action, "execution_origin": current()}
     if bootstrap_recheck is not None:
         result["bootstrap_recheck"]=bootstrap_recheck
+    if preparation is not None:
+        result["bootstrap_preparation"]=preparation
     write(destination, result)
     return result
 
 
-def verify_helper(path, seal, run_id, engine_id, *, live=False):
+def verify_helper(path, seal, run_id, engine_id, *, live=False, preparation=None):
     from portable.readiness import subject
 
     if not path.is_file():
         raise Blocked("Prepare the fixed public helper for this run before opening Docker trials")
     result = read(path)
     image = result.get("image", {})
-    if (set(result)-{"bootstrap_recheck"} != {"producer", "status", "subject", "image", "engine", "action", "execution_origin"}
+    if (result.get("bootstrap_preparation")!=preparation
+            or set(result)-{"bootstrap_recheck","bootstrap_preparation"} != {"producer", "status", "subject", "image", "engine", "action", "execution_origin"}
             or result["producer"] != "portable_fixed_public_helper" or result["status"] != "passed"
             or result["subject"] != subject(seal, run_id) or result["engine"] != engine_id
             or image.get("registry_ref") != NFT_IMAGE or image.get("platform") != "linux/arm64"

@@ -1,0 +1,391 @@
+"""A04 production consumers with anonymous Docker/Harbor I/O only."""
+from contextlib import ExitStack
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from portable import bootstrap_docker, cli, delivery, images, preflight
+from portable.evidence_origin import CONTROLLER, OFFLINE, offline_io
+from portable.integrity import Blocked, Invalid, read, sha, write
+from portable.judge import mode_fixture, public_boundary
+from portable.profiles import OFFICIAL, PROFILES
+from test_repair_e48 import fixture_result, scoped_route_fixture
+from test_repair_748 import fixture_run
+
+
+def digest(data):
+    return "sha256:"+hashlib.sha256(data).hexdigest()
+
+
+def tar_bytes(items):
+    out=io.BytesIO()
+    with tarfile.open(fileobj=out,mode="w") as tar:
+        for name,data in items.items():
+            row=tarfile.TarInfo(name)
+            row.size=len(data)
+            tar.addfile(row,io.BytesIO(data))
+    return out.getvalue()
+
+
+class DockerIO:
+    """External CLI/Engine simulator. The recorder, producers and consumers run."""
+    def __init__(self):
+        probe=tar_bytes({"task/probe":preflight.STAGING_PHRASE})
+        diff_id=digest(probe)
+        config=json.dumps({"os":"linux","architecture":"arm64","rootfs":{"diff_ids":[diff_id]}}).encode()
+        manifest=json.dumps({"config":{"digest":digest(config)},"layers":[{"digest":diff_id}]}).encode()
+        self.image=digest(config)
+        self.layer=diff_id
+        self.rootfs=probe
+        self.saved=tar_bytes({"index.json":json.dumps({"manifests":[{"digest":digest(manifest)}]}).encode(),
+                             "manifest.json":json.dumps([{"Config":"blobs/sha256/"+digest(config)[7:],
+                                 "Layers":["blobs/sha256/"+diff_id[7:]]}]).encode(),
+                             "blobs/sha256/"+digest(config)[7:]:config,
+                             "blobs/sha256/"+digest(manifest)[7:]:manifest,
+                             "blobs/sha256/"+diff_id[7:]:probe})
+        self.helper={"Architecture":"arm64","Os":"linux","Id":"sha256:"+"f"*64,"RootFS":{"Layers":[diff_id]},
+                     "RepoDigests":["gogost/gost@"+public_boundary.NFT_IMAGE.split("@",1)[1]],"Config":{"Volumes":None}}
+        self.cached=False
+        self.containers={}
+        self.calls=[]
+        self.next_pid=100
+        self.engine="fixture-engine"
+        self.export_error=None
+        self.cleanup_error=None
+        self.publish_error=False
+        self.fail_check=False
+
+    def approved_runtime(self, source, root):
+        exe={"path":"/fixture/docker","sha256":"0"*64}
+        env={"HOME":str(root),"PATH":"/fixture:/bin","DOCKER_HOST":"unix:///fixture/docker.sock"}
+        plan={"policy":"harbor-owned-process-and-engine-recovery-v1","engine":"fixture-engine",
+              "endpoint":{"address":env["DOCKER_HOST"],"resolved":"/fixture/docker.sock","device":1,"inode":2},
+              "env":env,"owner_program":exe,"cache":"a"*32,"libproc":"/usr/lib/libproc.dylib",
+              "ps":{"path":"/bin/ps","sha256":"0"*64,"loader":None,"imports":[]},
+              "docker":{**exe,"loader":None,"imports":[]}}
+        return {"engine":"fixture-engine","project_source":source,"owner_program":exe,"programs":{"docker":exe},
+                "native_cache":{"uuid":plan["cache"]},"recovery":plan}
+
+    def witness(self,pid):
+        return {"pid":pid,"ppid":1,"pgid":1,"session":1,"start":["linux_ticks",pid*10]}
+
+    def popen(self,argv,*,stdout,stderr,env,cwd,stdin):
+        assert argv[:3]==["/fixture/docker","--host","unix:///fixture/docker.sock"]
+        assert set(env)=={"HOME","PATH","DOCKER_HOST"} and Path(cwd).is_absolute()
+        args=argv[3:]
+        self.calls.append(args)
+        self.next_pid+=1
+        pid=self.next_pid
+        code,data,interrupt=0,b"",None
+        if args[0]=="info":
+            data=json.dumps({"ID":self.engine,"OSType":"linux","Architecture":"aarch64","CgroupVersion":"2"}).encode()
+        elif args[:2]==["image","inspect"]:
+            if args[-1]==public_boundary.NFT_IMAGE and not self.cached:
+                code=17
+            else:
+                image=self.helper if args[-1]==public_boundary.NFT_IMAGE else {
+                    "Id":self.image,"Architecture":"arm64","Os":"linux","RootFS":{"Layers":[self.layer]},
+                    "Config":{"Volumes":None}}
+                data=json.dumps([image]).encode()
+        elif args[0]=="pull":
+            self.cached=True
+        elif args[0]=="build":
+            Path(args[args.index("--iidfile")+1]).write_text(self.image+"\n")
+        elif args[:2]==["image","save"]:
+            Path(args[args.index("--output")+1]).write_bytes(self.saved)
+        elif args[0] in {"create","run"}:
+            label=args[args.index("--label")+1].split("=",1)[1]
+            name=args[args.index("--name")+1]
+            cid=f"{pid:064x}"
+            self.containers[cid]={"Id":cid,"Name":"/"+name,"Config":{"Labels":{images.LABEL:label}}}
+            if args[0]=="create":
+                data=cid.encode()
+            else:
+                view=json.loads(args[-1])
+                data=json.dumps([{"stage_uid":0,"reader_uid":1000,"reader_gid":1000,"umask":oct(mask),
+                                  "files_checked":len(view["entries"]),"negative_controls":[
+                                      {"path":name,"mode":oct(mode),"exit":1} for name,mode in view["negative"]]}
+                                 for mask in (0o022,0o027,0o077)]).encode()
+        elif args[0]=="export":
+            if isinstance(self.export_error,int):
+                code=self.export_error
+            elif self.export_error is not None:
+                interrupt=self.export_error
+            else:
+                Path(args[args.index("--output")+1]).write_bytes(self.rootfs)
+        elif args[0]=="ps":
+            label=args[-1].split("=")[-1]
+            if self.cleanup_error is not None and self.containers:
+                code=self.cleanup_error
+            else:
+                data="\n".join(cid for cid,details in self.containers.items()
+                               if details["Config"]["Labels"][images.LABEL]==label).encode()
+        elif args[:2]==["container","inspect"]:
+            data=json.dumps([self.containers[args[-1]]]).encode()
+        elif args[0]=="rm":
+            self.containers.pop(args[-1])
+        else:
+            raise AssertionError(args)
+        stdout.write(data)
+        stderr.write(b"original fixture stream\xff\n" if code else b"fixture diagnostic\n")
+        return FakeProc(pid,code,interrupt)
+
+
+class FakeProc:
+    def __init__(self,pid,code,interrupt):
+        self.pid=pid
+        self.returncode=None
+        self.code=code
+        self.interrupt=interrupt
+
+    def wait(self,timeout):
+        if self.interrupt is not None:
+            raise self.interrupt
+        self.returncode=self.code
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.interrupt=None
+        self.code=-9
+
+
+class BootstrapPreparationTests(unittest.TestCase):
+    def run_bootstrap(self,root,fixture,*,error=None,samples=None):
+        from portable.official import source_identity
+
+        source=source_identity()
+        profile=PROFILES[OFFICIAL]
+        facts=fixture.approved_runtime(source,root)
+        dep=root/"dependencies"
+        runtime=root/"runtime"
+        runtime.mkdir()
+        boot=root/"bootstrap"
+        basis={"kind":"pre_execution_native_dependencies_v1","execution_origin":OFFLINE,
+               "profile":profile.receipt(),"backend":preflight.backend_contract(profile),"runtime":facts}
+        write(dep/"dependency-baseline.json",basis)
+        sample=(samples or scoped_route_fixture()[0])[0]
+        stages=[]
+        original_ready=images.docker_ready
+        original_read=images.read
+        original_write=bootstrap_docker.write
+
+        def record(path,data):
+            if fixture.publish_error and path.name=="result.json" and data["exit"]==71:
+                fixture.publish_error=False
+                raise OSError("anonymous evidence write failure")
+            original_write(path,data)
+
+        def command(argv,*,stdout,stderr,**options):
+            step="ifconfig" if argv==public_boundary.ROUTE_COMMANDS["ifconfig"] else "netstat"
+            stdout.write(sample[step].encode())
+            return subprocess.CompletedProcess(argv,0)
+
+        def verify_loader(_self,_which):
+            if fixture.fail_check:
+                raise Blocked("anonymous installed program differs from P")
+
+        class BoundaryIO:
+            def __init__(self,stage,submission,public,*,build,run_id,**options):
+                seal=read(boot/"evidence/canary/frozen/seal.json")
+                self.proof,self.cleanup=fixture_result(seal,run_id,build,helper=fixture.helper["Id"])
+            def __enter__(self):
+                return self
+            def __exit__(self,*info):
+                return False
+            def audit(self,**options):
+                stages.append("boundary")
+                return self.proof
+
+        def baselines(_run,_runtime,destination,**opts):
+            stages.append("native")
+            write(destination/"receipt.json",{"execution_origin":OFFLINE,"opaque_external_fixture":True})
+
+        # Keep the real intake, canonical task construction, Docker recorder,
+        # image/OCI consumers, all three mode views, and historical verifier.
+        with offline_io(),ExitStack() as stack:
+            patches={
+                "portable.preflight.CONTROLLER":OFFLINE,
+                "portable.images.docker_ready":lambda:original_ready() if bootstrap_docker.active() else facts["engine"],
+                "portable.preflight.closure":lambda *_:facts,
+                "portable.runtime_binding.validate_system_catalog":lambda _:None,
+                "portable.bootstrap_docker.Recovery.check":verify_loader,
+                "portable.bootstrap_docker.process_identity":lambda pid:{
+                    **fixture.witness(pid),"ppid":os.getpid() if pid==fixture.next_pid else 1},
+                "portable.bootstrap_docker.subprocess.Popen":fixture.popen,
+                "portable.bootstrap_docker.write":record,
+                "portable.judge.public_boundary.subprocess.run":command,
+                "portable.judge.public_boundary.socket.if_nameindex":lambda:[
+                    (idx,name) for name,idx in sample["ifindices"].items()],
+                "portable.official.source_identity":lambda:source,
+                "portable.images.read":lambda path:(
+                    {**original_read(path),"diff_ids":[fixture.layer]} if path.name=="base-rootfs.json" else original_read(path)),
+                "portable.judge.local_judge.DockerShell":BoundaryIO,
+                "portable.judge.fixture.full_attempt":lambda *_a,**_k:stages.append("stub"),
+                "portable.runtime.component_codex":lambda _:"/fixture/codex",
+                "portable.acceptance.baselines":baselines,
+            }
+            for name,replacement in patches.items():
+                stack.enter_context(patch(name,new=replacement))
+            args=["preflight-bootstrap","--runtime-root",str(runtime),"--run",str(boot),
+                  "--dependency-run",str(dep),"--dependency-sha256",sha(dep/"dependency-baseline.json")]
+            if error is not None:
+                with self.assertRaises(error) as raised:
+                    cli.run_cli("workflow",args)
+                return boot,stages,raised.exception
+            result=cli.run_cli("workflow",args)
+            task=boot/"evidence/canary/frozen/task"
+            seal=read(task.parent/"seal.json")
+            receipt=read(boot/"bootstrap-preflight.json")
+            prepared=preflight.verify_bootstrap_preparation(boot,receipt,task,seal)
+        self.assertEqual(result["manifest_sha256"],sha(boot/"bootstrap-preflight.json"))
+        self.assertEqual(receipt["execution_origin"],OFFLINE)
+        return boot,stages,prepared
+
+    def test_public_bootstrap_reaches_actual_internal_modes_and_consumer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture=DockerIO()
+            boot,stages,prepared=self.run_bootstrap(Path(temp).resolve(),fixture)
+            self.assertEqual(stages,["boundary","stub","native"])
+            ev=boot/"evidence"
+            modes=ev/"modes"
+            self.assertEqual(sum((modes/view).is_dir() for view in (
+                f"{src}-{role}" for src in ("frozen","export","archive") for role in ("learner","reference","verifier"))),9)
+            self.assertEqual(fixture.containers,{})
+            row=read(modes/"RESULT.json")
+            self.assertEqual(row["bootstrap_preparation"],prepared)
+            archive=modes/"canary-mode-archive"
+            with self.assertRaisesRegex(Invalid,"manifest schema"):
+                delivery.verify_archive(archive,row["archive_manifest_sha256"])
+            task=ev/"canary/frozen/task"
+            seal=read(task.parent/"seal.json")
+            with self.assertRaises(Invalid):
+                images.verified_build(task,seal,ev/"build")
+            receipt=read(boot/"bootstrap-preflight.json")
+            with self.assertRaises(Invalid):
+                public_boundary.verify_helper(ev/"canary/public-helper.json",seal,receipt["run_id"],"fixture-engine")
+            with self.assertRaisesRegex(Invalid,"Internal canary"):
+                preflight.verify_archived_rechecks(ev/"canary",seal,receipt["run_id"],origin=OFFLINE)
+
+            geometry=ev/"bootstrap-docker"
+            call_dir=geometry/"0002"
+            self.assertEqual(read(call_dir/"result.json")["exit"],17)
+            self.assertEqual((call_dir/"stderr.bin").read_bytes(),b"original fixture stream\xff\n")
+            runtime=receipt["runtime"]
+            index_sha=receipt["docker_index_sha256"]
+            for change in ({"run_id":"other"},{"preparation":"0"*64},{"origin":CONTROLLER}):
+                options={"run_id":receipt["run_id"],"preparation":prepared,"origin":OFFLINE,**change}
+                with self.assertRaises(Invalid):
+                    bootstrap_docker.verify_audit(geometry,index_sha,runtime,seal=seal,**options)
+            from portable.preflight import verify_preparation
+            for key,fake in (("run_id","other"),("runtime",{**runtime,"engine":"wrong"}),
+                             ("dependency_baseline_sha256","0"*64)):
+                with self.assertRaises((Invalid,Blocked)):
+                    verify_preparation(boot,task,seal,{**receipt,key:fake},expected=prepared)
+            with self.assertRaises(Invalid):
+                verify_preparation(boot,task,{**seal,"source":{"ref":"different"}},receipt,expected=prepared)
+            with self.assertRaises(Invalid):
+                verify_preparation(boot,task,{**seal,"task_identity":"wrong"},receipt,expected=prepared)
+            # Recompute the enclosing hashes as well. The actual mode argv
+            # should still be rejected by historical semantic replay.
+            import shutil
+            from portable.integrity import inventory
+
+            copied=boot/"historical"
+            shutil.copytree(ev,copied)
+            proof=copied/"bootstrap-docker"
+            index=read(proof/"index.json")
+            entry=next(entry for entry in index["commands"] if
+                       read(proof/entry["directory"]/"start.json")["argv"][3]=="run")
+            folder=proof/entry["directory"]
+            planned=read(folder/"start.json")
+            planned["argv"].remove("--read-only")
+            write(folder/"start.json",planned)
+            terminal=read(folder/"result.json")
+            terminal["start_sha256"]=sha(folder/"start.json")
+            write(folder/"result.json",terminal)
+            entry["result_sha256"]=sha(folder/"result.json")
+            index["artifacts"]={k:v for k,v in inventory(proof).items() if k!="index.json"}
+            write(proof/"index.json",index)
+            with self.assertRaisesRegex(Invalid,"exact bounded view command"):
+                bootstrap_docker.verify_audit(proof,sha(proof/"index.json"),runtime,prepared,receipt["run_id"],
+                                              seal,origin=OFFLINE)
+            (call_dir/"stderr.bin").unlink()
+            with self.assertRaisesRegex(Invalid,"raw observations changed"):
+                bootstrap_docker.verify_audit(geometry,index_sha,runtime,prepared,receipt["run_id"],seal,origin=OFFLINE)
+            (call_dir/"stderr.bin").write_bytes(b"changed")
+            with self.assertRaisesRegex(Invalid,"raw observations changed"):
+                bootstrap_docker.verify_audit(geometry,index_sha,runtime,prepared,receipt["run_id"],seal,origin=OFFLINE)
+
+    def test_b_mode_projection_uses_workflow_uuid_and_keeps_p2(self):
+        with tempfile.TemporaryDirectory() as temp, offline_io():
+            from test_repair_748 import state_for
+            root=Path(temp).resolve()
+            run,seal=fixture_run(root,name="B-workflow")
+            state=state_for(run,seal)
+            write(run/"config.json",{"case":"synthetic"})
+            state.update(execution_origin=OFFLINE,config_sha256=sha(run/"config.json"))
+            write(run/"state.json",state)
+            task=run/"frozen/task"
+            with patch.object(mode_fixture,"inspect_view") as inspect:
+                mode_fixture.root_stage(task,root/"modes",{"task_identity":seal["task_identity"],"image_id":"fixture"})
+                self.assertEqual(inspect.call_count,9)
+            write(run/"public-helper.json",{"status":"passed","execution_origin":OFFLINE})
+            with patch.object(preflight,"CONTROLLER",OFFLINE):
+                with self.assertRaisesRegex(Invalid,"Missing or malformed fresh"):
+                    delivery.deliver(run,state,root/"illegal-delivery")
+
+    def test_failure_keeps_original_exit_streams_and_precise_cleanup(self):
+        for operation,cleanup,storage,exception in (
+            (71,None,False,subprocess.CalledProcessError),
+            (71,72,False,subprocess.CalledProcessError),
+            (71,None,True,subprocess.CalledProcessError),
+            (KeyboardInterrupt(),None,False,KeyboardInterrupt),
+            (SystemExit(0),None,False,RuntimeError),
+            (subprocess.TimeoutExpired(["fixture"],0.1),None,False,subprocess.TimeoutExpired),
+        ):
+            with self.subTest(operation=operation,cleanup=cleanup,storage=storage), tempfile.TemporaryDirectory() as temp:
+                fixture=DockerIO()
+                fixture.export_error,fixture.cleanup_error,fixture.publish_error=operation,cleanup,storage
+                boot,stages,error=self.run_bootstrap(Path(temp).resolve(),fixture,error=exception)
+                self.assertEqual(stages,[])
+                self.assertFalse((boot/"bootstrap-preflight.json").exists())
+                evidence=boot/"evidence/bootstrap-docker"
+                summary=read(evidence/"index.json")
+                self.assertEqual(summary["operation"],"failed")
+                self.assertEqual(summary["evidence"],"incomplete" if storage else "complete")
+                if operation==71:
+                    self.assertEqual(error.returncode,71)
+                    self.assertTrue(any(row["exit"]==71 for row in summary["commands"]))
+                if cleanup is None:
+                    self.assertEqual(fixture.containers,{})
+                    self.assertEqual(read(boot/"evidence/build/cleanup.json")["residual_ids"],[])
+                else:
+                    self.assertIsNone(read(boot/"evidence/build/cleanup.json")["residual_ids"])
+                    self.assertIn("returned non-zero",str(error.__notes__))
+                if storage:
+                    self.assertIn("anonymous evidence write failure",str(error.__notes__))
+                ledger,=(boot/"phase-ledger").glob("*.json")
+                self.assertEqual(read(ledger)["steps"]["native"]["status"],"not_reached")
+
+    def test_refuses_wrong_engine_and_unapproved_program_before_creating(self):
+        for error in ("wrong_engine","unapproved"):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temp:
+                fixture=DockerIO()
+                if error=="wrong_engine":
+                    fixture.engine="different"
+                else:
+                    fixture.fail_check=True
+                boot,stages,_=self.run_bootstrap(Path(temp).resolve(),fixture,error=Blocked)
+                self.assertFalse(any(args[0] in {"create","run","rm"} for args in fixture.calls))
+                self.assertFalse((boot/"bootstrap-preflight.json").exists())
+                self.assertEqual(stages,[])

@@ -15,7 +15,8 @@ BOOTSTRAP_AGE = 32400
 TARGET_AGE = 32400
 BOOTSTRAP_RUN_LIMIT=3600
 TARGET_RUN_LIMIT=900
-BOOTSTRAP_KIND="real_no_science_bootstrap_v2"
+BOOTSTRAP_KIND="real_no_science_bootstrap_v3"
+PREPARATION_KIND="fixed_canary_internal_preparation_v1"
 TARGET_KIND="real_target_admission_v2"
 _CANARY = ContextVar("controller_owned_preflight_canary", default=None)
 _CANARY_MARKER = "portable-engineering-canary-v1"
@@ -23,8 +24,8 @@ STAGING_PHRASE = b"portable preflight marker\n"
 
 
 @contextmanager
-def _canary_capability(run, seal, runtime_approval=None):
-    token = _CANARY.set((run, seal["task_identity"],runtime_approval))
+def _canary_capability(run, seal, runtime_approval=None, preparation=None):
+    token = _CANARY.set((run, seal["task_identity"],runtime_approval,preparation))
     try:
         yield
     finally:
@@ -36,10 +37,8 @@ def canary_allowed(run, seal):
     return bool(current_canary and current_canary[:2]==(run.resolve(),seal["task_identity"]))
 
 
-def canary_task(root, profile):
+def canary_contents(profile):
     from .images import ROOT
-    from .task_modes import task_modes
-    from .workflow import seal_task
 
     source = ROOT / "tasks/life-sciences/biology/spatial-domain"
     base = read(ROOT/"locks/upstream.json")["base_image"]
@@ -70,15 +69,93 @@ def canary_task(root, profile):
     if profile.name==OFFICIAL:
         from .official import HEAD_END
         contents["README.md"]=f"# Portable engineering canary\n{HEAD_END}\n"+contents["README.md"]
+    return contents
+
+
+def canary_task(root, profile):
+    from .task_modes import task_modes
+    from .workflow import seal_task
+
     (root/"private").mkdir(mode=0o700,parents=True)
     task=root/"draft/task"
-    for name, data in contents.items():
+    for name, data in canary_contents(profile).items():
         path=task/name
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(data)
     task_modes(task,prepare=True)
     seal=seal_task(root,example={"kind":_CANARY_MARKER},profile_name=profile.name)
     return root/"frozen/task", seal
+
+
+def internal_preparation(run, seal):
+    """Only the current fixed canary can request the internal mode carrier."""
+    if canary_allowed(run,seal):
+        return _CANARY.get()[3]
+    return None
+
+
+def require_active_preparation(run,seal,expected):
+    record=internal_preparation(run,seal)
+    if record is None or record[2]!=expected:
+        raise Invalid("Internal preparation is not active for this fixed canary")
+    return record
+
+
+def fixed_canary(task, seal):
+    import hashlib
+
+    contents=canary_contents(from_seal(seal))
+    files={name:entry["sha256"] for name,entry in seal["task"].items() if entry["type"]=="file"}
+    if (seal["example"]!={"kind":_CANARY_MARKER} or seal["role_backed"] is not False or seal["private"]
+            or files!={name:hashlib.sha256(data.encode()).hexdigest() for name,data in contents.items()}):
+        raise Invalid("Internal preparation requires the same fixed engineering canary bytes")
+    verify(task,seal["task"])
+
+
+def preparation_binding(seal, run_id, runtime, dependency, route, routes, started):
+    profile=from_seal(seal)
+    return {"kind":PREPARATION_KIND,"execution_origin":current(),"purpose":"canary_mode_preparation_only",
+            "source":seal["source"],"profile":profile.receipt(),"backend":backend_contract(profile),
+            "engine":runtime["engine"],"run_id":run_id,"task_identity":seal["task_identity"],
+            "dependency_baseline_sha256":dependency,"initial_observation":route,
+            "routes":routes,"started":started}
+
+
+def verify_preparation(root, task, seal, bootstrap, *, expected):
+    from .judge.public_boundary import route_view,verify_route_observation
+    from .network_controls import HOST_CLOCK,time_span
+
+    ev=root/"evidence"
+    path=ev/"internal-preparation.json"
+    record=_fixed_record(ev,path.name,expected)
+    profile=from_seal(seal)
+    require_origin(bootstrap["execution_origin"],record)
+    fixed_canary(task,seal)
+    dependency=bootstrap["dependency_baseline_sha256"]
+    runtime=bootstrap["runtime"]
+    approval=_fixed_record(root,"dependency-baseline.json",dependency)
+    require_origin(bootstrap["execution_origin"],approval)
+    replay_approval(root,bootstrap)
+    if (approval["runtime"]!=runtime or runtime["project_source"]!=seal["source"]
+            or record["run_id"]!=bootstrap["run_id"] or record["engine"]!=runtime["engine"]
+            or record["initial_observation"]!=bootstrap["route_observations"].get("initial")
+            or record["routes"]!=bootstrap["routes"]
+            or record["kind"]!=PREPARATION_KIND or record["purpose"]!="canary_mode_preparation_only"
+            or record["source"]!=seal["source"] or record["task_identity"]!=seal["task_identity"]
+            or record["seal_sha256"]!=sha(ev/"canary/frozen/seal.json")
+            or record["profile"]!=profile.receipt() or record["backend"]!=backend_contract(profile)
+            or elapsed(bootstrap["started"],record["started"])>=BOOTSTRAP_RUN_LIMIT):
+        raise Invalid("Internal preparation does not bind this canary, Engine, run and pre-execution approval")
+    if profile.name==OFFICIAL:
+        scope=bootstrap_route_scope(profile,runtime,record["run_id"],"bootstrap-initial")
+        snapshot=verify_route_observation(ev/"route-observations",record["initial_observation"],
+                                          scope=scope,origin=bootstrap["execution_origin"])
+        if (identity(route_view(snapshot))!=record["routes"]
+                or not time_span(snapshot.samples[-1]["end"],{**record["started"],"domain":HOST_CLOCK},HOST_CLOCK)):
+            raise Invalid("Internal preparation did not follow its validated initial route")
+    elif record["initial_observation"] is not None or record["routes"] is not None:
+        raise Invalid("Legacy internal preparation cannot claim public route evidence")
+    return record
 
 
 def closure(runtime, engine):
@@ -181,23 +258,24 @@ def verify_bootstrap(root,expected,runtime,profile,*,caller,recheck_folder,engin
     if row["routes"]!=routes:
         raise Blocked("Bootstrap supported routing changed")
     ev=root/"evidence"
-    build=verified_build(task,seal,ev/"build")
+    preparation=verify_bootstrap_preparation(root,row,task,seal)
+    build=verified_build(task,seal,ev/"build",preparation=preparation)
     if profile.name==OFFICIAL:
-        verify_helper(ev/"canary/public-helper.json",seal,row["run_id"],engine,live=True)
+        verify_helper(ev/"canary/public-helper.json",seal,row["run_id"],engine,live=True,preparation=preparation)
     verify_baselines_receipt(ev/"native",seal,row["run_id"],row["baseline_sha256"],engine_id=engine,task=task,
                              approved_runtime=facts)
     verify_loaded_materials(ev/"native", facts["system_programs"])
-    verify_target_probes(ev/"boundary",ev/"modes",seal,build,row["run_id"],row["helper_image"])
+    verify_target_probes(ev/"boundary",ev/"modes",seal,build,row["run_id"],row["helper_image"],preparation=preparation)
     require_clean((ev,runtime/"cleanup-index"))
     return row,observation
 
 
-def verify_target_probes(network,modes,seal,build,run_id,helper):
+def verify_target_probes(network,modes,seal,build,run_id,helper,*,preparation=None):
     from .judge.public_fixture import verify_public_fixture
     from .judge.mode_fixture import verify_modes
 
     profile=from_seal(seal)
-    verify_modes(modes,seal,build)
+    verify_modes(modes,seal,build,preparation=preparation)
     if profile.name==OFFICIAL:
         value=verify_public_fixture(network,seal,run_id,sha(network/"RESULT.json"),build,helper_image=helper)
         require_origin(CONTROLLER,{"execution_origin":value.origin})
@@ -211,10 +289,14 @@ def verify_target_probes(network,modes,seal,build,run_id,helper):
 
 
 def probe_views(root,task,seal,build,run_id,helper):
+    from contextlib import nullcontext
+    from .bootstrap_docker import active
     from .judge.mode_fixture import root_stage
     from .judge.public_fixture import exercise
 
-    root_stage(task,root/"modes",build)
+    audit=active(preparing=True)
+    with audit.stage("modes") if audit else nullcontext():
+        root_stage(task,root/"modes",build)
     if from_seal(seal).name==OFFICIAL:
         exercise(task/"environment/public",seal,build,run_id,root/"boundary")
     else:
@@ -229,7 +311,8 @@ def probe_views(root,task,seal,build,run_id,helper):
                 shell.audit()
         write(root/"boundary/RESULT.json",{"execution_origin":current(),"task_identity":seal["task_identity"],
               "image_id":build["image_id"],"cleanup":shell.cleanup})
-    verify_target_probes(root/"boundary",root/"modes",seal,build,run_id,helper)
+    verify_target_probes(root/"boundary",root/"modes",seal,build,run_id,helper,
+                         preparation=build.get("bootstrap_preparation"))
 
 
 def dependency_baseline(root,runtime,profile):
@@ -277,10 +360,65 @@ def replay_approval(root,row):
     validate_system_catalog(supplied["runtime"].get("system_programs"))
 
 
+def bootstrap_phase_reference(root):
+    paths=list((root/"phase-ledger").glob("bootstrap-preflight-*.json"))
+    if not paths:
+        return None
+    path,=paths
+    return {"path":path.relative_to(root).as_posix(),"sha256":sha(path)}
+
+
+def verify_bootstrap_phase(root, bootstrap):
+    reference=bootstrap_phase_reference(root)
+    if reference is None or reference!=bootstrap.get("phase"):
+        raise Invalid("Bootstrap phase and original command index are not bound")
+    ledger=read(root/reference["path"])
+    require_origin(bootstrap["execution_origin"],ledger)
+    if (ledger["binding"]!={"run_id":bootstrap["run_id"],"profile":bootstrap["profile"]}
+            or ledger["status"]!="completed" or ledger["exit"]!=0 or ledger["evidence"]!="complete"
+            or ledger["docker_index_sha256"]!=bootstrap["docker_index_sha256"]
+            or ledger["docker_evidence"]!="complete"):
+        raise Invalid("Bootstrap phase differs from the completed operation")
+
+
+def verify_bootstrap_preparation(root, bootstrap, task, seal):
+    from .bootstrap_docker import verify_audit
+
+    prepared=bootstrap.get("preparation_sha256")
+    if not isinstance(prepared,str) or not HASH.fullmatch(prepared):
+        raise Invalid("Completed bootstrap lacks its frozen internal preparation")
+    verify_bootstrap_phase(root,bootstrap)
+    verify_preparation(root,task,seal,bootstrap,expected=prepared)
+    audit=verify_audit(root/"evidence/bootstrap-docker",bootstrap["docker_index_sha256"],bootstrap["runtime"],
+                       prepared,bootstrap["run_id"],seal,origin=bootstrap["execution_origin"])
+    if any(row["stage"]=="helper" for row in
+           (read(root/"evidence/bootstrap-docker"/entry["directory"]/"start.json") for entry in audit["commands"])
+           )!=(from_seal(seal).name==OFFICIAL):
+        raise Invalid("Internal helper commands disagree with the actual bootstrap profile")
+    return prepared
+
+
+@contextmanager
+def bootstrap_step(ledger, name):
+    steps=ledger["steps"]
+    steps[name]={"status":"running","started":clock()}
+    try:
+        yield
+    except BaseException as error:
+        from .stage_ledger import failure
+        steps[name].update(failure(error),reason=str(error)[:500])
+        raise
+    else:
+        steps[name]["status"]="completed"
+    finally:
+        steps[name]["ended"]=clock()
+
+
 def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None):
-    from .images import docker_ready,fresh_build
-    from .judge.public_boundary import prepare_helper
+    from .images import docker_ready,fresh_build,verified_build
+    from .judge.public_boundary import prepare_helper,verify_helper
     from .acceptance import baselines
+    from .bootstrap_docker import activate,verify_audit
 
     if current()!=CONTROLLER:
         raise Blocked("Only the real controller can produce infrastructure preflight")
@@ -290,57 +428,102 @@ def bootstrap(root,runtime,profile,*,dependency_root=None,dependency_sha256=None
     started=clock()
     run_id=uuid4().hex
     with phase(root/"phase-ledger","bootstrap-preflight",binding={"run_id":run_id,"profile":profile.receipt()}) as ledger:
-        engine=docker_ready()
-        require_clean((runtime/"cleanup-index",))
-        approved=approved_baseline(dependency_root,dependency_sha256,runtime,profile,engine)
-        runtime_facts=approved["runtime"]
-        write(root/"dependency-baseline.json",approved)
-        if sha(root/"dependency-baseline.json")!=dependency_sha256:
-            raise Invalid("Approved dependency receipt changed while freezing the bootstrap")
+        names=("dependency","initial_route","fixed_canary","helper","build","mode_and_boundary",
+               "stub","native","cleanup","terminal_route","publication")
+        ledger["steps"]={name:{"status":"not_reached"} for name in names}
+        with bootstrap_step(ledger,"dependency"):
+            engine=docker_ready()
+            require_clean((runtime/"cleanup-index",))
+            approved=approved_baseline(dependency_root,dependency_sha256,runtime,profile,engine)
+            facts=approved["runtime"]
+            write(root/"dependency-baseline.json",approved)
+            if sha(root/"dependency-baseline.json")!=dependency_sha256:
+                raise Invalid("Approved dependency receipt changed while freezing the bootstrap")
         ev=root/"evidence"
         ev.mkdir(mode=0o700)
         route_evidence=ev/"route-observations"
-        if profile.name==OFFICIAL:
-            ledger["route_observations"]="evidence/route-observations"
-        routes, first=route_identity(profile,evidence=route_evidence,
-                                     scope=bootstrap_route_scope(profile,runtime_facts,run_id,"bootstrap-initial"))
+        with bootstrap_step(ledger,"initial_route"):
+            if profile.name==OFFICIAL:
+                ledger["route_observations"]="evidence/route-observations"
+            routes,first=route_identity(profile,evidence=route_evidence,
+                                  scope=bootstrap_route_scope(profile,facts,run_id,"bootstrap-initial"))
         canary=(ev/"canary").resolve()
-        task,seal=canary_task(canary,profile)
-        helper=None
-        if profile.name==OFFICIAL:
-            helper=prepare_helper(canary,seal,run_id,engine)["image"]["id"]
-        with _canary_capability(canary,seal,runtime_facts):
-            build=fresh_build(task,seal,ev/"build")
-            probe_views(ev,task,seal,build,run_id,helper)
-            from .judge.fixture import full_attempt
-            from .runtime import component_codex
-            from .profiles import LEGACY
+        with bootstrap_step(ledger,"fixed_canary"):
+            task,seal=canary_task(canary,profile)
+            fixed_canary(task,seal)
+            record={"kind":BOOTSTRAP_KIND,"execution_origin":current(),"run_id":run_id,
+                    "started":started,"profile":profile.receipt(),"backend":backend_contract(profile),
+                    "runtime":facts,"dependency_baseline_sha256":dependency_sha256,"routes":routes,
+                    "route_observations":{"initial":first} if first is not None else {},
+                    "task_identity":seal["task_identity"]}
+            prepare=ev/"internal-preparation.json"
+            write(prepare,{**preparation_binding(seal,run_id,facts,dependency_sha256,first,routes,clock()),
+                           "seal_sha256":sha(canary/"frozen/seal.json")})
+            prepared=sha(prepare)
+            verify_preparation(root,task,seal,record,expected=prepared)
+        audit_root=ev/"bootstrap-docker"
+        ledger["docker_records"]="evidence/bootstrap-docker"
+        try:
+            with _canary_capability(canary,seal,facts,(root,record,prepared)),activate(audit_root,run_id,facts,prepared,seal) as audit:
+                helper=None
+                if profile.name==OFFICIAL:
+                    with bootstrap_step(ledger,"helper"),audit.stage("helper"):
+                        helper=prepare_helper(canary,seal,run_id,engine,preparation=prepared)["image"]["id"]
+                        verify_helper(canary/"public-helper.json",seal,run_id,engine,preparation=prepared)
+                with bootstrap_step(ledger,"build"),audit.stage("build"):
+                    build=fresh_build(task,seal,ev/"build",preparation=prepared)
+                    verified_build(task,seal,ev/"build",preparation=prepared)
+                with bootstrap_step(ledger,"mode_and_boundary"):
+                    probe_views(ev,task,seal,build,run_id,helper)
+                from .judge.fixture import full_attempt
+                from .runtime import component_codex
+                from .profiles import LEGACY
 
-            fixture_input=ev/"stub-input"
-            (fixture_input/"public").mkdir(parents=True)
-            (fixture_input/"public/probe").write_bytes(STAGING_PHRASE)
-            (fixture_input/"instruction").write_text("Read the marker using the supplied engineering shell.")
-            # Anonymous, single-attempt leak canaries stay on the controller side.
-            for name in ("private-answer", "auth-sentinel"):
-                with (fixture_input / name).open("x") as sentinel:
-                    sentinel.write(secrets.token_hex(32))
-            full_attempt(ev/"stub", fixture_input, ["test -r /task/probe; printf marker >output/probe"],
-                         build={**build,"profile":PROFILES[LEGACY].receipt()},codex=component_codex(runtime))
-            baselines(canary,runtime,ev/"native",engine_id=engine,run_id=run_id)
-        require_clean((ev,runtime/"cleanup-index"))
-        current_routes,last=route_identity(profile,evidence=route_evidence,
-                       scope=bootstrap_route_scope(profile,runtime_facts,run_id,"bootstrap-final",task_identity=seal["task_identity"]))
-        if routes!=current_routes or runtime_facts!=closure(runtime,engine):
-            raise Blocked("Bootstrap dependencies changed during the canary")
-        record={"kind":BOOTSTRAP_KIND,"execution_origin":current(),"run_id":run_id,
-                "started":started,"ended":clock(),"profile":profile.receipt(),"backend":backend_contract(profile),
-                "runtime":runtime_facts,"dependency_baseline_sha256":dependency_sha256,"routes":routes,
-                "route_observations":{"initial":first,"final":last} if first is not None else {},
-                "task_identity":seal["task_identity"],"helper_image":helper,
-                "baseline_sha256":sha(ev/"native/receipt.json"),"artifacts":inventory(ev)}
-        _time_valid(record["started"],record["ended"],BOOTSTRAP_RUN_LIMIT)
-        verify_bootstrap_routes(root,record,profile)
-        write(root/"bootstrap-preflight.json",record)
+                with bootstrap_step(ledger,"stub"):
+                    fixture_input=ev/"stub-input"
+                    (fixture_input/"public").mkdir(parents=True)
+                    (fixture_input/"public/probe").write_bytes(STAGING_PHRASE)
+                    (fixture_input/"instruction").write_text("Read the marker using the supplied engineering shell.")
+                    for name in ("private-answer","auth-sentinel"):
+                        with (fixture_input/name).open("x") as sentinel:
+                            sentinel.write(secrets.token_hex(32))
+                    full_attempt(ev/"stub",fixture_input,["test -r /task/probe; printf marker >output/probe"],
+                                 build={**build,"profile":PROFILES[LEGACY].receipt()},codex=component_codex(runtime))
+                with bootstrap_step(ledger,"native"):
+                    baselines(canary,runtime,ev/"native",engine_id=engine,run_id=run_id)
+        except BaseException as original:
+            ledger["evidence"]="incomplete"
+            try:
+                index=read(audit_root/"index.json")
+                ledger["docker_index_sha256"]=sha(audit_root/"index.json")
+                ledger["docker_evidence"]=index["evidence"]
+                ledger["evidence_scope"]="reached_internal_docker_commands"
+                ledger["evidence"]=index["evidence"]
+            except (OSError,ValueError,KeyError) as storage:
+                original.add_note(f"Internal Docker summary unavailable: {storage}")
+            raise
+        index_sha=sha(audit_root/"index.json")
+        ledger.update(docker_index_sha256=index_sha,docker_evidence="complete")
+        with bootstrap_step(ledger,"cleanup"):
+            require_clean((ev,runtime/"cleanup-index"))
+        with bootstrap_step(ledger,"terminal_route"):
+            current_routes,last=route_identity(profile,evidence=route_evidence,
+                       scope=bootstrap_route_scope(profile,facts,run_id,"bootstrap-final",task_identity=seal["task_identity"]))
+            if routes!=current_routes or facts!=closure(runtime,engine):
+                raise Blocked("Bootstrap dependencies changed during the canary")
+        with bootstrap_step(ledger,"publication"):
+            verify_audit(audit_root,index_sha,facts,prepared,run_id,seal,origin=current())
+            record={**record,"ended":clock(),"helper_image":helper,"preparation_sha256":prepared,
+                    "docker_index_sha256":index_sha,"baseline_sha256":sha(ev/"native/receipt.json"),
+                    "artifacts":inventory(ev)}
+            if last is not None:
+                record["route_observations"]["final"]=last
+            _time_valid(record["started"],record["ended"],BOOTSTRAP_RUN_LIMIT)
+            verify_bootstrap_routes(root,record,profile)
+            ledger.update(evidence="complete",docker_index_sha256=index_sha,docker_evidence="complete")
+    record["phase"]=bootstrap_phase_reference(root)
+    verify_bootstrap_phase(root,record)
+    write(root/"bootstrap-preflight.json",record)
     return {"status":"passed","scope":"technical_canary_only","manifest_sha256":sha(root/"bootstrap-preflight.json"),
             "run_id":run_id}
 
@@ -460,6 +643,8 @@ def verify_archived_rechecks(run,seal,run_id,*,origin):
             return
         artifact=read(path)
         reference=artifact.get(key)
+        if "bootstrap_preparation" in artifact:
+            raise Invalid("Internal canary preparation cannot authorize this formal run phase")
         if reference is None and not (strict and completed(artifact)):
             return
         if not isinstance(reference,dict):
@@ -635,6 +820,13 @@ def target(run,runtime,task,seal,run_id,root,expected):
         shutil.copy2(root/"dependency-baseline.json",basis/"dependency-baseline.json")
         shutil.copytree(root/"evidence",basis/"evidence")
         original=read(basis/"bootstrap-preflight.json")
+        if original.get("phase"):
+            relative=original["phase"]["path"]
+            (basis/"phase-ledger").mkdir(mode=0o700)
+            if bootstrap_phase_reference(root)!=original["phase"]:
+                raise Invalid("Bootstrap phase changed while freezing the historical basis")
+            shutil.copy2(root/relative,basis/relative)
+            verify_bootstrap_phase(basis,original)
         if sha(basis/"bootstrap-preflight.json")!=expected:
             raise Invalid("Bootstrap manifest changed during archive binding")
         verify(basis/"evidence",original["artifacts"])
@@ -729,18 +921,20 @@ def verify_archived_target(run,task,seal,run_id):
             or canary["source"]!=seal["source"] or row["runtime"]["project_source"]!=seal["source"]):
         raise Invalid("Bootstrap proof is not the fixed canary from this source")
     engine=row["runtime"]["engine"]
-    canary_build=verified_build(legacy_task,canary,base/"build")
+    preparation=verify_bootstrap_preparation(original,bootstrap_row,legacy_task,canary)
+    canary_build=verified_build(legacy_task,canary,base/"build",preparation=preparation)
     build=verified_build(task,seal,run/"build")
     if build["docker_engine_id"]!=engine or canary_build["docker_engine_id"]!=engine or build["image_id"]!=row["image_id"]:
         raise Invalid("Bootstrap and target used different Engines or image identity")
     if profile.name==OFFICIAL:
         helper=verify_helper(run/"public-helper.json",seal,run_id,engine)["image"]["id"]
-        canary_helper=verify_helper(base/"canary/public-helper.json",canary,basis["run_id"],engine)["image"]["id"]
+        canary_helper=verify_helper(base/"canary/public-helper.json",canary,basis["run_id"],engine,preparation=preparation)["image"]["id"]
         if helper!=row["helper_image"] or canary_helper!=bootstrap_row["helper_image"]:
             raise Invalid("Archived preflight helper changed")
     verify_baselines_receipt(base/"native",canary,basis["run_id"],bootstrap_row["baseline_sha256"],
                              engine_id=engine,task=legacy_task,approved_runtime=bootstrap_row["runtime"])
-    verify_target_probes(base/"boundary",base/"modes",canary,canary_build,basis["run_id"],bootstrap_row["helper_image"])
+    verify_target_probes(base/"boundary",base/"modes",canary,canary_build,basis["run_id"],bootstrap_row["helper_image"],
+                         preparation=preparation)
     verify_target_probes(folder/"probes/boundary",folder/"probes/modes",seal,build,run_id,row["helper_image"])
     require_clean((run,))
     return row

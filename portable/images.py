@@ -37,6 +37,10 @@ def local_docker_env():
 
 
 def docker_ready():
+    from .bootstrap_docker import active
+
+    if (audit:=active()) is not None:
+        return audit.engine()
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise Blocked("Docker execution requires the macos-arm64 validation profile")
     if shutil.which("docker") is None:
@@ -56,6 +60,10 @@ def docker_ready():
 
 
 def docker(*args, **kwargs):
+    from .bootstrap_docker import active
+
+    if (audit:=active()) is not None:
+        return audit.run(args,**kwargs)
     return subprocess.run(["docker", *args], check=True, timeout=1800,
                           env=local_docker_env(), **kwargs)
 
@@ -179,7 +187,58 @@ def audit_saved(saved, inspect, forbidden, public):
             "layers": layers, "docker_save_sha256": sha(saved)}
 
 
-def fresh_build(task, seal, destination, *, bootstrap_recheck=None):
+def reserve_audit_container(label,name):
+    from .bootstrap_docker import active
+
+    if (audit:=active()) is not None:
+        audit.reserve(label,name)
+
+
+def finish_audit_container(destination,label,cid,primary=None):
+    from .bootstrap_docker import active
+    from .stage_ledger import failure
+
+    audit=active()
+    result={"label":label,"id":cid,"removed_ids":[],"residual_ids":None,"status":"unknown"}
+    error=None
+    try:
+        if audit is not None:
+            audit.cleanup(label,cid,result)
+        else:
+            ids=docker("ps","-aq","--no-trunc","--filter","label="+label,
+                       capture_output=True,text=True).stdout.split()
+            if not all(re.fullmatch(r"[a-f0-9]{64}",item) for item in ids):
+                raise Invalid("invalid label-matched cleanup ID")
+            for item in ids:
+                docker("rm","-f",item,capture_output=True)
+                result["removed_ids"].append(item)
+            result["residual_ids"]=docker("ps","-aq","--no-trunc","--filter","label="+label,
+                                          capture_output=True,text=True).stdout.split()
+        if result["residual_ids"]!=[]:
+            raise Invalid("Audit container cleanup still has residual IDs")
+        result["status"]="confirmed"
+    except BaseException as exc:
+        error=exc
+        result["error"]={**failure(exc),"reason":str(exc)}
+    finally:
+        try:
+            write(destination/"cleanup.json",result)
+        except BaseException as storage:
+            if (parent:=primary or error) is None:
+                raise
+            parent.add_note(f"Audit container cleanup receipt separately failed: {storage}")
+        if error is not None:
+            if primary is None:
+                raise error
+            primary.add_note(f"Audit container cleanup separately failed: {error}")
+
+
+def fresh_build(task, seal, destination, *, bootstrap_recheck=None, preparation=None):
+    if preparation is not None:
+        from .preflight import require_active_preparation
+        require_active_preparation(task.parent.parent,seal,preparation)
+        if bootstrap_recheck is not None:
+            raise Invalid("Internal build preparation cannot claim a complete bootstrap reference")
     engine_id = docker_ready()
     profile = from_seal(seal)
     if profile.name == OFFICIAL:
@@ -245,9 +304,11 @@ def fresh_build(task, seal, destination, *, bootstrap_recheck=None):
             raise Invalid("built image is not derived from the locked platform base layers")
         token = uuid4().hex
         label = LABEL + "=" + token
-        cid = None
+        cid=primary=None
+        name="portable-audit-"+token
+        reserve_audit_container(label,name)
         try:
-            cid = docker("create", "--name", "portable-audit-" + token, "--label", label, "--pull", "never",
+            cid = docker("create", "--name", name, "--label", label, "--pull", "never",
                          "--platform", "linux/arm64", "--network", "none", "--read-only", "--user", "1000:1000",
                          "--entrypoint", "/bin/false", image_id, capture_output=True, text=True).stdout.strip()
             if not re.fullmatch(r"[a-f0-9]{64}", cid):
@@ -257,19 +318,11 @@ def fresh_build(task, seal, destination, *, bootstrap_recheck=None):
             with tarfile.open(merged, "r|") as archive:
                 count = scan_tree(archive, forbidden, public, merged=True)
             result.update(rootfs_sha256=sha(merged), rootfs_entries=count)
+        except BaseException as error:
+            primary=error
+            raise
         finally:
-            remaining = docker("ps", "-aq", "--no-trunc", "--filter", "label=" + label,
-                               capture_output=True, text=True).stdout.split()
-            for exact_id in remaining:
-                if not re.fullmatch(r"[a-f0-9]{64}", exact_id):
-                    raise Invalid("invalid label-matched cleanup ID")
-                docker("rm", "-f", exact_id, capture_output=True)
-            residual = docker("ps", "-aq", "--no-trunc", "--filter", "label=" + label,
-                              capture_output=True, text=True).stdout.split()
-            write(destination / "cleanup.json", {"label": label, "id": cid, "removed_ids": remaining,
-                                                  "residual_ids": residual})
-            if residual:
-                raise Invalid("audit container remains after cleanup")
+            finish_audit_container(destination,label,cid,primary)
     if inventory(context) != entries:
         raise Invalid("build context changed while Docker was building")
     result.update(status="passed", execution_origin=current(), profile=profile.receipt(), source=seal.get("source"), docker_engine_id=engine_id, image_id=image_id, build_iid=build_id, image_tag=image_tag,
@@ -279,18 +332,21 @@ def fresh_build(task, seal, destination, *, bootstrap_recheck=None):
                   public_entries=len(public), private_fingerprints=len(forbidden))
     if bootstrap_recheck is not None:
         result["bootstrap_recheck"]=bootstrap_recheck
+    if preparation is not None:
+        result["bootstrap_preparation"]=preparation
     write(destination / "receipt.json", result)
     return result
 
 
-def verified_build(task, seal, destination):
+def verified_build(task, seal, destination, *, preparation=None):
     receipt = read(destination / "receipt.json")
-    if (receipt["task_identity"] != seal["task_identity"] or receipt["status"] != "passed"
+    if (receipt.get("bootstrap_preparation")!=preparation
+            or receipt["task_identity"] != seal["task_identity"] or receipt["status"] != "passed"
             or from_seal(receipt) != from_seal(seal) or receipt.get("source") != seal.get("source")
             or receipt["context_sha256"] != identity(inventory(task / "environment"))
             or receipt["dockerfile_sha256"] != sha(task / "environment/Dockerfile")
             or receipt["base"] != read(ROOT / "locks/upstream.json")["base_image"]
             or receipt["base_config_sha256"] != sha(ROOT / "locks/base-rootfs.json")
-            or read(destination / "cleanup.json")["residual_ids"]):
+            or read(destination / "cleanup.json")["residual_ids"]!=[]):
         raise Invalid("no matching audited fresh build")
     return receipt

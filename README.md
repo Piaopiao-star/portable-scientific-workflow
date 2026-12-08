@@ -18,7 +18,7 @@ r() { ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce
 # 验收者在 canary 启动前核依赖来源并在 run 外固定依赖批准摘要
 : "${DEPENDENCY_SHA256:?需要独立固定的依赖批准摘要}"
 ./scripts/workflow preflight-bootstrap --run runs/bootstrap-preflight --profile official-tbs-62f1ce92 --dependency-run runs/dependency-baseline --dependency-sha256 "$DEPENDENCY_SHA256" > evidence-local/bootstrap-preflight.stdout
-# 从独立验收记录取摘要，然后继续输入准备
+# 验收者核对 bootstrap 终态后在 run 外固定摘要，然后继续输入准备
 : "${BOOTSTRAP_SHA256:?需要独立固定的 bootstrap preflight 摘要}"
 r --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
 ./scripts/reproduce --example spatial-domain --profile official-tbs-62f1ce92 --run-root runs/repro-second-prepare --phase prepare-inputs --seed-file .private/repro-seed.hex --bootstrap-run runs/bootstrap-preflight --bootstrap-sha256 "$BOOTSTRAP_SHA256"
@@ -72,6 +72,8 @@ Mac 验收者在两条链外核验 bootstrap 的真实安装依赖清单、固�
 `preflight-dependencies` 记录本机 macOS 安装中 `/bin/bash`、`/bin/sh`、`/usr/bin/git`、`/usr/bin/uname` 的候选来源、用途、精确路径、节点和字节摘要。验收者须在外置台账核对本机系统安装来源、批准用途和这些精确身份，再固定摘要。有多个硬链接的同一普通可执行节点可以记录。来源待确认时停在依赖预检，路径、属主、链接数和自算摘要仅是观察。执行与实时复用比较已批准的路径、节点和内容，inode、链接数或用途变化须重新独审。历史验证只消费封存证据。项目安装和任务、私有、归档文件仍使用各自的严格链接规则。
 
 同一外锚包含独立的最小恢复资格。验收者还应核实际 `/bin/ps`、控制器的 libproc、Docker 程序及其有限加载条件、批准的本机 Unix socket 和 Engine。每次 native attempt 只可回收本次 warden 启动实例关联的进程与本次 Engine 的精确对象。该资格在启动前固定，完整工作装载图缺失仍可使用已授权的清理。运行时若恢复程序、共享缓存、路径或端点变更，停止新恢复调用并保留未知状态及原因。
+
+固定 canary 的 helper、镜像构建与三种文件视图由本次 bootstrap 的内部准备凭据绑定。内部模式归档仅供 frozen、export 和 archive 视图的 UID 1000 检查，正式交付仍使用完整 archive。依赖批准原件、原始 Docker 命令与各自的 stdout/stderr、退出状态以及受限容器清理凭据均可从 bootstrap 阶段的原件索引核对。只有完整 canary、收尾检查及终点拓扑复核成功后，验收者才可固定 `BOOTSTRAP_SHA256`。正式调用继续取得各自的 fresh 引用。
 
 ## 通用命令的工程验收入口
 
